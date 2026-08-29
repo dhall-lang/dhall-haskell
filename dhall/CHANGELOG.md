@@ -1,6 +1,5 @@
 1.42.4
 
-<<<<<<< HEAD
 * Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`
   (`--log-NF`) flags to `dhall`, along with `LogFlags`, `LogPhase`, `logFlags`,
   and `reportLog` in `Dhall` and `Dhall.Import`, to log import resolution,
@@ -57,6 +56,9 @@
 * Add tests for `dhall repl` commands, `:paste`, quit, and the history file
 * Performance: reduce `==` / `!=` on boolean literals without calling
   `judgmentallyEqual` when both sides are literals ([#1218](https://github.com/dhall-lang/dhall-haskell/issues/1218))
+* Allow `Some` as a field selector and union constructor (`e.Some`), matching
+  `e.None` / `e.List`. `Some e` is still the Optional special form. `dhall format`
+  now prints `e.Some` without backticks.
 * BREAKING CHANGE: Remove `Expr` constructors for predefined functions
   (`NaturalFold`, `ListHead`, `TextShow`, and the rest). Those names are
   ordinary `Var`s; reduction and type-checking look them up in
