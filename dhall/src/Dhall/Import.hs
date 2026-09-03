@@ -758,7 +758,7 @@ rejectRemoteImport _ =
 
 -- | Load an import, resulting in a fully resolved, type-checked expression.
 --   Unhashed Code imports may still be unnormalized ('TypecheckedOnly');
---   hashed Code imports are beta-normal ('AlreadyNormalized').
+--   hashed Code imports are in the beta-normal form ('AlreadyNormalized').
 --   @loadImport@ handles the \"hot\" cache in @Status@ and defers to
 --   @loadImportWithSemanticCache@ for imports that aren't in the @Status@
 --   cache already.
@@ -913,8 +913,7 @@ replaceImportBody ref body = do
 retwin :: Expr s a -> Expr s ImportRef
 retwin = unsafeCoerce
 
--- | Force an import result to a normal form when a later path requires one
---   (for example, semantic integrity checks for Code imports).
+-- | Force an import result to a normal form; used in code paths when NF is required.
 ensureNormalized :: Chained -> ImportSemantics -> StateT Status IO ImportSemantics
 ensureNormalized _ importSemantics@ImportSemantics
     { importNormalizationStatus = AlreadyNormalized } =
@@ -1585,6 +1584,7 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
 
 -- `as Location` imports aren't cached since they are well-typed and normal by
 -- construction
+-- todo: code duplication after "let edgeHash"
 loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importType) Location)) = do
     let locationType = Union $ Dhall.Map.fromList
             [ ("Environment", Just Text)
@@ -1789,7 +1789,7 @@ writeToSemisemanticCache report semisemanticHash payload = do
             )
     return ()
 
--- | Fetch source code directly from disk/network
+-- | Fetch content directly from disk/network as Text.
 fetchFresh :: ImportType -> StateT Status IO Text
 fetchFresh (Local prefix file) = do
     Status { _stack, _getHomeDirectory } <- State.get
