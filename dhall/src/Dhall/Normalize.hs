@@ -178,7 +178,7 @@ normalizeWith _          t = Eval.normalize t
 -}
 normalizeWithM
     :: (Monad m, Eq a) => NormalizerM m a -> Expr s a -> m (Expr t a)
-normalizeWithM ctx e0 = loop (Syntax.denote e0)
+normalizeWithM ctx e0 = fmap (Syntax.renote . rewritePrimitiveConstructorsToVars . Syntax.denote) (loop (Syntax.denote e0))
  where
   loop e = ctx e >>= \case
       Just e' -> loop e'
@@ -987,6 +987,37 @@ isNormalized e0 = loop (Syntax.denote e0)
       Note _ e' -> loop e'
       ImportAlt _ _ -> False
       Embed _ -> True
+
+
+rewritePrimitiveConstructorsToVars :: Expr s a -> Expr s a
+rewritePrimitiveConstructorsToVars expression =
+    case expression of
+        NaturalFold      -> Var (V "Natural/fold" 0)
+        NaturalBuild     -> Var (V "Natural/build" 0)
+        NaturalIsZero    -> Var (V "Natural/isZero" 0)
+        NaturalEven      -> Var (V "Natural/even" 0)
+        NaturalOdd       -> Var (V "Natural/odd" 0)
+        NaturalToInteger -> Var (V "Natural/toInteger" 0)
+        NaturalShow      -> Var (V "Natural/show" 0)
+        NaturalSubtract  -> Var (V "Natural/subtract" 0)
+        IntegerClamp     -> Var (V "Integer/clamp" 0)
+        IntegerNegate    -> Var (V "Integer/negate" 0)
+        IntegerShow      -> Var (V "Integer/show" 0)
+        IntegerToDouble  -> Var (V "Integer/toDouble" 0)
+        DoubleShow       -> Var (V "Double/show" 0)
+        TextReplace      -> Var (V "Text/replace" 0)
+        TextShow         -> Var (V "Text/show" 0)
+        DateShow         -> Var (V "Date/show" 0)
+        TimeShow         -> Var (V "Time/show" 0)
+        TimeZoneShow     -> Var (V "TimeZone/show" 0)
+        ListBuild        -> Var (V "List/build" 0)
+        ListFold         -> Var (V "List/fold" 0)
+        ListLength       -> Var (V "List/length" 0)
+        ListHead         -> Var (V "List/head" 0)
+        ListLast         -> Var (V "List/last" 0)
+        ListIndexed      -> Var (V "List/indexed" 0)
+        ListReverse      -> Var (V "List/reverse" 0)
+        _                -> Lens.over Syntax.subExpressions rewritePrimitiveConstructorsToVars expression
 
 {-| Detect if the given variable is free within the given expression
 
