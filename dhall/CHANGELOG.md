@@ -1,5 +1,6 @@
 1.42.4
 
+<<<<<<< HEAD
 * Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`
   (`--log-NF`) flags to `dhall`, along with `LogFlags`, `LogPhase`, `logFlags`,
   and `reportLog` in `Dhall` and `Dhall.Import`, to log import resolution,
@@ -56,6 +57,10 @@
 * Add tests for `dhall repl` commands, `:paste`, quit, and the history file
 * Performance: reduce `==` / `!=` on boolean literals without calling
   `judgmentallyEqual` when both sides are literals ([#1218](https://github.com/dhall-lang/dhall-haskell/issues/1218))
+* BREAKING CHANGE: Remove `Expr` constructors for predefined functions
+  (`NaturalFold`, `ListHead`, `TextShow`, and the rest). Those names are
+  ordinary `Var`s; reduction and type-checking look them up in
+  `Dhall.Eval.unboundBuiltinTypes` / `unboundBuiltinValues`.
 * Look up predefined functions from a name table when a variable is free
   (empty environment / leftover De Bruijn index 0), including `x@1` under one
   binder of `x`. Types and values live in `Dhall.Eval.unboundBuiltinTypes` /
