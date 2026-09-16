@@ -395,6 +395,7 @@ Library
           Dhall.Deriving
     Other-Modules:
         Dhall.Core.DAG.Node
+        Dhall.Core.CSE
         Dhall.DirectoryTree.Types
         Dhall.Eval
         Dhall.Import.Types
@@ -465,6 +466,7 @@ Test-Suite tasty
     Other-Modules:
         Dhall.Test.Bounded
         Dhall.Test.CacheFill
+        Dhall.Test.CSE
         Dhall.Test.DelayedNormalization
         Dhall.Test.Dhall
         Dhall.Test.DAG

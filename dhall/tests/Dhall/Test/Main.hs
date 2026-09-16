@@ -6,6 +6,7 @@ import Test.Tasty      (TestTree)
 
 import qualified Dhall.Test.Bounded
 import qualified Dhall.Test.CacheFill
+import qualified Dhall.Test.CSE
 import qualified Dhall.Test.DelayedNormalization
 import qualified Dhall.Test.Dhall
 import qualified Dhall.Test.DAG
@@ -95,6 +96,7 @@ getAllTests = do
                 , Dhall.Test.Dhall.tests
                 , Dhall.Test.Bounded.tests
                 , Dhall.Test.DAG.tests
+                , Dhall.Test.CSE.tests
 #ifndef CROSS
                 , Dhall.Test.TH.tests
 #endif
