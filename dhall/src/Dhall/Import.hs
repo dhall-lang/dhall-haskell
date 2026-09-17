@@ -116,7 +116,12 @@ module Dhall.Import (
     , normalizeLoadedCapped
     , localToPath
     , hashExpression
+    , hashExpressionGraph
     , hashExpressionToCode
+    , estimateExprSize
+    , estimateGraphSize
+    , exceedsNFSizeThreshold
+    , semisemanticNFSizeThreshold
     , writeExpressionToSemanticCache
     , assertNoImports
     , Manager
@@ -210,7 +215,8 @@ import Control.Monad.State.Strict (MonadState, StateT)
 import Data.ByteString            (ByteString)
 import Data.IORef                 (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty         (NonEmpty (..), nonEmpty)
-import Data.Maybe                 (fromMaybe)
+import Data.Maybe                 (fromMaybe, isNothing)
+import qualified Data.Functor.Const as FunctorConst
 import Data.Text                  (Text)
 import Data.Typeable              (Typeable)
 import Data.Void                  (Void, absurd)
@@ -1617,6 +1623,69 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
             }
         )
 
+-- | Legacy threshold for older semisemantic NF payloads and tests. The delayed
+-- normalization path writes typed markers for new Code entries.
+semisemanticNFSizeThreshold :: Int
+semisemanticNFSizeThreshold = 64 * 1024
+
+-- | Full-tree size estimate: AST nodes plus 'Text' / 'Bytes' payloads. Does
+-- not CBOR-encode. Used as the naive baseline for size-walk tests.
+estimateExprSize :: Expr s a -> Int
+estimateExprSize expression =
+    case expression of
+        TextLit (Chunks xys z) ->
+            1
+          + Text.length z
+          + sum [ Text.length t + estimateExprSize x | (t, x) <- xys ]
+        BytesLit bytes ->
+            1 + Data.ByteString.length bytes
+        Embed _ ->
+            1
+        _ ->
+            let FunctorConst.Const childSizes =
+                    Syntax.subExpressions
+                        (\child -> FunctorConst.Const [estimateExprSize child])
+                        expression
+            in  1 + sum childSizes
+
+-- | Unique-node count of a hash-consed graph. Prefer this over a full-tree
+-- walk when the term is already interned.
+estimateGraphSize :: Core.CoreGraph a -> Int
+estimateGraphSize g = Core.uniqueNodes (Core.graphMetrics g)
+
+-- | 'True' when the expression's estimated size is strictly greater than
+-- 'semisemanticNFSizeThreshold'. Same metric as 'estimateExprSize', but
+-- aborts as soon as the remaining budget is exhausted so giant NFs are not
+-- fully traversed.
+exceedsNFSizeThreshold :: Expr s a -> Bool
+exceedsNFSizeThreshold expression =
+    isNothing (spend semisemanticNFSizeThreshold expression)
+  where
+    debit budget cost
+        | budget < cost = Nothing
+        | otherwise     = Just (budget - cost)
+
+    spend budget _
+        | budget <= 0 =
+            Nothing
+    spend budget (TextLit (Chunks xys z)) = do
+        b0 <- debit budget (1 + Text.length z)
+        foldM
+            (\b (t, x) -> debit b (Text.length t) >>= (`spend` x))
+            b0
+            xys
+    spend budget (BytesLit bytes) =
+        debit budget (1 + Data.ByteString.length bytes)
+    spend budget (Embed _) =
+        debit budget 1
+    spend budget expr = do
+        b0 <- debit budget 1
+        let FunctorConst.Const kids =
+                Syntax.subExpressions
+                    (\child -> FunctorConst.Const [child])
+                    expr
+        foldM spend b0 kids
+
 data SemisemanticPayload
     = SemisemanticWellTyped
     -- ^ Tag 1.  The file type-checks, and the type is not in the entry.
@@ -2798,6 +2867,12 @@ encodeExpression expression = bytesStrict
 -- __not__ a valid integrity hash.
 hashExpression :: Expr Void Void -> Dhall.Crypto.SHA256Digest
 hashExpression = Dhall.Crypto.sha256Hash . encodeExpression
+
+-- | Same integrity hash as 'hashExpression', from a hash-consed graph.
+-- Uses the legacy tree CBOR of 'Core.toSharedExpr'; experimental DAG CBOR
+-- is not the default semantic hash.
+hashExpressionGraph :: Core.CoreGraph Void -> Dhall.Crypto.SHA256Digest
+hashExpressionGraph g = hashExpression (Core.toSharedExpr g)
 
 {-| Convenience utility to hash a fully resolved, αβ-normal expression and
     return the base-16 encoded hash with the @sha256:@ prefix
