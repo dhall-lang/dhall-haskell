@@ -763,8 +763,10 @@ rejectRemoteImport _ =
     return ()
 
 -- | Load an import, resulting in a fully resolved, type-checked expression.
---   Unhashed Code imports may still be unnormalized ('TypecheckedOnly');
---   hashed Code imports are in the beta-normal form ('AlreadyNormalized').
+--   The semisemantic disk cache may record unhashed Code imports as
+--   'TypecheckedOnly', but 'loadWith' β-normalizes Code imports before
+--   inlining them (see 'ensureNormalized' at the 'Embed' case). Hashed Code
+--   imports are already 'AlreadyNormalized'.
 --   @loadImport@ handles the \"hot\" cache in @Status@ and defers to
 --   @loadImportWithSemanticCache@ for imports that aren't in the @Status@
 --   cache already.
@@ -2286,10 +2288,10 @@ remoteStatusWithManager newManager url =
     You can configure the desired behavior through the initial `Status` that you
     supply.
 
-    The result is import-free and type-checked.  Unhashed @Code@ imports are
-    not necessarily β-normal ('Dhall.Import.Types.TypecheckedOnly'); hashed
-    @Code@ imports are β-normal.  Callers that need a normal form (integrity
-    hashes, evaluation) should normalize the result themselves.
+    The result is import-free, type-checked, and β-normalized for inlined
+    @Code@ imports ('ensureNormalized' at each 'Embed').  Hashed @Code@
+    imports are already normal from the semantic cache.  Callers can still
+    re-normalize the whole tree after substitutions or custom normalizers.
 -}
 loadWith :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadWith expression = do
