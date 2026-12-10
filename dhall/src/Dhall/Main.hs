@@ -49,6 +49,7 @@ import Dhall.Import
     , RemoteImportMode (..)
     , SemanticCacheMode (..)
     , _remoteImportMode
+    , _logFlags
     , _semanticCacheMode
     , _importErrorMode
     , _collectedImportErrors
@@ -165,6 +166,7 @@ data Options = Options
     , chosenCharacterSet :: ChooseCharacterSet
     , censor             :: Censor
     , remoteImportMode   :: RemoteImportMode
+    , logFlags           :: Dhall.Import.Types.LogFlags
     , maxOutputSize      :: Maybe Int
     , maxAllocation      :: Maybe Int64
     , maxEvaluationTime  :: Maybe Int
@@ -252,6 +254,7 @@ parseOptions =
     <*> parseCharacterSet
     <*> parseCensor
     <*> parseRemoteImportMode
+    <*> parseLogFlags
     <*> parseMaxOutputSize
     <*> parseMaxAllocation
     <*> parseMaxEvaluationTime
@@ -308,6 +311,32 @@ parseOptions =
                 "no-remote"
                 "Reject http and https imports (code, as Text, and as Bytes), including integrity-checked cache hits. as Location, local files, and env imports are unchanged"
             )
+
+    parseLogFlags =
+            combine
+        <$> Options.Applicative.switch
+                (   Options.Applicative.short 'v'
+                <>  Options.Applicative.long "verbose"
+                <>  Options.Applicative.help "Log import resolution, type-checking, and normalization progress to stderr"
+                )
+        <*> switch "log-import" "Log import resolution progress to stderr"
+        <*> switch "log-typecheck" "Log type-checking progress to stderr"
+        <*> (   Options.Applicative.flag' True
+                    (   Options.Applicative.long "log-nf"
+                    <>  Options.Applicative.help "Log normalization progress to stderr"
+                    )
+            <|> Options.Applicative.flag' True
+                    (   Options.Applicative.long "log-NF"
+                    <>  Options.Applicative.internal
+                    )
+            <|> pure False
+            )
+      where
+        combine verbose logImp logTc logNf = Dhall.Import.Types.LogFlags
+            { Dhall.Import.Types._logImport = verbose || logImp
+            , Dhall.Import.Types._logTypecheck = verbose || logTc
+            , Dhall.Import.Types._logNF = verbose || logNf
+            }
 
     parseCharacterSet =
             Options.Applicative.flag'
@@ -767,6 +796,7 @@ command (Options {..}) = do
                         { _semanticCacheMode = cacheMode
                         , _importErrorMode = CollectErrors
                         , _remoteImportMode = remoteImportMode
+                        , _logFlags = logFlags
                         }
             dieOnImportErrors (reverse (_collectedImportErrors status))
             return (resolved, shared, status)
@@ -964,6 +994,8 @@ command (Options {..}) = do
                                     resolvedExpression
                                 )
                                 status
+                    when (Dhall.Import.Types._logNF logFlags) $
+                        Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
                     outcome <- case (maxAllocation, maxOutputSize) of
                         (Nothing, Nothing) ->
                             return
@@ -992,6 +1024,8 @@ command (Options {..}) = do
                                             resolvedExpression
                                         )
                                         status
+                            when (Dhall.Import.Types._logNF logFlags) $
+                                Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
                             (evaluated, quoteCut) <-
                                 withAllocationLimit maxAllocation evalShared
                             produce inferredType evaluated quoteCut
@@ -1004,7 +1038,7 @@ command (Options {..}) = do
             expression <- getExpression file
 
             (Dhall.Import.Types.Status { _graph, _stack, _collectedImportErrors }) <-
-                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode }
+                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode, _logFlags = logFlags }
 
             dieOnImportErrors (reverse _collectedImportErrors)
 
@@ -1043,7 +1077,7 @@ command (Options {..}) = do
             expression <- getExpression file
 
             (Dhall.Import.Types.Status { _cache, _collectedImportErrors }) <-
-                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode }
+                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode, _logFlags = logFlags }
 
             dieOnImportErrors (reverse _collectedImportErrors)
 
@@ -1071,7 +1105,13 @@ command (Options {..}) = do
 
             resolvedExpression <- Dhall.Import.assertNoImports expression
 
+            when (Dhall.Import.Types._logTypecheck logFlags) $
+                Dhall.Util.printLog Dhall.Util.LogTypecheck "Typechecking expression"
+
             _ <- Dhall.Core.throws (Dhall.TypeCheck.typeOf resolvedExpression)
+
+            when (Dhall.Import.Types._logNF logFlags) $
+                Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
 
             let normalizedExpression = Dhall.Core.normalize resolvedExpression
 
@@ -1113,6 +1153,8 @@ command (Options {..}) = do
                                     status
                         return (inferredType, False)
                     Just nbytes -> do
+                        when (Dhall.Import.Types._logTypecheck logFlags) $
+                            Dhall.Util.printLog Dhall.Util.LogTypecheck "Typechecking expression"
                         checked <-
                             State.evalStateT
                                 (Dhall.Import.typecheckWithAlreadyCheckedImports
@@ -1186,7 +1228,7 @@ command (Options {..}) = do
                         Right () -> return ()
 
         Repl ->
-            Dhall.Repl.repl
+            Dhall.Repl.replWithLogFlags
                 (chooseCharsetOrUseDefault Unicode chosenCharacterSet) -- Default to Unicode if no characterSet specified
                 explain
                 Dhall.Repl.ReplLimits
@@ -1195,10 +1237,13 @@ command (Options {..}) = do
                     , replMaxEvaluationTime = maxEvaluationTime
                     }
                 remoteImportMode
+                logFlags
 
         Diff {..} -> do
             let diffSettings =
-                    set Dhall.remoteImportMode remoteImportMode Dhall.defaultInputSettings
+                      set Dhall.logFlags logFlags
+                    . set Dhall.remoteImportMode remoteImportMode
+                    $ Dhall.defaultInputSettings
 
             expression1 <- Dhall.inputExprWithSettings diffSettings expr1
 
@@ -1227,7 +1272,9 @@ command (Options {..}) = do
             let intent = if cache then Cache else Secure
 
             let freezeSettings =
-                    set Dhall.remoteImportMode remoteImportMode Dhall.defaultEvaluateSettings
+                      set Dhall.logFlags logFlags
+                    . set Dhall.remoteImportMode remoteImportMode
+                    $ Dhall.defaultEvaluateSettings
 
             Dhall.Freeze.freezeWithSettings
                 freezeSettings
@@ -1251,7 +1298,13 @@ command (Options {..}) = do
                         maybeSemantics <-
                             Dhall.Import.lookupCachedImportSemantics status import_
                         case maybeSemantics of
-                            Just importSemantics ->
+                            Just importSemantics -> do
+                                when
+                                    (Dhall.Import.Types._logNF logFlags
+                                        && case Dhall.Import.importNormalizationStatus importSemantics of
+                                            Dhall.Import.AlreadyNormalized -> False
+                                            Dhall.Import.TypecheckedOnly -> True)
+                                    (Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression")
                                 Dhall.Import.alphaBetaNormalForIntegrityHash
                                     status
                                     Nothing
@@ -1266,6 +1319,8 @@ command (Options {..}) = do
                                                 resolvedExpression
                                             )
                                             status
+                                when (Dhall.Import.Types._logNF logFlags) $
+                                    Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
                                 return
                                     ( Dhall.Core.alphaNormalize
                                         ( Dhall.Import.normalizeLoaded
@@ -1282,6 +1337,8 @@ command (Options {..}) = do
                                         resolvedExpression
                                     )
                                     status
+                        when (Dhall.Import.Types._logNF logFlags) $
+                            Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
                         return
                             ( Dhall.Core.alphaNormalize
                                 ( Dhall.Import.normalizeLoaded
@@ -1428,6 +1485,9 @@ command (Options {..}) = do
                         )
                         status
 
+            when (Dhall.Import.Types._logNF logFlags) $
+                Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
+
             let normalizedExpression =
                     Dhall.Import.normalizeLoaded status sharedExpression
 
@@ -1466,6 +1526,9 @@ command (Options {..}) = do
                     =<< State.evalStateT
                         (Dhall.Import.typecheckLoaded expression resolvedExpression)
                         status
+
+            when (Dhall.Import.Types._logNF logFlags) $
+                Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
 
             let normalizedExpression =
                     Dhall.Import.normalizeLoaded status sharedExpression

@@ -11,6 +11,7 @@
 module Dhall.Repl
     ( -- * Repl
       repl
+    , replWithLogFlags
     , ReplLimits (..)
     , noReplLimits
     ) where
@@ -20,7 +21,7 @@ import Control.Exception
     , displayException
     , throwIO
     )
-import Control.Monad     (forM_)
+import Control.Monad     (forM_, when)
 #if !(MIN_VERSION_base(4,13,0))
 import Control.Monad.Fail (MonadFail)
 #endif
@@ -77,6 +78,7 @@ import qualified Dhall.Pretty.Internal
 import qualified Dhall.Repl.Line                     as Repline
 import qualified Dhall.Syntax                        as Syntax
 import qualified Dhall.TypeCheck                     as Dhall
+import qualified Dhall.Util                          as Util
 import qualified Dhall.Version                       as Meta
 import qualified Prettyprinter                       as Pretty
 import qualified Prettyprinter.Render.Terminal       as Pretty (renderIO)
@@ -112,6 +114,17 @@ noReplLimits =
 -- | Implementation of the @dhall repl@ subcommand
 repl :: CharacterSet -> Bool -> ReplLimits -> Dhall.RemoteImportMode -> IO ()
 repl characterSet explain limits remoteImportMode =
+    replWithLogFlags characterSet explain limits remoteImportMode Dhall.defaultLogFlags
+
+-- | Implementation of the @dhall repl@ subcommand with progress logging flags
+replWithLogFlags
+    :: CharacterSet
+    -> Bool
+    -> ReplLimits
+    -> Dhall.RemoteImportMode
+    -> Dhall.LogFlags
+    -> IO ()
+replWithLogFlags characterSet explain limits remoteImportMode logFlags =
     if explain then Dhall.detailed io else io
   where
     io =
@@ -131,6 +144,7 @@ repl characterSet explain limits remoteImportMode =
             , explain
             , replLimits = limits
             , envRemoteImportMode = remoteImportMode
+            , envLogFlags = logFlags
             })
 
     banner = pure . \case
@@ -151,6 +165,7 @@ data Env = Env
   , outputHandle         :: Maybe System.IO.Handle
   , replLimits           :: ReplLimits
   , envRemoteImportMode  :: Dhall.RemoteImportMode
+  , envLogFlags          :: Dhall.LogFlags
   }
 
 
@@ -165,6 +180,7 @@ emptyEnv =
     , outputHandle = Just System.IO.stdout
     , replLimits = noReplLimits
     , envRemoteImportMode = Dhall.AllowRemoteImports
+    , envLogFlags = Dhall.defaultLogFlags
     }
 
 
@@ -193,10 +209,12 @@ loadHere
     => Dhall.Expr Dhall.Src Dhall.Import
     -> m (Dhall.Expr Dhall.Src Void)
 loadHere expression = do
-    Env { envRemoteImportMode } <- get
+    Env { envRemoteImportMode, envLogFlags } <- get
     let status =
             (Dhall.emptyStatus ".")
-                { Dhall._remoteImportMode = envRemoteImportMode }
+                { Dhall._remoteImportMode = envRemoteImportMode
+                , Dhall._logFlags = envLogFlags
+                }
     liftIO (State.evalStateT (Dhall.loadWith expression) status)
 
 
@@ -282,18 +300,24 @@ typeOf src = do
 
 
 normalize
-  :: MonadState Env m
+  :: ( MonadIO m, MonadState Env m )
   => Dhall.Expr Dhall.Src Void -> m ( Dhall.Expr t Void )
 normalize e = do
   env <- get
 
+  when (Dhall._logNF (envLogFlags env)) $
+      Util.printLog Util.LogNF "Normalizing expression"
+
   return (Dhall.normalizeWithContext (envContext env) e)
 
 normalizeForOutput
-  :: MonadState Env m
+  :: ( MonadIO m, MonadState Env m )
   => Dhall.Expr Dhall.Src Void -> m (Dhall.Expr Dhall.Src Void)
 normalizeForOutput e = do
   env <- get
+
+  when (Dhall._logNF (envLogFlags env)) $
+      Util.printLog Util.LogNF "Normalizing expression"
 
   case replMaxOutputSize (replLimits env) of
     Nothing ->
@@ -311,6 +335,9 @@ typeCheck
   => Dhall.Expr Dhall.Src Void -> m ( Dhall.Expr Dhall.Src Void )
 typeCheck expression = do
   env <- get
+
+  when (Dhall._logTypecheck (envLogFlags env)) $
+      Util.printLog Util.LogTypecheck "Typechecking expression"
 
   let wrap = if explain env then Dhall.detailed else id
 

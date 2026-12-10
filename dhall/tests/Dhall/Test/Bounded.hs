@@ -6,6 +6,7 @@ import Control.Exception (evaluate)
 import Data.Foldable (for_)
 import Data.Void (Void)
 import Dhall.Bounded (Bound (..))
+import Dhall.Import (LogFlags (..), defaultLogFlags)
 import GHC.Clock (getMonotonicTime)
 import Dhall.Main (Options (..), parserInfoOptions)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, renderFailure)
@@ -23,6 +24,7 @@ tests :: TestTree
 tests =
     Test.Tasty.testGroup "bounded output"
         [ limitsAreIndependentFlags
+        , loggingFlagsAreIndependent
         , truncatedRenderingEndsWithEllipsis
         , allocationLimitStopsNormalization
         , outputBudgetStopsQuoting
@@ -65,6 +67,60 @@ limitsAreIndependentFlags = testCase "output, allocation, and time are separate 
             assertBool "usage should name the allocation argument" ("--max-allocation BYTES" `isInfix` msg)
             assertBool "usage should name the time argument" ("--max-evaluation-time SECONDS" `isInfix` msg)
             assertBool "usage should not offer a bare output flag" (not ("[--max-output-size BYTES | --max-output-size]" `isInfix` msg))
+        other ->
+            assertFailure ("expected help failure, got " <> showResult other)
+  where
+    isInfix needle haystack = Text.isInfixOf (Text.pack needle) (Text.pack haystack)
+
+    showResult Success{} = "Success"
+    showResult Failure{} = "Failure"
+    showResult CompletionInvoked{} = "CompletionInvoked"
+
+loggingFlagsAreIndependent :: TestTree
+loggingFlagsAreIndependent = testCase "logging flags enable individual or all phases" $ do
+    case execParserPure defaultPrefs parserInfoOptions [] of
+        Success opts -> logFlags opts @?= defaultLogFlags
+        other -> assertFailure ("expected success, got " <> showResult other)
+
+    for_ ["-v", "--verbose"] $ \flag ->
+        case execParserPure defaultPrefs parserInfoOptions [flag] of
+            Success opts ->
+                logFlags opts @?= LogFlags True True True
+            other ->
+                assertFailure (flag <> " failed: " <> showResult other)
+
+    case execParserPure defaultPrefs parserInfoOptions ["--log-import"] of
+        Success opts ->
+            logFlags opts @?= defaultLogFlags { _logImport = True }
+        other ->
+            assertFailure ("--log-import failed: " <> showResult other)
+
+    case execParserPure defaultPrefs parserInfoOptions ["--log-typecheck"] of
+        Success opts ->
+            logFlags opts @?= defaultLogFlags { _logTypecheck = True }
+        other ->
+            assertFailure ("--log-typecheck failed: " <> showResult other)
+
+    for_ ["--log-nf", "--log-NF"] $ \flag ->
+        case execParserPure defaultPrefs parserInfoOptions [flag] of
+            Success opts ->
+                logFlags opts @?= defaultLogFlags { _logNF = True }
+            other ->
+                assertFailure (flag <> " failed: " <> showResult other)
+
+    case execParserPure defaultPrefs parserInfoOptions ["--log-import", "--log-nf"] of
+        Success opts ->
+            logFlags opts @?= LogFlags True False True
+        other ->
+            assertFailure ("combined flags failed: " <> showResult other)
+
+    case execParserPure defaultPrefs parserInfoOptions ["--help"] of
+        Failure failure -> do
+            let (msg, _) = renderFailure failure "dhall"
+            assertBool "usage should list -v,--verbose" ("-v,--verbose" `isInfix` msg)
+            assertBool "usage should list --log-import" ("--log-import" `isInfix` msg)
+            assertBool "usage should list --log-typecheck" ("--log-typecheck" `isInfix` msg)
+            assertBool "usage should list --log-nf" ("--log-nf" `isInfix` msg)
         other ->
             assertFailure ("expected help failure, got " <> showResult other)
   where

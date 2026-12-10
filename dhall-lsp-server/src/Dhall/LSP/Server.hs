@@ -49,26 +49,34 @@ import System.IO                     (stdin, stdout)
 import qualified Colog.Core                       as Colog
 import qualified Control.Concurrent.MVar          as MVar
 import qualified Control.Exception                as Exception
+import qualified Control.Lens                     as Lens
 import qualified Control.Monad.Trans.Except       as Except
 import qualified Control.Monad.Trans.State.Strict as State
 import qualified Data.Aeson                       as Aeson
 import qualified Data.IORef                       as IORef
 import qualified Data.Map.Strict                  as Map
 import qualified Data.Text                        as Text
+import qualified Dhall
 import qualified Language.LSP.Logging             as LSP
 import qualified Language.LSP.Server              as LSP
 import qualified System.Exit                      as Exit
 
 -- | The main entry point for the LSP server.
 run :: Maybe FilePath -> IO ()
-run = runWith defaultEvaluateSettings
+run = runWith (Lens.set Dhall.reportLog (\_ _ -> pure ()) defaultEvaluateSettings)
 
 -- | The main entry point for the LSP server.
 runWith :: EvaluateSettings -> Maybe FilePath -> IO ()
-runWith settings = withLogger $ \ioLogger -> do
+runWith baseSettings = withLogger $ \ioLogger fileLog -> do
   let clientLogger = Colog.cmap (fmap (Text.pack . show . pretty)) LSP.defaultClientLogger
 
   let lspLogger = clientLogger <> Colog.hoistLogAction liftIO ioLogger
+
+  let settings =
+          Lens.over
+              Dhall.reportLog
+              (\existing phase msg -> existing phase msg >> fileLog phase msg)
+              baseSettings
 
   errorStore <- IORef.newIORef Map.empty
   documentStore <- IORef.newIORef Map.empty
@@ -95,6 +103,7 @@ runWith settings = withLogger $ \ioLogger -> do
 #endif
 
   let doInitialize environment _request = do
+          IORef.writeIORef envRef (Just environment)
           return (Right environment)
 
   let options = def
@@ -207,17 +216,30 @@ parseServerConfig _ json =
 -- | Retrieve the output logger.
 -- If no filename is provided then logger is disabled, if input is the string
 -- `[OUTPUT]` then we log to stderr.
--- TODO: ADD verbosity
-withLogger :: (LogAction IO (WithSeverity LspServerLog) -> IO ()) -> Maybe FilePath -> IO ()
+withLogger
+  :: (LogAction IO (WithSeverity LspServerLog) -> (Dhall.LogPhase -> Text.Text -> IO ()) -> IO ())
+  -> Maybe FilePath
+  -> IO ()
 withLogger k = \case
-  Nothing -> k (Colog.LogAction (const (pure ())))
+  Nothing -> k (Colog.LogAction (const (pure ()))) (\_ _ -> pure ())
   Just "[OUTPUT]" -> k' Colog.logStringStderr
   Just fp -> Colog.withLogStringFile fp k'
   where
-    k' = k . Colog.cmap (show . prettyMsg)
+    k' stringLogger =
+      k
+        (Colog.cmap (show . prettyMsg) stringLogger)
+        (\phase msg -> Colog.unLogAction stringLogger (formatPhaseMsg phase msg))
 
     prettyMsg :: Pretty a => WithSeverity a -> Doc ann
     prettyMsg l = "[" <> viaShow (Colog.getSeverity l) <> "] " <> pretty (Colog.getMsg l)
+
+    formatPhaseMsg :: Dhall.LogPhase -> Text.Text -> String
+    formatPhaseMsg phase msg =
+      let prefix = case phase of
+            Dhall.LogImport    -> "[import] "
+            Dhall.LogTypecheck -> "[typecheck] "
+            Dhall.LogNF        -> "[NF] "
+      in "[Info] " <> prefix <> Text.unpack msg
 
 -- Tells the LSP client to notify us about file changes. Handled behind the
 -- scenes by haskell-lsp (in Language.Haskell.LSP.VFS); we don't handle the

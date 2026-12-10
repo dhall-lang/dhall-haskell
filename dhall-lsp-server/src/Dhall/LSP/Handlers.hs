@@ -127,6 +127,7 @@ import System.IO                     (hPutStrLn, stderr)
 import Text.Megaparsec               (SourcePos (..), unPos)
 
 import qualified Control.Exception                as Exception
+import qualified Control.Lens                     as Lens
 import qualified Control.Monad.Catch              as MC
 import qualified Control.Monad.Trans.Except       as Except
 import qualified Control.Monad.Trans.State.Strict as State
@@ -134,6 +135,7 @@ import qualified Data.Aeson                       as Aeson
 import qualified Data.ByteString                  as ByteString
 import qualified Data.IORef                       as IORef
 import qualified Data.Map.Strict                  as Map
+import qualified Dhall
 import qualified Dhall.Bounded                   as Bounded
 import qualified Dhall.Core                       as Core
 import qualified Dhall.Import                     as Import
@@ -166,6 +168,51 @@ remoteImportModeFromConfig = do
         if noRemote
             then Import.RejectRemoteImports
             else Import.AllowRemoteImports
+
+formatLogMessage :: Dhall.LogPhase -> Text -> Text
+formatLogMessage phase msg = case phase of
+    Dhall.LogImport    -> "[import] " <> msg
+    Dhall.LogTypecheck -> "[typecheck] " <> msg
+    Dhall.LogNF        -> "[NF] " <> msg
+
+sendLogMessage :: Text -> LspT ServerConfig IO ()
+sendLogMessage _message = do
+    let _type_ = MessageType_Log
+    LSP.sendNotification SMethod_WindowLogMessage LogMessageParams{..}
+
+phaseEnabled :: Dhall.LogPhase -> ServerConfig -> Bool
+phaseEnabled Dhall.LogImport    = logImport
+phaseEnabled Dhall.LogTypecheck = logTypecheck
+phaseEnabled Dhall.LogNF        = logNF
+
+-- | Configure 'EvaluateSettings' with the client's logging preferences and
+--   send progress logs to both the LSP client and the server log sink.
+settingsWithLogging :: EvaluateSettings -> HandlerM EvaluateSettings
+settingsWithLogging settings = do
+    ServerConfig { logImport, logTypecheck, logNF } <- liftLSP LSP.getConfig
+    envRef <- use lspEnv
+    let flags = Dhall.defaultLogFlags
+            { Dhall._logImport = logImport
+            , Dhall._logTypecheck = logTypecheck
+            , Dhall._logNF = logNF
+            }
+        existingReport = Lens.view Dhall.reportLog settings
+        report phase msg = do
+            existingReport phase msg
+            menv <- IORef.readIORef envRef
+            forM_ menv $ \env ->
+                LSP.runLspT env (sendLogMessage (formatLogMessage phase msg))
+    return
+        ( Lens.set Dhall.logFlags flags
+        . Lens.set Dhall.reportLog report
+        $ settings
+        )
+
+logWithSettings :: EvaluateSettings -> Dhall.LogPhase -> Text -> HandlerM ()
+logWithSettings settings phase msg = do
+    cfg <- liftLSP LSP.getConfig
+    when (phaseEnabled phase cfg) $
+        liftIO (Lens.view Dhall.reportLog settings phase msg)
 
 -- | A helper function to query haskell-lsp's VFS.
 tryReadUri :: Uri -> HandlerM (Maybe Text)
@@ -200,7 +247,9 @@ loadFile settings uri_ = do
 
   negative <- use negativeImports
   remoteImportMode <- remoteImportModeFromConfig
-  loaded <- liftIO $ loadCollected settings remoteImportMode fileIdentifier expr cache negative
+  settings' <- settingsWithLogging settings
+  logWithSettings settings' Dhall.LogImport ("Resolving imports for " <> getUri uri_)
+  loaded <- liftIO $ loadCollected settings' remoteImportMode fileIdentifier expr cache negative
   (cache', expr', errs) <- case loaded of
     Left err ->
       throwE (Error, Text.intercalate "\n" [ msg | Diagnosis _ _ msg <- diagnose err ])
@@ -259,7 +308,8 @@ tryLoadForTyping settings uri_ parsed = do
             cache <- readImportCache
             negative <- use negativeImports
             remoteImportMode <- remoteImportModeFromConfig
-            loaded <- liftIO $ loadCollected settings remoteImportMode fileIdentifier parsed cache negative
+            settings' <- settingsWithLogging settings
+            loaded <- liftIO $ loadCollected settings' remoteImportMode fileIdentifier parsed cache negative
             case loaded of
                 Left _ ->
                     return Nothing
@@ -851,7 +901,9 @@ diagnoseDocument settings _uri txt = do
       Right parsed -> do
           negative <- use negativeImports
           remoteImportMode <- remoteImportModeFromConfig
-          loaded <- liftIO $ loadCollected settings remoteImportMode fileIdentifier parsed cache negative
+          settings' <- settingsWithLogging settings
+          logWithSettings settings' Dhall.LogImport ("Resolving imports for " <> getUri _uri)
+          loaded <- liftIO $ loadCollected settings' remoteImportMode fileIdentifier parsed cache negative
           case loaded of
             Left err ->
               return ([], [], [err], txt)
@@ -879,7 +931,8 @@ diagnoseDocument settings _uri txt = do
                   prevValues = maybe [] snapPrefixValues previousSnap
                   prevCtxs = maybe [] snapPrefixContexts previousSnap
                   erased = fillImportHoles collected resolved
-                  (typeErrs, prefixNames, prefixValueKeys, prefixValues, prefixCtxs) =
+              logWithSettings settings' Dhall.LogTypecheck ("Typechecking " <> getUri _uri)
+              let (typeErrs, prefixNames, prefixValueKeys, prefixValues, prefixCtxs) =
                       typecheckCollected
                           collected
                           resolved
@@ -1134,11 +1187,12 @@ executeFreezeAllImports settings request = do
 
   let importRanges = getAllImportsWithHashPositions expr
   remoteImportMode <- remoteImportModeFromConfig
+  settings' <- settingsWithLogging settings
   edits_ <- forM importRanges $ \(import_, Range (x1, y1) (x2, y2)) -> do
     cache <- readImportCache
     let importExpr = Embed (stripHash import_)
 
-    hashResult <- liftIO $ computeSemanticHash settings remoteImportMode fileIdentifier importExpr cache
+    hashResult <- liftIO $ computeSemanticHash settings' remoteImportMode fileIdentifier importExpr cache
     (cache', hash) <- case hashResult of
       Right (c, t) -> return (c, t)
       Left _ -> throwE (Error, "Could not freeze import; failed to evaluate import.")
@@ -1194,7 +1248,8 @@ executeFreezeImport settings request = do
   let importExpr = Embed (stripHash import_)
 
   remoteImportMode <- remoteImportModeFromConfig
-  hashResult <- liftIO $ computeSemanticHash settings remoteImportMode fileIdentifier importExpr cache
+  settings' <- settingsWithLogging settings
+  hashResult <- liftIO $ computeSemanticHash settings' remoteImportMode fileIdentifier importExpr cache
   (cache', hash) <- case hashResult of
     Right (c, t) -> return (c, t)
     Left _ -> throwE (Error, "Could not freeze import; failed to evaluate import.")
@@ -1242,8 +1297,9 @@ executeCheckImportHash settings request = do
   fileIdentifier <- fileIdentifierFromUri uri_
   cache <- readImportCache
   remoteImportMode <- remoteImportModeFromConfig
+  settings' <- settingsWithLogging settings
   hashResult <-
-    liftIO $ computeSemanticHash settings remoteImportMode fileIdentifier (Embed (stripHash import_)) cache
+    liftIO $ computeSemanticHash settings' remoteImportMode fileIdentifier (Embed (stripHash import_)) cache
   (cache', actual) <- case hashResult of
     Right found -> return found
     Left _ -> throwE (Error, "Could not check import hash; failed to evaluate import.")
@@ -1357,8 +1413,9 @@ completeBeforeDot settings uri_ txt (line_, col_) = do
                     fileIdentifier <- fileIdentifierFromUri uri_
                     cache <- readImportCache
                     remoteImportMode <- remoteImportModeFromConfig
+                    settings' <- settingsWithLogging settings
                     let bindersExpr = binderExprFromText (Text.take start beforeDot)
-                    loadedBinders <- liftIO $ load settings remoteImportMode fileIdentifier bindersExpr cache
+                    loadedBinders <- liftIO $ load settings' remoteImportMode fileIdentifier bindersExpr cache
                     case loadedBinders of
                         Left _ ->
                             return []
@@ -1367,7 +1424,7 @@ completeBeforeDot settings uri_ txt (line_, col_) = do
                                 Left _ ->
                                     return []
                                 Right targetExpr -> do
-                                    loaded <- liftIO $ load settings remoteImportMode fileIdentifier targetExpr cache'
+                                    loaded <- liftIO $ load settings' remoteImportMode fileIdentifier targetExpr cache'
                                     case loaded of
                                         Left _ ->
                                             return []
@@ -1387,6 +1444,7 @@ completionHandler settings =
 
     txt <- readUri uri_
     remoteImportMode <- remoteImportModeFromConfig
+    settings' <- settingsWithLogging settings
     let (completionLeadup, completionPrefix) = completionQueryAt txt (line_, col_)
 
     let computeCompletions
@@ -1407,7 +1465,7 @@ completionHandler settings =
 
             fileIdentifier <- fileIdentifierFromUri uri_
             cache <- readImportCache
-            loadedBinders <- liftIO $ load settings remoteImportMode fileIdentifier bindersExpr cache
+            loadedBinders <- liftIO $ load settings' remoteImportMode fileIdentifier bindersExpr cache
 
             (cache', bindersExpr') <-
               case loadedBinders of
@@ -1421,7 +1479,7 @@ completionHandler settings =
               Left _ ->
                   return []
               Right targetExpr -> do
-                loaded' <- liftIO $ load settings remoteImportMode fileIdentifier targetExpr cache'
+                loaded' <- liftIO $ load settings' remoteImportMode fileIdentifier targetExpr cache'
                 case loaded' of
                   Right (cache'', targetExpr') -> do
                     writeImportCache cache''
@@ -1434,7 +1492,7 @@ completionHandler settings =
 
             fileIdentifier <- fileIdentifierFromUri uri_
             cache <- readImportCache  -- todo save cache afterwards
-            loadedBinders <- liftIO $ load settings remoteImportMode fileIdentifier bindersExpr cache
+            loadedBinders <- liftIO $ load settings' remoteImportMode fileIdentifier bindersExpr cache
 
             bindersExpr' <-
               case loadedBinders of
@@ -1593,10 +1651,11 @@ executeNormalize settings request respond = do
         -- optional: 256MiB of allocation and 30 seconds.
         allocationBytes = 256 * 1024 * 1024 :: Int64
         timeoutMicros = 30 * 1000 * 1000
+    settings' <- settingsWithLogging settings
     -- Normalizing with the enclosing let bindings uses the current
     -- buffer even when the file does not type-check as a whole.
     scoped <- catchE
-        (do  mExpr <- loadForTyping settings uri_
+        (do  mExpr <- loadForTyping settings' uri_
              case mExpr of
                  Nothing ->
                      return Nothing
@@ -1609,6 +1668,7 @@ executeNormalize settings request respond = do
                              selected
                              typed))
         (\_ -> return Nothing)
+    logWithSettings settings' Dhall.LogNF ("Normalizing selection in " <> getUri uri_)
     outcome <- liftIO $ case scoped of
         Just (scopedNF, cut) ->
             Bounded.runLimited
@@ -1677,8 +1737,9 @@ executeShowOriginal settings request respond = do
     cache <- readImportCache
     fileIdentifier <- fileIdentifierFromUri uri_
     remoteImportMode <- remoteImportModeFromConfig
+    settings' <- settingsWithLogging settings
     fetched <- liftIO $
-        loadCollected settings remoteImportMode fileIdentifier (Core.Embed imp) cache negative
+        loadCollected settings' remoteImportMode fileIdentifier (Core.Embed imp) cache negative
     let original = case fetched of
             Right (_, _, [], sources) ->
                 listToMaybe
@@ -1752,7 +1813,8 @@ didSaveTextDocumentNotificationHandler settings =
 -- this handler is a stab to prevent `lsp:no handler for:` messages.
 initializedHandler :: Handlers HandlerM
 initializedHandler =
-    LSP.notificationHandler SMethod_Initialized \_ -> return ()
+    LSP.notificationHandler SMethod_Initialized \_ ->
+        liftLSP (sendLogMessage "Dhall LSP Server initialized")
 
 -- | The client tells us its trace level here; there is nothing to adjust.
 --   This handler is a stub to prevent `lsp:no handler for:` messages.
