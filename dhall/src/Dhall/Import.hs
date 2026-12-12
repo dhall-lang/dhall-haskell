@@ -156,6 +156,11 @@ module Dhall.Import (
     , loadRelativeToAndTypecheck
     , loadRelativeToTypecheckAndNormalize
     , reportWarning
+    , LogFlags(..)
+    , defaultLogFlags
+    , LogPhase(..)
+    , logFlags
+    , reportLog
     , chainImport
     , dependencyToFile
     , ImportSemantics
@@ -245,6 +250,7 @@ import Dhall.Parser
     , SourcedException (..)
     , Src (..)
     )
+import Dhall.Util        (LogPhase (..))
 import Lens.Micro        (Lens', set, toListOf)
 import Lens.Micro.Extras (view)
 
@@ -771,6 +777,7 @@ loadImport import_ = do
                         return ()
                     return (LoadOk sem)
                 Nothing -> do
+                    logWhen _logImport LogImport ("Resolving " <> prettyChained import_)
                     loaded <- loadImportWithSemanticCache import_
                     case loaded of
                         LoadHole hole -> do
@@ -913,6 +920,7 @@ ensureNormalized _ importSemantics@ImportSemantics
     { importNormalizationStatus = AlreadyNormalized } =
         return importSemantics
 ensureNormalized import_ ImportSemantics { importSemantics } = do
+    logWhen _logNF LogNF ("Normalizing " <> prettyChained import_)
     Status { _normalizer } <- State.get
 
     normalized <-
@@ -956,6 +964,7 @@ loadImportWithSemanticCache
 
             if semanticHash == actualHash
                 then do
+                    logWhen _logImport LogImport ("Semantic cache hit: " <> prettyChained import_)
                     let bytesLazy = Data.ByteString.Lazy.fromStrict bytesStrict
 
                     importSemantics <- case Dhall.Binary.decodeExpression bytesLazy of
@@ -1168,6 +1177,7 @@ typecheckLoaded
     -> Expr Src Void
     -> StateT Status IO (Either (TypeError Src Void) (Expr Src Void))
 typecheckLoaded parsed inlined = do
+    logWhen _logTypecheck LogTypecheck "Typechecking expression"
     Status { _startingContext } <- State.get
     checked <- typecheckWithAlreadyCheckedImports _startingContext parsed
     case checked of
@@ -1485,13 +1495,15 @@ loadImportWithSemisemanticCache
                                 resolvedExpr
                                 twinExpr
                         Just typ -> do
+                            logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
                             Status { _stack = stackHere } <- State.get
                             zoom importTypes
                                 (State.modify'
                                     (Dhall.Map.insert (NonEmpty.head stackHere) typ))
                             finishTypecheckedImport parsedImport resolvedExpr twinExpr
 
-                Just SemisemanticWellTyped ->
+                Just SemisemanticWellTyped -> do
+                    logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
                     recomputeWellTypedHit
                         semisemanticHash
                         parsedImport
@@ -1511,6 +1523,7 @@ loadImportWithSemisemanticCache
                             finishTypecheckedImport parsedImport resolvedExpr twinExpr
 
                         _ -> do
+                            logWhen _logTypecheck LogTypecheck ("Typechecking " <> prettyChained import_)
                             checked <- typecheckWithAlreadyCheckedImports _startingContext parsedImport
                             typ <- case checked of
                                 Just result -> return result
@@ -1797,6 +1810,7 @@ fetchFresh (Local prefix file) = do
         else throwMissingImport (Imported _stack (MissingFile path))
 
 fetchFresh (Remote url) = do
+    logWhen _logImport LogImport ("Fetching " <> Core.pretty (url { headers = Nothing }))
     Status { _remote } <- State.get
     text <- _remote url
     recordFetched (Core.pretty (url { headers = Nothing })) text
@@ -1826,6 +1840,7 @@ fetchBytes (Local prefix file) = do
         else throwMissingImport (Imported _stack (MissingFile path))
 
 fetchBytes (Remote url) = do
+    logWhen _logImport LogImport ("Fetching " <> Core.pretty (url { headers = Nothing }))
     Status { _remoteBytes } <- State.get
     _remoteBytes url
 
@@ -2378,6 +2393,7 @@ In any expression `p ? q` the opportunistic caching rule says:
                     if not _verifySemanticHash
                         then return (inlined, shared, copied)
                         else do
+                            logWhen _logNF LogNF "Normalizing fallback import for semantic cache"
                             -- Delayed unhashed Code inlining can leave `inlined`
                             -- unnormalized. The semantic cache product is still the
                             -- encoded alpha-beta-normal form.
@@ -2874,6 +2890,27 @@ zoom :: Monad m => Lens' s a -> State.StateT a m r -> State.StateT s m r
 zoom l action = State.StateT $ \s -> do
     (r, a) <- State.runStateT action (view l s)
     return (r, set l a s)
+
+logWhen :: (LogFlags -> Bool) -> LogPhase -> Text -> StateT Status IO ()
+logWhen selector phase message = do
+    Status { _logFlags, _reportLog } <- State.get
+    when (selector _logFlags) $
+        liftIO (_reportLog phase message)
+{-# INLINE logWhen #-}
+
+prettyChained :: Chained -> Text
+prettyChained (Chained (Import (ImportHashed hash importType) mode)) =
+    Core.pretty (Import (ImportHashed hash importType') mode)
+  where
+    importType' = case importType of
+        Remote url -> Remote (url { headers = Nothing })
+        Local Syntax.Absolute (File (Directory cs) name) ->
+            Local Syntax.Absolute (File (Directory (stripTrailingRoot cs)) name)
+        other -> other
+
+    stripTrailingRoot [] = []
+    stripTrailingRoot ["/"] = []
+    stripTrailingRoot (x : xs) = x : stripTrailingRoot xs
 
 {-| This function is used by the @--transitive@ option of the
     @dhall {freeze,format,lint}@ subcommands to determine which dependencies

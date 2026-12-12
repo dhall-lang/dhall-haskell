@@ -6,6 +6,7 @@
 
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns #-}
 
+import Control.Applicative ((<|>))
 import Control.Applicative.Combinators (skipManyTill)
 import Control.Lens                ((^.))
 import Control.Monad.IO.Class      (liftIO)
@@ -29,6 +30,7 @@ import Language.LSP.Protocol.Types
     , FoldingRange (..)
     , FoldingRangeParams (..)
     , Hover (..)
+    , LogMessageParams (LogMessageParams)
     , TextEdit (..)
     , getUri
     , MarkupContent (..)
@@ -60,6 +62,7 @@ import Language.LSP.Protocol.Types
 import Data.Row ((.==))
 #endif
 import Language.LSP.Protocol.Lens (result)
+import qualified Language.LSP.Protocol.Lens as LSP.Lens
 import Test.Tasty
 import Test.Tasty.Hspec
 
@@ -551,7 +554,7 @@ configSpec =
                     ]
                 ])
       parsed `shouldBe`
-        Aeson.Success (ServerConfig (Specify ASCII) 42 False)
+        Aeson.Success (ServerConfig (Specify ASCII) 42 False True True True)
     it "reads noRemote" $ do
       let parsed =
             Aeson.fromJSON
@@ -561,6 +564,18 @@ configSpec =
                 ])
       parsed `shouldBe`
         Aeson.Success (def { noRemote = True } :: ServerConfig)
+    it "reads logging toggles" $ do
+      let parsed =
+            Aeson.fromJSON
+              (Aeson.object
+                [ "vscode-dhall-lsp-server" Aeson..= Aeson.object
+                    [ "logImport" Aeson..= False
+                    , "logTypecheck" Aeson..= False
+                    , "logNF" Aeson..= False
+                    ]
+                ])
+      parsed `shouldBe`
+        Aeson.Success (def { logImport = False, logTypecheck = False, logNF = False } :: ServerConfig)
     it "rejects a malformed section" $
       case Aeson.fromJSON (Aeson.object ["vscode-dhall-lsp-server" Aeson..= (5 :: Int)]) of
         Aeson.Error _ -> return ()
@@ -704,6 +719,7 @@ main = do
   commentTrim <- testSpec "Comment trimming" commentTrimSpec
   clipText <- testSpec "Clip user text" clipTextSpec
   documentLink <- testSpec "Document links" documentLinkSpec
+  logging <- testSpec "Logging" loggingSpec
   defaultMain
     ( testGroup "Tests"
         [ diagnostics,
@@ -722,7 +738,8 @@ main = do
           config,
           commentTrim,
           clipText,
-          documentLink
+          documentLink,
+          logging
         ]
     )
 
@@ -1080,3 +1097,81 @@ definitionSpec dir =
         liftIO $ do
             length links `shouldBe` 2
             shown `shouldSatisfy` all ("lib.dhall" `T.isInfixOf`)
+
+loggingSpec :: Spec
+loggingSpec =
+  describe "Logging" $ do
+    it "logs import resolution and typechecking when opening a document" $
+      runSessionWithConfig (defaultConfig { ignoreLogNotifications = False }) "dhall-lsp-server" fullLatestClientCaps (baseDir "definition") $ do
+        _ <- openDoc "use.dhall" "dhall"
+        logs <- collectLogsUntilDiagnostics
+        liftIO $ do
+          logs `shouldSatisfy` any ("[import] Resolving imports for " `T.isPrefixOf`)
+          logs `shouldSatisfy` any ("[import] Resolving " `T.isPrefixOf`)
+          logs `shouldSatisfy` any ("[typecheck] Typechecking " `T.isPrefixOf`)
+    it "logs normalization when running dhall.server.normalize" $
+      runSessionWithConfig (defaultConfig { ignoreLogNotifications = False }) "dhall-lsp-server" fullLatestClientCaps (baseDir "normalize") $ do
+        docId <- openDoc "Scoped.dhall" "dhall"
+        _ <- collectLogsUntilDiagnostics
+        let TextDocumentIdentifier uri_ = docId
+            selection = Range (Position 0 13) (Position 0 18)
+            cmdArgs = Just [Aeson.toJSON uri_, Aeson.toJSON selection]
+            args = Aeson.decode $ Aeson.encode $ fromJust cmdArgs
+        _ <- sendRequest LSP.SMethod_WorkspaceExecuteCommand (ExecuteCommandParams Nothing "dhall.server.normalize" args)
+        logs <- collectLogsUntilApplyEdit
+        liftIO $
+          logs `shouldSatisfy` any ("[NF] Normalizing selection in " `T.isPrefixOf`)
+    it "respects logImport, logTypecheck, and logNF settings" $
+      let settingsVal = Aeson.object
+            [ "vscode-dhall-lsp-server" Aeson..= Aeson.object
+                [ "logImport" Aeson..= False
+                , "logTypecheck" Aeson..= False
+                , "logNF" Aeson..= False
+                ]
+            ]
+          settingsObj = case settingsVal of
+            Aeson.Object obj -> obj
+            _ -> mempty
+          cfg = defaultConfig
+            { ignoreLogNotifications = False
+#if MIN_VERSION_lsp_test(0,17,0)
+            , lspConfig = settingsObj
+#else
+            , lspConfig = Just settingsVal
+#endif
+            }
+      in runSessionWithConfig cfg "dhall-lsp-server" fullLatestClientCaps (baseDir "definition") $ do
+        _ <- openDoc "use.dhall" "dhall"
+        logs <- collectLogsUntilDiagnostics
+        liftIO $ do
+          logs `shouldSatisfy` all (not . ("[import] " `T.isPrefixOf`))
+          logs `shouldSatisfy` all (not . ("[typecheck] " `T.isPrefixOf`))
+          logs `shouldSatisfy` all (not . ("[NF] " `T.isPrefixOf`))
+
+collectLogsUntilDiagnostics :: Session [T.Text]
+collectLogsUntilDiagnostics =
+    (do _ <- message LSP.SMethod_TextDocumentPublishDiagnostics
+        return []
+    )
+    <|> (do notif <- message LSP.SMethod_WindowLogMessage
+            let LogMessageParams _ txt = notif ^. LSP.Lens.params
+            rest <- collectLogsUntilDiagnostics
+            return (txt : rest)
+        )
+    <|> (do _ <- anyMessage
+            collectLogsUntilDiagnostics
+        )
+
+collectLogsUntilApplyEdit :: Session [T.Text]
+collectLogsUntilApplyEdit =
+    (do _ <- message LSP.SMethod_WorkspaceApplyEdit
+        return []
+    )
+    <|> (do notif <- message LSP.SMethod_WindowLogMessage
+            let LogMessageParams _ txt = notif ^. LSP.Lens.params
+            rest <- collectLogsUntilApplyEdit
+            return (txt : rest)
+        )
+    <|> (do _ <- anyMessage
+            collectLogsUntilApplyEdit
+        )

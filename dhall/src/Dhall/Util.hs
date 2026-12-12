@@ -11,6 +11,8 @@ module Dhall.Util
     , _ERROR
     , _WARNING
     , printWarning
+    , LogPhase(..)
+    , printLog
     , Censor(..)
     , Input(..)
     , Transitivity(..)
@@ -127,6 +129,26 @@ printWarning message = do
             <> message
 
     liftIO $ Data.Text.IO.hPutStrLn IO.stderr warning
+
+-- | Which phase of Dhall evaluation produced a progress log message.
+data LogPhase
+    = LogImport
+    -- ^ Import resolution
+    | LogTypecheck
+    -- ^ Type-checking
+    | LogNF
+    -- ^ Normalization to normal form
+    deriving (Eq, Ord, Show)
+
+-- | Output a progress log message on stderr and flush immediately.
+printLog :: (MonadIO m) => LogPhase -> Text -> m ()
+printLog phase message = liftIO $ do
+    let prefix = case phase of
+            LogImport    -> "[import] "
+            LogTypecheck -> "[typecheck] "
+            LogNF        -> "[NF] "
+    Data.Text.IO.hPutStrLn IO.stderr (prefix <> message)
+    IO.hFlush IO.stderr
 
 get
     :: (String -> Text -> Either ParseError a)

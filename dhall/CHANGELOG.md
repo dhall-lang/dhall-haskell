@@ -1,5 +1,9 @@
 1.42.4
 
+* Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`
+  (`--log-NF`) flags to `dhall`, along with `LogFlags`, `LogPhase`, `logFlags`,
+  and `reportLog` in `Dhall` and `Dhall.Import`, to log import resolution,
+  type-checking, and normalization progress to stderr.
 * `dhall --no-remote` rejects http and https imports used as code, as Text,
   or as Bytes, including integrity-checked cache hits. as Location, local
   files, and env imports are unchanged. This is separate from the Cabal flag
