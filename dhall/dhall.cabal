@@ -245,7 +245,7 @@ Common common
         base16-bytestring           >= 1.0.0.0           ,
         bytestring                                 < 0.13,
         case-insensitive                           < 1.3 ,
-        cborg                       >= 0.2.0.0  && < 0.3 ,
+        cborg >=0.2.0.0 && <0.4 ,
         cborg-json                  >= 0.2.2.0  && < 0.3 ,
         containers                  >= 0.5.8.0  && < 0.9 ,
         contravariant                              < 1.6 ,
