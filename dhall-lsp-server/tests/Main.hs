@@ -1134,7 +1134,11 @@ loggingSpec =
             _ -> mempty
           cfg = defaultConfig
             { ignoreLogNotifications = False
+#if MIN_VERSION_lsp_test(0,17,0)
             , lspConfig = settingsObj
+#else
+            , lspConfig = Just settingsVal
+#endif
             }
       in runSessionWithConfig cfg "dhall-lsp-server" fullLatestClientCaps (baseDir "definition") $ do
         _ <- openDoc "use.dhall" "dhall"
