@@ -173,6 +173,11 @@ data Options = Options
     }
 
 -- | The subcommands for the @dhall@ executable
+-- | Describe an input source for log messages
+describeInput :: Input -> Data.Text.Text
+describeInput StandardInput = "STDIN"
+describeInput (InputFile path) = Data.Text.pack path
+
 data Mode
     = Default
           { file :: Input
@@ -995,7 +1000,7 @@ command (Options {..}) = do
                                 )
                                 status
                     when (Dhall.Import.Types._logNF logFlags) $
-                        Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
+                        Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
                     outcome <- case (maxAllocation, maxOutputSize) of
                         (Nothing, Nothing) ->
                             return
@@ -1025,7 +1030,7 @@ command (Options {..}) = do
                                         )
                                         status
                             when (Dhall.Import.Types._logNF logFlags) $
-                                Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
+                                Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
                             (evaluated, quoteCut) <-
                                 withAllocationLimit maxAllocation evalShared
                             produce inferredType evaluated quoteCut
@@ -1106,12 +1111,12 @@ command (Options {..}) = do
             resolvedExpression <- Dhall.Import.assertNoImports expression
 
             when (Dhall.Import.Types._logTypecheck logFlags) $
-                Dhall.Util.printLog Dhall.Util.LogTypecheck "Typechecking expression"
+                Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
 
             _ <- Dhall.Core.throws (Dhall.TypeCheck.typeOf resolvedExpression)
 
             when (Dhall.Import.Types._logNF logFlags) $
-                Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
+                Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
 
             let normalizedExpression = Dhall.Core.normalize resolvedExpression
 
@@ -1154,7 +1159,7 @@ command (Options {..}) = do
                         return (inferredType, False)
                     Just nbytes -> do
                         when (Dhall.Import.Types._logTypecheck logFlags) $
-                            Dhall.Util.printLog Dhall.Util.LogTypecheck "Typechecking expression"
+                            Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
                         checked <-
                             State.evalStateT
                                 (Dhall.Import.typecheckWithAlreadyCheckedImports
@@ -1304,7 +1309,8 @@ command (Options {..}) = do
                                         && case Dhall.Import.importNormalizationStatus importSemantics of
                                             Dhall.Import.AlreadyNormalized -> False
                                             Dhall.Import.TypecheckedOnly -> True)
-                                    (Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression")
+                                    (Dhall.Util.printLog Dhall.Util.LogNF
+                                        ("Normalizing " <> Dhall.Import.prettyImport import_))
                                 Dhall.Import.alphaBetaNormalForIntegrityHash
                                     status
                                     Nothing
@@ -1320,7 +1326,7 @@ command (Options {..}) = do
                                             )
                                             status
                                 when (Dhall.Import.Types._logNF logFlags) $
-                                    Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
+                                    Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
                                 return
                                     ( Dhall.Core.alphaNormalize
                                         ( Dhall.Import.normalizeLoaded
@@ -1338,7 +1344,7 @@ command (Options {..}) = do
                                     )
                                     status
                         when (Dhall.Import.Types._logNF logFlags) $
-                            Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
+                            Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
                         return
                             ( Dhall.Core.alphaNormalize
                                 ( Dhall.Import.normalizeLoaded
@@ -1486,7 +1492,7 @@ command (Options {..}) = do
                         status
 
             when (Dhall.Import.Types._logNF logFlags) $
-                Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
+                Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
 
             let normalizedExpression =
                     Dhall.Import.normalizeLoaded status sharedExpression
@@ -1528,7 +1534,7 @@ command (Options {..}) = do
                         status
 
             when (Dhall.Import.Types._logNF logFlags) $
-                Dhall.Util.printLog Dhall.Util.LogNF "Normalizing expression"
+                Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
 
             let normalizedExpression =
                     Dhall.Import.normalizeLoaded status sharedExpression

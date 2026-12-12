@@ -169,6 +169,7 @@ module Dhall.Import (
     , importNormalizationStatus
     , alphaBetaNormalForIntegrityHash
     , singleCodeImport
+    , prettyImport
     , lookupCachedImportSemantics
     , HTTPHeader
     , Cycle(..)
@@ -1495,7 +1496,7 @@ loadImportWithSemisemanticCache
                                 resolvedExpr
                                 twinExpr
                         Just typ -> do
-                            logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
+                            logWhen _logImport LogImport ("Semisemantic cache hit (typecheck skipped): " <> prettyChained import_)
                             Status { _stack = stackHere } <- State.get
                             zoom importTypes
                                 (State.modify'
@@ -1503,7 +1504,7 @@ loadImportWithSemisemanticCache
                             finishTypecheckedImport parsedImport resolvedExpr twinExpr
 
                 Just SemisemanticWellTyped -> do
-                    logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
+                    logWhen _logImport LogImport ("Semisemantic cache hit (typecheck skipped): " <> prettyChained import_)
                     recomputeWellTypedHit
                         semisemanticHash
                         parsedImport
@@ -2899,7 +2900,11 @@ logWhen selector phase message = do
 {-# INLINE logWhen #-}
 
 prettyChained :: Chained -> Text
-prettyChained (Chained (Import (ImportHashed hash importType) mode)) =
+prettyChained (Chained import_) = prettyImport import_
+
+-- | Pretty-print an import for log messages (without HTTP headers).
+prettyImport :: Import -> Text
+prettyImport (Import (ImportHashed hash importType) mode) =
     Core.pretty (Import (ImportHashed hash importType') mode)
   where
     importType' = case importType of

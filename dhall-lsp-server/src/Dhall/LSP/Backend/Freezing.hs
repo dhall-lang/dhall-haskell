@@ -71,7 +71,8 @@ computeSemanticHash settings remoteImportMode fileid expr cache = do
                     return (Left err)
                 Right (cache', expr') -> do
                     when (Dhall._logNF (view Dhall.logFlags settings)) $
-                        view Dhall.reportLog settings Dhall.LogNF "Normalizing import for semantic hash"
+                        view Dhall.reportLog settings Dhall.LogNF
+                            ("Normalizing " <> Import.prettyImport (Import.chainedImport (identifierChained fileid)))
                     return
                         (Right
                             ( cache'
@@ -112,7 +113,8 @@ hashCachedSingleImport settings fileid cache expr =
                     Import.AlreadyNormalized -> return ()
                     Import.TypecheckedOnly ->
                         when (Dhall._logNF (view Dhall.logFlags settings)) $
-                            view Dhall.reportLog settings Dhall.LogNF "Normalizing import for semantic hash"
+                            view Dhall.reportLog settings Dhall.LogNF
+                                ("Normalizing " <> Import.prettyImport imp)
                 normal <-
                     Import.alphaBetaNormalForIntegrityHash
                         status

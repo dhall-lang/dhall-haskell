@@ -291,6 +291,9 @@ typeOf src = do
     Just nbytes -> do
       let wrap = if explain env then Dhall.detailed else id
 
+      when (Dhall._logTypecheck (envLogFlags env)) $
+        Util.printLog Util.LogTypecheck "Typechecking REPL input"
+
       (exprType, quoteCut) <-
         case Dhall.typeWithContextBounded nbytes (envContext env) loaded of
           Left  e -> liftIO (wrap (throwIO e))
@@ -306,7 +309,7 @@ normalize e = do
   env <- get
 
   when (Dhall._logNF (envLogFlags env)) $
-      Util.printLog Util.LogNF "Normalizing expression"
+      Util.printLog Util.LogNF "Normalizing REPL input"
 
   return (Dhall.normalizeWithContext (envContext env) e)
 
@@ -317,7 +320,7 @@ normalizeForOutput e = do
   env <- get
 
   when (Dhall._logNF (envLogFlags env)) $
-      Util.printLog Util.LogNF "Normalizing expression"
+      Util.printLog Util.LogNF "Normalizing REPL input"
 
   case replMaxOutputSize (replLimits env) of
     Nothing ->
@@ -337,7 +340,7 @@ typeCheck expression = do
   env <- get
 
   when (Dhall._logTypecheck (envLogFlags env)) $
-      Util.printLog Util.LogTypecheck "Typechecking expression"
+      Util.printLog Util.LogTypecheck "Typechecking REPL input"
 
   let wrap = if explain env then Dhall.detailed else id
 

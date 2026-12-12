@@ -96,6 +96,7 @@ import System.FilePath        (takeDirectory)
 
 import qualified Control.Exception
 import qualified Control.Monad.Trans.State.Strict as State
+import qualified Data.Text
 import qualified Data.Text.IO
 import qualified Dhall.Context
 import qualified Dhall.Core                       as Core
@@ -661,10 +662,11 @@ fromExprWithSettings settings decoder@Decoder{..} expression = do
         Success x -> return x
         Failure e -> Control.Exception.throwIO e
 
-logNFIfEnabled :: HasEvaluateSettings s => s -> IO ()
+logNFIfEnabled :: InputSettings -> IO ()
 logNFIfEnabled settings =
     when (_logNF (view logFlags settings)) $
-        view reportLog settings LogNF "Normalizing expression"
+        view reportLog settings LogNF
+            ("Normalizing " <> Data.Text.pack (view sourceName settings))
 
 -- | Use this function to extract Haskell values directly from Dhall AST.
 --   The intended use case is to allow easy extraction of Dhall values for
