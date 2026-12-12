@@ -63,6 +63,12 @@ data ServerConfig = ServerConfig
   --   as Bytes, including integrity-checked cache hits. as Location, local
   --   files, and env imports are unchanged. Read on each load so a
   --   configuration change applies without restarting the server.
+  , logImport :: Bool
+  -- ^ Log import resolution progress to the LSP client output.
+  , logTypecheck :: Bool
+  -- ^ Log type-checking progress to the LSP client output.
+  , logNF :: Bool
+  -- ^ Log normalization progress to the LSP client output.
   } deriving (Eq, Show)
 
 instance Default ServerConfig where
@@ -70,6 +76,9 @@ instance Default ServerConfig where
     { chosenCharacterSet = AutoInferCharSet
     , maxOutputSize = defaultOutputBytes
     , noRemote = False
+    , logImport = True
+    , logTypecheck = True
+    , logNF = True
     }
 
 -- We need to derive the FromJSON instance manually in order to provide defaults
@@ -87,6 +96,9 @@ instance FromJSON ServerConfig where
           <$> o .:? "character-set" .!= AutoInferCharSet
           <*> o .:? "maxOutputSize" .!= defaultOutputBytes
           <*> o .:? "noRemote" .!= False
+          <*> o .:? "logImport" .!= True
+          <*> o .:? "logTypecheck" .!= True
+          <*> o .:? "logNF" .!= True
 
 data ServerState = ServerState
   { _importCache :: IORef Cache

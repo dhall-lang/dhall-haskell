@@ -65,6 +65,9 @@ Each `dhall-import:` view is also written under `$XDG_CACHE_HOME/dhall-lsp/sourc
 - **Remote imports&nbsp;**
 `vscode-dhall-lsp-server.noRemote`, default `false`, rejects http and https imports used as code, as Text, or as Bytes, including integrity-checked cache hits. as Location, local files, and env imports are unchanged. Diagnostics, hover, completion, and freeze-import read the setting on each request.
 
+- **Progress logging&nbsp;**
+The server logs import resolution, typechecking, and normalization progress to the LSP client output (`window/logMessage`) and to `--log` when enabled. `vscode-dhall-lsp-server.logImport`, `vscode-dhall-lsp-server.logTypecheck`, and `vscode-dhall-lsp-server.logNF` each default to `true`.
+
 - **Clickable imports&nbsp;**
 Local and remote imports are underlined and clickable. If the buffer has a syntax error, the links come from the last successful parse, the same fallback navigation uses. A parse failure is not logged as a document-link error.
 

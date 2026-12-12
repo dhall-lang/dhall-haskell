@@ -209,6 +209,8 @@ load settings remoteImportMode (FileIdentifier chained) expr cache@Cache { cache
           .  set Import.substitutions   (view Dhall.substitutions settings)
           .  set Import.normalizer      (view Dhall.normalizer settings)
           .  set Import.startingContext (view Dhall.startingContext settings)
+          .  set Import.logFlags        (view Dhall.logFlags settings)
+          .  set Import.reportLog       (view Dhall.reportLog settings)
           $ Import.emptyStatusWithManager (view Dhall.newManager settings) ""
 
   let status = -- reuse cache and import graph
@@ -264,6 +266,8 @@ loadCollected settings remoteImportMode (FileIdentifier chained) expr cache@Cach
           .  set Import.substitutions   (view Dhall.substitutions settings)
           .  set Import.normalizer      (view Dhall.normalizer settings)
           .  set Import.startingContext (view Dhall.startingContext settings)
+          .  set Import.logFlags        (view Dhall.logFlags settings)
+          .  set Import.reportLog       (view Dhall.reportLog settings)
           $ Import.emptyStatusWithManager (view Dhall.newManager settings) ""
 
   let status =
