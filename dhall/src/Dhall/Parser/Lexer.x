@@ -597,7 +597,10 @@ takeBlockComment = go 0 1
         | Text.isPrefixOf "-}" t =
             go (n + 2) (d - 1) (Text.drop 2 t)
         | otherwise =
-            go (n + 1) d (Text.drop 1 t)
+            let (run, rest) = Text.break (\c -> c == '-' || c == '{') t
+            in  if Text.null run
+                    then go (n + 1) d (Text.drop 1 t)
+                    else go (n + Text.length run) d rest
 
 beginComment :: AlexInput -> Int -> Alex Tok
 beginComment inp len = do
