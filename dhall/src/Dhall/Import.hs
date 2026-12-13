@@ -232,7 +232,10 @@ import Dhall.Syntax
 import Unsafe.Coerce (unsafeCoerce)
 import System.FilePath ((</>))
 import System.IO (stderr)
-import Text.Megaparsec (SourcePos (SourcePos), mkPos)
+import Text.Megaparsec
+    ( SourcePos (SourcePos, sourceName, sourceLine, sourceColumn)
+    , mkPos
+    )
 
 #ifdef WITH_HTTP
 import Dhall.Import.HTTP
@@ -285,9 +288,6 @@ import qualified System.Directory                            as Directory
 import qualified System.Environment
 import qualified System.FilePath                             as FilePath
 import qualified System.Info
-import qualified Text.Megaparsec
-import qualified Text.Parser.Combinators
-import qualified Text.Parser.Token
 
 {- $setup
 
@@ -1438,16 +1438,9 @@ loadImportWithSemisemanticCache
         Env env -> return $ Text.unpack env
         Missing -> throwM (MissingImports [])
 
-    let parser = unParser $ do
-            Text.Parser.Token.whiteSpace
-            r <- Dhall.Parser.expr
-            Text.Parser.Combinators.eof
-            return r
-
-    parsedImport <- case Text.Megaparsec.parse parser path text of
-        Left  errInfo ->
-            throwMissingImport (Imported _stack (ParseError errInfo text))
-        Right expr    -> return expr
+    parsedImport <- case Dhall.Parser.exprFromText path text of
+        Left err   -> throwMissingImport (Imported _stack err)
+        Right expr -> return expr
 
     Status { _collectedImportErrors = errorsBefore, _embeddedHoleCount = holesBefore } <-
         State.get
