@@ -435,7 +435,7 @@ Library
     Autogen-Modules:
         Paths_dhall
     Build-Tool-Depends:
-        alex:alex >= 3.4 && < 4,
+        alex:alex >= 3.2.6 && < 4,
         happy:happy >= 1.20 && < 3
     if flag(with-http)
       Other-Modules:
