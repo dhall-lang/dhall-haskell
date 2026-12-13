@@ -5,6 +5,7 @@
 module Dhall.Test.Import where
 
 import Control.Exception (Exception, SomeException)
+import qualified Data.IORef as IORef
 import Data.Text         (Text)
 import Data.Void         (Void)
 #if __GLASGOW_HASKELL__ >= 906
@@ -97,6 +98,7 @@ getTests = do
                 , omittingImportSourcesLeavesResolutionUnchanged
                 , invalidSubstitutionKeepsParseSource
                 , noRemoteTests
+                , logFlagsTests
                 ]
 
     return testTree
@@ -726,3 +728,89 @@ assertPathAbsent fragment paths =
     Tasty.HUnit.assertBool
         (fragment ++ " unexpectedly in " ++ show paths)
         (all (not . List.isInfixOf fragment) paths)
+
+logFlagsTests :: TestTree
+logFlagsTests =
+    Tasty.testGroup "progress logging"
+        [ Tasty.HUnit.testCase "defaultLogFlags emits no logs" $
+            Temp.withSystemTempDirectory "dhall-log-test" $ \dir -> do
+                Text.IO.writeFile (dir </> "dep.dhall") "1 + 2\n"
+                events <- runWithLogs dir Import.defaultLogFlags "./dep.dhall"
+                Tasty.HUnit.assertEqual "expected no logs" [] events
+        , Tasty.HUnit.testCase "logImport logs uncached resolution and cache hits" $
+            Temp.withSystemTempDirectory "dhall-log-test" $ \dir ->
+                Temp.withSystemTempDirectory "dhall-log-cache" $ \cacheDir ->
+                    Exception.bracket
+                        (setEnv "XDG_CACHE_HOME" cacheDir)
+                        (\_ -> unsetEnv "XDG_CACHE_HOME")
+                        $ \_ -> do
+                            Text.IO.writeFile (dir </> "dep.dhall") "1 + 2\n"
+                            let flags = Import.defaultLogFlags { Import._logImport = True }
+                            firstRun <- runWithLogs dir flags "./dep.dhall"
+                            Tasty.HUnit.assertBool
+                                ("expected Resolving log in " ++ show firstRun)
+                                (any (\(p, m) -> p == Import.LogImport && "Resolving" `Text.isInfixOf` m) firstRun)
+                            Tasty.HUnit.assertBool
+                                ("expected no typecheck/NF logs in " ++ show firstRun)
+                                (all (\(p, _) -> p == Import.LogImport) firstRun)
+
+                            secondRun <- runWithLogs dir flags "./dep.dhall"
+                            Tasty.HUnit.assertBool
+                                ("expected Semisemantic cache hit log in " ++ show secondRun)
+                                (any (\(p, m) -> p == Import.LogImport && "Semisemantic cache hit" `Text.isInfixOf` m) secondRun)
+        , Tasty.HUnit.testCase "logTypecheck and logNF log typechecking and normalization" $
+            Temp.withSystemTempDirectory "dhall-log-test" $ \dir -> do
+                Text.IO.writeFile (dir </> "dep.dhall") "1 + 2\n"
+                logRef <- IORef.newIORef []
+                let flags = Import.LogFlags True True True
+                    settings =
+                          Lens.set Dhall.rootDirectory dir
+                        . Lens.set Dhall.logFlags flags
+                        . Lens.set Dhall.reportLog (\p m -> IORef.modifyIORef' logRef ((p, m) :))
+                        $ Dhall.defaultInputSettings
+                _ <- Dhall.inputExprWithSettings settings "./dep.dhall"
+                events <- fmap reverse (IORef.readIORef logRef)
+                Tasty.HUnit.assertBool
+                    ("expected LogImport in " ++ show events)
+                    (any ((== Import.LogImport) . fst) events)
+                Tasty.HUnit.assertBool
+                    ("expected LogTypecheck in " ++ show events)
+                    (any ((== Import.LogTypecheck) . fst) events)
+                Tasty.HUnit.assertBool
+                    ("expected LogNF in " ++ show events)
+                    (any ((== Import.LogNF) . fst) events)
+        , Tasty.HUnit.testCase "remote import logs omit header secrets" $ do
+            logRef <- IORef.newIORef []
+            let flags = Import.defaultLogFlags { Import._logImport = True }
+                code = "https://example.com/secret.dhall using [{ mapKey = \"Authorization\", mapValue = \"Bearer topsecret\" }]"
+            parsed <- Core.throws (Parser.exprFromText "(test)" code)
+            let status =
+                    (Import.emptyStatus ".")
+                        { Import._remote = \_ -> return "1 + 2\n"
+                        , Import._logFlags = flags
+                        , Import._reportLog = \p m -> IORef.modifyIORef' logRef ((p, m) :)
+                        }
+            _ <- State.evalStateT (Import.loadWith parsed) status
+            events <- fmap reverse (IORef.readIORef logRef)
+            Tasty.HUnit.assertBool
+                ("expected Resolving log in " ++ show events)
+                (any (\(_, m) -> "Resolving https://example.com/secret.dhall" `Text.isInfixOf` m) events)
+            Tasty.HUnit.assertBool
+                ("expected Fetching log in " ++ show events)
+                (any (\(_, m) -> "Fetching https://example.com/secret.dhall" `Text.isInfixOf` m) events)
+            Tasty.HUnit.assertBool
+                ("header secret leaked in " ++ show events)
+                (all (\(_, m) -> not ("topsecret" `Text.isInfixOf` m)) events)
+        ]
+  where
+    runWithLogs dir flags code = do
+        logRef <- IORef.newIORef []
+        parsed <- Core.throws (Parser.exprFromText "(test)" code)
+        let status =
+                (Import.emptyStatus dir)
+                    { Import._logFlags = flags
+                    , Import._reportLog = \p m -> IORef.modifyIORef' logRef ((p, m) :)
+                    }
+        resolved <- State.evalStateT (Import.loadWith parsed) status
+        _ <- State.evalStateT (Import.typecheckLoaded parsed resolved) status
+        fmap reverse (IORef.readIORef logRef)

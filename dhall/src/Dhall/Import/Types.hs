@@ -139,6 +139,25 @@ type OriginHeaders = HashMap Text [HTTPHeader]
 -}
 data CacheWarning = CacheNotWarned | CacheWarned
 
+-- | Which phases emit progress messages during import resolution,
+--   type-checking, and normalization.
+data LogFlags = LogFlags
+    { _logImport :: !Bool
+    -- ^ Log import resolution progress
+    , _logTypecheck :: !Bool
+    -- ^ Log type-checking progress
+    , _logNF :: !Bool
+    -- ^ Log normalization progress
+    } deriving (Eq, Show)
+
+-- | Default 'LogFlags': all logging disabled.
+defaultLogFlags :: LogFlags
+defaultLogFlags = LogFlags
+    { _logImport = False
+    , _logTypecheck = False
+    , _logNF = False
+    }
+
 -- | State threaded throughout the import process
 data Status = Status
     { _stack :: NonEmpty Chained
@@ -230,6 +249,12 @@ data Status = Status
 
     , _reportWarning :: Text -> IO ()
     -- ^ Action to report warnings with (defaults to writing to stderr)
+
+    , _logFlags :: LogFlags
+    -- ^ Which phases emit progress messages (defaults to 'defaultLogFlags')
+
+    , _reportLog :: Dhall.Util.LogPhase -> Text -> IO ()
+    -- ^ Action to report progress log messages with (defaults to writing to stderr)
 
     , _getHomeDirectory :: IO FilePath
     -- ^ Action to get the home directory for resolving @~@ imports (special case for Windows tests)
@@ -362,6 +387,10 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
 
     _reportWarning = Dhall.Util.printWarning
 
+    _logFlags = defaultLogFlags
+
+    _reportLog = Dhall.Util.printLog
+
     _getHomeDirectory = Directory.getHomeDirectory
 
     _importErrorMode = FailFast
@@ -458,6 +487,14 @@ cacheWarning = lens _cacheWarning (\s x -> s { _cacheWarning = x })
 -- | Lens from a `Status` to its `_reportWarning` field
 reportWarning :: Lens' Status (Text -> IO ())
 reportWarning = lens _reportWarning (\s x -> s { _reportWarning = x })
+
+-- | Lens from a `Status` to its `_logFlags` field
+logFlags :: Lens' Status LogFlags
+logFlags = lens _logFlags (\s x -> s { _logFlags = x })
+
+-- | Lens from a `Status` to its `_reportLog` field
+reportLog :: Lens' Status (Dhall.Util.LogPhase -> Text -> IO ())
+reportLog = lens _reportLog (\s x -> s { _reportLog = x })
 
 -- | Lens from a `Status` to its `_importErrorMode` field
 importErrorMode :: Lens' Status ImportErrorMode
