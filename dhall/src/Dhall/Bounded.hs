@@ -182,12 +182,10 @@ runLimited :: Maybe Int64 -> Maybe Int -> IO a -> IO (Either WorkLimit a)
 runLimited allocation timeoutMicros action = mask $ \restore -> do
     box <- newEmptyMVar
     worker <- forkIO $ restore $ do
-        case allocation of
-            Nothing -> return ()
-            Just bytes -> do
-                setAllocationCounter bytes
-                enableAllocationLimit
-        outcome <- try action
+        -- The limit must be armed inside 'try'.  A limit armed first can fire
+        -- before the handler exists, and the worker then dies without
+        -- filling @box@.
+        outcome <- try (withAllocationLimit allocation action)
         void $ tryPutMVar box $ case outcome of
             Right value ->
                 Got value
