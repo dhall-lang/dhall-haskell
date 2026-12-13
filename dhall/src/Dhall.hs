@@ -36,6 +36,11 @@ module Dhall
     , newManager
     , remoteImportMode
     , reportWarning
+    , LogFlags(..)
+    , defaultLogFlags
+    , LogPhase(..)
+    , logFlags
+    , reportLog
     , defaultInputSettings
     , InputSettings
     , defaultEvaluateSettings
@@ -66,11 +71,19 @@ module Dhall
     ) where
 
 import Control.Applicative    (Alternative, empty)
+import Control.Monad          (when)
 import Control.Monad.Catch    (MonadThrow, throwM)
 import Data.Either.Validation (Validation (..))
 import Data.Maybe             (isNothing)
 import Data.Void              (Void, absurd)
-import Dhall.Import           (ImportRef, Imported (..), Status)
+import Dhall.Import
+    ( ImportRef
+    , Imported (..)
+    , LogFlags (..)
+    , LogPhase (..)
+    , Status
+    , defaultLogFlags
+    )
 import Dhall.Parser           (Src (..))
 import Dhall.Syntax           (Expr (..), Import)
 import Dhall.TypeCheck        (DetailedTypeError (..), TypeError)
@@ -83,6 +96,7 @@ import System.FilePath        (takeDirectory)
 
 import qualified Control.Exception
 import qualified Control.Monad.Trans.State.Strict as State
+import qualified Data.Text
 import qualified Data.Text.IO
 import qualified Dhall.Context
 import qualified Dhall.Core                       as Core
@@ -139,6 +153,8 @@ data EvaluateSettings = EvaluateSettings
   , _newManager        :: IO Dhall.Import.Manager
   , _remoteImportMode  :: Dhall.Import.RemoteImportMode
   , _reportWarning     :: Text -> IO ()
+  , _logFlags          :: LogFlags
+  , _reportLog         :: LogPhase -> Text -> IO ()
   }
 
 -- | Default evaluation settings: no extra entries in the initial
@@ -153,6 +169,8 @@ defaultEvaluateSettings = EvaluateSettings
   , _newManager       = Dhall.Import.defaultNewManager
   , _remoteImportMode = Dhall.Import.AllowRemoteImports
   , _reportWarning    = Dhall.Util.printWarning
+  , _logFlags         = defaultLogFlags
+  , _reportLog        = Dhall.Util.printLog
   }
 
 -- | Access the starting context used for evaluation and type-checking.
@@ -212,6 +230,22 @@ reportWarning
 reportWarning =
     evaluateSettings
         . lens _reportWarning (\s x -> s { _reportWarning = x })
+
+-- | Access the progress logging flags.
+logFlags
+  :: (HasEvaluateSettings s)
+  => Lens' s LogFlags
+logFlags =
+    evaluateSettings
+        . lens _logFlags (\s x -> s { _logFlags = x })
+
+-- | Access the progress logging action.
+reportLog
+  :: (HasEvaluateSettings s)
+  => Lens' s (LogPhase -> Text -> IO ())
+reportLog =
+    evaluateSettings
+        . lens _reportLog (\s x -> s { _reportLog = x })
 
 -- | @since 1.16
 class HasEvaluateSettings s where
@@ -448,6 +482,8 @@ emptyStatusWithSettings EvaluateSettings{..} rootDir =
             .  Lens.set Dhall.Import.startingContext  _startingContext
             .  Lens.set Dhall.Import.remoteImportMode _remoteImportMode
             .  Lens.set Dhall.Import.reportWarning    _reportWarning
+            .  Lens.set Dhall.Import.logFlags         _logFlags
+            .  Lens.set Dhall.Import.reportLog        _reportLog
 
 -- | Normalize an expression, using the supplied `InputSettings`
 normalizeWithSettings :: InputSettings -> Expr Src Void -> Expr Src Void
@@ -501,6 +537,8 @@ inputWithSettings settings decoder@Decoder{..} text = do
     (resolved, shared, status) <- resolveKeeping settings (retainSharedBodies settings) False parsed
 
     expectLoaded decoder parsed resolved status
+
+    logNFIfEnabled settings
 
     let normalized = normalizeResolved settings status shared resolved
 
@@ -579,6 +617,8 @@ inputExprWithSettings settings text = do
 
     typecheckLoadedSettings parsed resolved status
 
+    logNFIfEnabled settings
+
     pure (normalizeResolved settings status shared resolved)
 
 {-| Interpret a Dhall Expression
@@ -596,6 +636,8 @@ interpretExprWithSettings settings parsed = do
 
     typecheckLoadedSettings parsed resolved status
 
+    logNFIfEnabled settings
+
     pure (normalizeResolved settings status shared resolved)
 
 {- | Decode a Dhall expression
@@ -612,11 +654,19 @@ fromExprWithSettings settings decoder@Decoder{..} expression = do
 
     expectLoaded decoder expression resolved status
 
+    logNFIfEnabled settings
+
     let normalized = normalizeResolved settings status shared resolved
 
     case extract normalized of
         Success x -> return x
         Failure e -> Control.Exception.throwIO e
+
+logNFIfEnabled :: InputSettings -> IO ()
+logNFIfEnabled settings =
+    when (_logNF (view logFlags settings)) $
+        view reportLog settings LogNF
+            ("Normalizing " <> Data.Text.pack (view sourceName settings))
 
 -- | Use this function to extract Haskell values directly from Dhall AST.
 --   The intended use case is to allow easy extraction of Dhall values for
