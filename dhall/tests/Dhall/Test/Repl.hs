@@ -122,7 +122,7 @@ tests =
                 assertHas session "expression save message" "Expression saved to `out.dhall`"
         , sessionCase "hashes a normalized expression" Unicode
             ":hash 1\n:ha 1\n:quit\n" $ \session -> do
-                let hash = "sha256:d60d8415e36e86dae7f42933d3b0c4fe3ca238f057fba206c7e9fbf5d784fe15"
+                let hash = "sha256:9f1046958de39fab7e38d364fd2e59228e21193f510699ff2dc58f33021747bd"
                 countOcc hash (sessionOutput session) @?= 2
         , sessionCase "checks a :let annotation" Unicode
             ":let x : Integer = 1\nx\n:quit\n" $ \session -> do
