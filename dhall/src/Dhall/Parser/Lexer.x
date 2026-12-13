@@ -1,685 +1,789 @@
 {
 {-# LANGUAGE BangPatterns      #-}
+{-# LANGUAGE CPP               #-}
+{-# LANGUAGE MagicHash         #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE UnboxedTuples     #-}
+{-# OPTIONS_GHC -Wno-unused-imports -Wno-missing-signatures -Wno-unused-matches -Wno-name-shadowing -Wno-incomplete-patterns -Wno-unused-top-binds -Wno-tabs #-}
+
+{-| The lexer used by "Dhall.Parser.Grammar".
+
+    The Alex automaton recognizes keywords, builtins, labels, operators and
+    the prefixes of literals and imports.  Whitespace, comments, the bodies
+    of text literals, digit runs and imports are scanned by hand: nested
+    block comments and string interpolation are not regular, and the
+    remaining cases are faster or simpler outside the automaton.
+
+    After every token the lexer skips the following whitespace, so each token
+    knows where the next one starts.  The grammar uses that both to enforce
+    the places where the standard requires whitespace and to build the
+    whitespace 'Src' spans that "Dhall.Parser.Expression" records.
+-}
 module Dhall.Parser.Lexer
-    ( Alex(..)
-    , AlexPosn(..)
-    , runAlex
-    , alexMonadScan
-    , alexError
-    , alexGetInput
-    , alexSetInput
-    , AlexUserState(..)
-    , alexInitUserState
-    , alexGetUserState
-    , alexSetUserState
+    ( LexState
+    , LexError(..)
+    , Next(..)
+    , initLexState
+    , nextToken
+    , lexTokenCount
     ) where
 
 import Data.Bits       ((.&.))
-import Data.Char       (GeneralCategory (..), chr, generalCategory, isHexDigit)
-import Data.List       (foldl')
 import Data.Text       (Text)
-import Numeric         (readHex)
-import Numeric.Natural (Natural)
-import Text.Megaparsec (SourcePos(..), mkPos)
-
-import Dhall.Parser.Combinators (Parser(..), unParser)
+import Data.Word       (Word8)
 import Dhall.Parser.TokenType
-import Dhall.Syntax             (CharacterSet(..))
+import Dhall.Src       (Src)
+import Dhall.Syntax
+import Numeric.Natural (Natural)
 
+import qualified Data.ByteString          as ByteString
 import qualified Data.ByteString.Base16   as Base16
+import qualified Data.Char                as Char
 import qualified Data.Text                as Text
+import qualified Data.Text.Array          as A
 import qualified Data.Text.Encoding       as Text.Encoding
-import qualified Dhall.Parser.Expression as Expression
-import qualified Dhall.Parser.Token      as Token
+import qualified Data.Text.Internal       as TI
+import qualified Data.Text.Unsafe         as U
+import qualified Dhall.Crypto
+import qualified Dhall.Parser.Combinators as Combinators
+import qualified Dhall.Parser.Expression  as Expression
+import qualified Dhall.Parser.Token       as Token
 import qualified Text.Megaparsec
 }
 
-%wrapper "monadUserState-strict-text"
-%encoding "utf8"
+$digit  = [0-9]
+$hexdig = [0-9A-Fa-f]
+$bindig = [01]
+$alpha  = [A-Za-z]
+$ident0 = [A-Za-z_]
+$ident1 = [A-Za-z0-9_\-\/]
+$quoted = [\x20-\x5F\x61-\x7E]
+$posix  = [\x20-\x21\x23-\x3C\x3E-\x5B\x5D-\x7E]
 
-$digit    = [0-9]
-$hexdig   = [0-9A-Fa-f]
-$bindig   = [01]
-$ident0   = [A-Za-z_]
-$ident1   = [A-Za-z0-9_\x2D\x2F]
-$dqplain  = [^\x22\x24\x5C]
-$sqplain  = [^\x27\x24]
-@ident    = $ident0 $ident1*
-@natural  = [1-9] $digit* | 0
-@integer  = [\+\-] @natural
-@exp      = [eE] [\+\-]? $digit+
-@double   = [\+\-]? $digit+ ("." $digit+ @exp? | @exp)
-@bytes    = "0x" \" ($hexdig $hexdig)* \"
-@date     = $digit $digit $digit $digit "-" $digit $digit "-" $digit $digit
-@time     = $digit $digit ":" $digit $digit ":" $digit $digit ("." $digit+)?
-@tzh      = [\+\-] $digit $digit ":" $digit $digit
+@date   = $digit{4} "-" $digit{2} "-" $digit{2}
+@time   = $digit{2} ":" $digit{2} ":" $digit{2} ("." $digit+)?
+@tzh    = [\+\-] $digit{2} ":" $digit{2}
+@posixc = $posix | \\ [\"\\abfnrtv]
 
 tokens :-
 
-<0>  $white                               { whiteRun }
-<0>  \r\n                               { trivia }
-<0>  "--" [^\n]* \n                     { trivia }
-<0>  "--" [^\n]* \r\n                   { trivia }
-<0>  "--" [^\n]*                        { trivia }
-<0>  "{-"                               { beginComment }
+"if"                { AFixed TkIf }
+"then"              { AFixed TkThen }
+"else"              { AFixed TkElse }
+"let"               { AFixed TkLet }
+"in"                { AFixed TkIn }
+"as"                { AFixed TkAs }
+"using"             { AFixed TkUsing }
+"merge"             { AFixed TkMerge }
+"missing"           { AFixed TkMissing }
+"Some"              { AFixed TkSome }
+"toMap"             { AFixed TkToMap }
+"assert"            { AFixed TkAssert }
+"with"              { AFixed TkWith }
+"showConstructor"   { AFixed TkShowConstructor }
+"forall"            { AFixed (TkForall ASCII) }
+∀                   { AFixed (TkForall Unicode) }
+"Infinity"          { AFixed TkInfinity }
+"-Infinity"         { AFixed TkMinusInfinity }
+"NaN"               { AFixed TkNaN }
 
-<0>  "#!" [^\n]* \n                     { shebang }
-<0>  "#!" [^\n]* \r\n                   { shebang }
+"Natural/fold"      { ABuiltin NaturalFold "Natural/fold" }
+"Natural/build"     { ABuiltin NaturalBuild "Natural/build" }
+"Natural/isZero"    { ABuiltin NaturalIsZero "Natural/isZero" }
+"Natural/even"      { ABuiltin NaturalEven "Natural/even" }
+"Natural/odd"       { ABuiltin NaturalOdd "Natural/odd" }
+"Natural/toInteger" { ABuiltin NaturalToInteger "Natural/toInteger" }
+"Natural/show"      { ABuiltin NaturalShow "Natural/show" }
+"Natural/subtract"  { ABuiltin NaturalSubtract "Natural/subtract" }
+"Integer/toDouble"  { ABuiltin IntegerToDouble "Integer/toDouble" }
+"Integer/show"      { ABuiltin IntegerShow "Integer/show" }
+"Integer/negate"    { ABuiltin IntegerNegate "Integer/negate" }
+"Integer/clamp"     { ABuiltin IntegerClamp "Integer/clamp" }
+"Double/show"       { ABuiltin DoubleShow "Double/show" }
+"List/build"        { ABuiltin ListBuild "List/build" }
+"List/fold"         { ABuiltin ListFold "List/fold" }
+"List/length"       { ABuiltin ListLength "List/length" }
+"List/head"         { ABuiltin ListHead "List/head" }
+"List/last"         { ABuiltin ListLast "List/last" }
+"List/indexed"      { ABuiltin ListIndexed "List/indexed" }
+"List/reverse"      { ABuiltin ListReverse "List/reverse" }
+"Text/show"         { ABuiltin TextShow "Text/show" }
+"Text/replace"      { ABuiltin TextReplace "Text/replace" }
+"Date/show"         { ABuiltin DateShow "Date/show" }
+"Time/show"         { ABuiltin TimeShow "Time/show" }
+"TimeZone/show"     { ABuiltin TimeZoneShow "TimeZone/show" }
+"Bool"              { ABuiltin Bool "Bool" }
+"True"              { ABuiltin (BoolLit True) "True" }
+"False"             { ABuiltin (BoolLit False) "False" }
+"Optional"          { ABuiltin Optional "Optional" }
+"None"              { ABuiltin None "None" }
+"Natural"           { ABuiltin Natural "Natural" }
+"Integer"           { ABuiltin Integer "Integer" }
+"Double"            { ABuiltin Double "Double" }
+"Text"              { ABuiltin Text "Text" }
+"Bytes"             { ABuiltin Bytes "Bytes" }
+"Date"              { ABuiltin Date "Date" }
+"Time"              { ABuiltin Time "Time" }
+"TimeZone"          { ABuiltin TimeZone "TimeZone" }
+"List"              { ABuiltin List "List" }
+"Type"              { ABuiltin (Const Type) "Type" }
+"Kind"              { ABuiltin (Const Kind) "Kind" }
+"Sort"              { ABuiltin (Const Sort) "Sort" }
 
-<0>  "if"                               { keyword TkIf }
-<0>  "then"                             { keyword TkThen }
-<0>  "else"                             { keyword TkElse }
-<0>  "let"                              { keyword TkLet }
-<0>  "in"                               { keyword TkIn }
-<0>  "as"                               { keyword TkAs }
-<0>  "using"                            { keyword TkUsing }
-<0>  "merge"                            { keyword TkMerge }
-<0>  "toMap"                            { keyword TkToMap }
-<0>  "showConstructor"                  { keyword TkShowConstructor }
-<0>  "assert"                           { keyword TkAssert }
-<0>  "with"                             { keyword TkWith }
-<0>  "Some"                             { keyword TkSome }
-<0>  "missing"                          { keyword TkMissing }
-<0>  "forall"                           { keyword (TkForall ASCII) }
-<0>  ∀                                  { keyword (TkForall Unicode) }
-<0>  "Infinity"                         { emitKind (TkInfinity False) }
-<0>  "+Infinity"                        { emitKind (TkInfinity False) }
-<0>  "-Infinity"                        { emitKind (TkInfinity True) }
-<0>  "NaN"                              { emitKind TkNaN }
+$ident0 $ident1*    { ALabel }
+\x60 $quoted* \x60  { AQuotedLabel }
 
-<0>  "||"                               { emitKind TkOr }
-<0>  "&&"                               { emitKind TkAnd }
-<0>  "++"                               { emitKind TkTextAppend }
-<0>  "//"                               { slashSlashTok }
-<0>  "/"                                { slashTok }
-<0>  "==="                              { emitKind (TkEquiv ASCII) }
-<0>  "=="                               { emitKind TkEQ }
-<0>  "!="                               { emitKind TkNE }
-<0>  "->"                               { emitKind (TkArrow ASCII) }
-<0>  "::"                               { emitKind TkDoubleColon }
-<0>  ∧                                  { emitKind (TkCombine Unicode) }
-<0>  ⩓                                  { emitKind (TkCombineTypes Unicode) }
-<0>  ⫽                                  { emitKind (TkPrefer Unicode) }
-<0>  ≡                                  { emitKind (TkEquiv Unicode) }
-<0>  →                                  { emitKind (TkArrow Unicode) }
-<0>  λ                                  { emitKind (TkLambda Unicode) }
-<0>  \\                                 { emitKind (TkLambda ASCII) }
+"||"                { AFixed TkOr }
+"&&"                { AFixed TkAnd }
+"++"                { AFixed TkTextAppend }
+"+"                 { AFixed TkPlus }
+"*"                 { AFixed TkTimes }
+"#"                 { AFixed TkListAppend }
+"?"                 { AFixed TkImportAlt }
+"==="               { AFixed (TkEquiv ASCII) }
+"=="                { AFixed TkEQ }
+"="                 { AFixed TkEqual }
+"!="                { AFixed TkNE }
+"->"                { AFixed (TkArrow ASCII) }
+"//" \\ \\          { AFixed (TkCombineTypes ASCII) }
+"//"                { AFixed (TkPrefer ASCII) }
+"/" \\              { AFixed (TkCombine ASCII) }
+"::"                { AFixed TkComplete }
+":"                 { AFixed TkColon }
+"."                 { AFixed TkDot }
+"@"                 { AFixed TkAt }
+","                 { AFixed TkComma }
+"|"                 { AFixed TkBar }
+"{"                 { ABraceL }
+"}"                 { ABraceR }
+"["                 { AFixed TkBrackL }
+"]"                 { AFixed TkBrackR }
+"<"                 { AFixed TkAngleL }
+">"                 { AFixed TkAngleR }
+"("                 { AFixed TkParenL }
+")"                 { AFixed TkParenR }
+\\                  { AFixed (TkLambda ASCII) }
+λ                   { AFixed (TkLambda Unicode) }
+→                   { AFixed (TkArrow Unicode) }
+≡                   { AFixed (TkEquiv Unicode) }
+∧                   { AFixed (TkCombine Unicode) }
+⩓                   { AFixed (TkCombineTypes Unicode) }
+⫽                   { AFixed (TkPrefer Unicode) }
 
-<0>  "+"                                { emitKind TkPlus }
-<0>  "*"                                { emitKind TkTimes }
-<0>  "#"                                { emitKind TkListAppend }
-<0>  "?"                                { emitKind TkImportAlt }
-<0>  "."                                { emitKind TkDot }
-<0>  "="                                { emitKind TkEqual }
-<0>  ":"                                { emitKind TkColon }
-<0>  "@"                                { emitKind TkAt }
-<0>  "{"                                { openBrace }
-<0>  "}"                                { closeBrace }
-<0>  "["                                { emitKind TkBrackL }
-<0>  "]"                                { emitKind TkBrackR }
-<0>  "<"                                { emitKind TkAngleL }
-<0>  ">"                                { emitKind TkAngleR }
-<0>  "("                                { emitKind TkParenL }
-<0>  ")"                                { emitKind TkParenR }
-<0>  "|"                                { emitKind TkBar }
-<0>  ","                                { emitKind TkComma }
+\"                  { ADoubleQuote }
+"''" \n             { ASingleQuote }
+"''" \r \n          { ASingleQuote }
 
-<0>  ` [^`]* `                          { quotedLabel }
-<0>  \"                                 { beginDq }
-<0>  "''" \r\n                          { beginSq }
-<0>  "''" \n                            { beginSq }
+"./"                { APath }
+"../"               { APath }
+"~/"                { APath }
+"/"                 { APath }
+"http://"           { AHttp 4 }
+"https://"          { AHttp 5 }
+"env:" [A-Za-z_] [A-Za-z0-9_]*    { AEnv }
+"env:" \" @posixc+ \"             { AEnv }
+"sha256:" $hexdig{64}             { AHash }
 
-<0>  "env:"                             { extendEnv }
-<0>  "http://"                          { extendHttp }
-<0>  "https://"                         { extendHttp }
-<0>  "sha256:"                          { extendHash }
-<0>  "../"                              { extendPath }
-<0>  "./"                               { extendPath }
-<0>  "~/"                               { extendPath }
+[\+\-]? $digit      { ANumber }
+"0x" $hexdig        { AHexNatural }
+"0b" $bindig        { ABinNatural }
+[\+\-] "0x" $hexdig { ASignedHex }
+[\+\-] "0b" $bindig { ASignedBin }
+"0x" \" ($hexdig $hexdig)* \"     { ABytes }
 
-<0>  @date T @time (@tzh | Z | z)?      { temporalTok }
-<0>  @date t @time (@tzh | Z | z)?      { temporalTok }
-<0>  @time @tzh                         { temporalTok }
-<0>  @date                              { temporalTok }
-<0>  @time                              { temporalTok }
-<0>  @time (Z | z)                       { temporalTok }
-<0>  @tzh                               { temporalTok }
-
-<0>  @bytes                             { bytesTok }
-<0>  [\+\-] "0x" $hexdig                 { signedHexNaturalTok }
-<0>  [\+\-] "0b" $bindig                 { signedBinNaturalTok }
-<0>  "0x" $hexdig                       { hexNaturalTok }
-<0>  "0b" $bindig                       { binNaturalTok }
-<0>  [\+\-]? [0-9]                      { numberTok }
-<0>  @ident                             { identTok }
-
-<strDq> \"                              { endDq }
-<strDq> "${"                            { interpOpen }
-<strDq> \\                              { dqEscape }
-<strDq> $dqplain                         { strChunk }
-<strDq> \$                              { strChunk }
-<strDq> \n                              { strChunk }
-<strDq> \r                              { strChunk }
-
-<strSq> "'''"                           { strChunk }
-<strSq> "''${"                          { strChunk }
-<strSq> "${"                            { interpOpen }
-<strSq> "''"                            { endSq }
-<strSq> $sqplain                         { strChunk }
-<strSq> \$                              { strChunk }
-<strSq> .                               { strChunk }
-<strSq> \n                              { strChunk }
-<strSq> \r                              { strChunk }
+@date [Tt] @time (Z | @tzh)?      { ATemporal }
+@time (Z | @tzh)?                 { ATemporal }
+@date                             { ATemporal }
+@tzh                              { ATemporal }
 
 {
-data AlexUserState = AlexUserState
-    { usFile        :: String
-    , usInterpStack :: [(Int, Int)]  -- (start code, brace depth)
-    , usBraceDepth  :: Int
-    }
+-- | What to do after the automaton matched a token.
+data Act
+    = AFixed !TokKind
+    | ABuiltin (Expr Src Import) Text
+    | ALabel
+    | AQuotedLabel
+    | ABraceL
+    | ABraceR
+    | ADoubleQuote
+    | ASingleQuote
+    | APath
+    | AHttp !Int
+    | AEnv
+    | AHash
+    | ANumber
+    | AHexNatural
+    | ABinNatural
+    | ASignedHex
+    | ASignedBin
+    | ABytes
+    | ATemporal
 
-alexInitUserState :: AlexUserState
-alexInitUserState = AlexUserState
-    { usFile        = ""
-    , usInterpStack = []
-    , usBraceDepth  = 0
-    }
+------------------------------------------------------------------------------
+-- Alex input: code units of the input array
 
-alexEOF :: Alex Tok
-alexEOF = do
-    inp <- alexGetInput
-    let (pos, _, _, _) = inp
-    sc <- alexGetStartCode
-    case sc of
-        _ | sc == strDq   -> alexError "unterminated double-quoted string"
-        _ | sc == strSq   -> alexError "unterminated single-quoted string"
-        _                 -> mkTokM pos pos "" TkEOF
+#if MIN_VERSION_text(2,0,0)
+data AlexInput = AlexInput !A.Array !Int !Int
 
-alexAddr :: AlexPosn -> Int
-alexAddr (AlexPn a _ _) = a
+alexGetByte :: AlexInput -> Maybe (Word8, AlexInput)
+alexGetByte (AlexInput arr off end)
+    | off < end = Just (A.unsafeIndex arr off, AlexInput arr (off + 1) end)
+    | otherwise = Nothing
+{-# INLINE alexGetByte #-}
 
-posnToSourcePos :: String -> AlexPosn -> SourcePos
-posnToSourcePos file (AlexPn _ line col) =
-    SourcePos file (mkPos line) (mkPos col)
+inputOffset :: AlexInput -> Int
+inputOffset (AlexInput _ off _) = off
 
-movePos :: AlexPosn -> Char -> AlexPosn
-movePos (AlexPn a l _) '\n' = AlexPn (a + 1) (l + 1) 1
-movePos (AlexPn a l c) '\t' =
-    AlexPn (a + 1) l (c + 8 - ((c - 1) `mod` 8))
-movePos (AlexPn a l c) _    = AlexPn (a + 1) l (c + 1)
+mkInput :: A.Array -> Int -> Int -> AlexInput
+mkInput = AlexInput
+#else
+-- UTF-16 input: feed the automaton the UTF-8 encoding of each character
+data AlexInput = AlexInput !A.Array !Int !Int [Word8]
 
-advancePosText :: AlexPosn -> Text -> AlexPosn
-advancePosText p t = Text.foldl' movePos p t
+alexGetByte :: AlexInput -> Maybe (Word8, AlexInput)
+alexGetByte (AlexInput arr off end (b : bs)) = Just (b, AlexInput arr off end bs)
+alexGetByte (AlexInput arr off end [])
+    | off < end =
+        let U.Iter c d = charAt arr off
+        in  case utf8Encode c of
+                b : bs -> Just (b, AlexInput arr (off + d) end bs)
+                []     -> Nothing
+    | otherwise = Nothing
 
-advancePosAscii :: AlexPosn -> Int -> AlexPosn
-advancePosAscii (AlexPn a l c) n = AlexPn (a + n) l (c + n)
+utf8Encode :: Char -> [Word8]
+utf8Encode = ByteString.unpack . Text.Encoding.encodeUtf8 . Text.singleton
 
-matched :: AlexInput -> Int -> (AlexPosn, Text)
-matched (pos, _, _, str) len = (pos, Text.take len str)
+inputOffset :: AlexInput -> Int
+inputOffset (AlexInput _ off _ _) = off
 
-mkTokM :: AlexPosn -> AlexPosn -> Text -> TokKind -> Alex Tok
-mkTokM start end txt kind = mkTokText start end txt kind
+mkInput :: A.Array -> Int -> Int -> AlexInput
+mkInput arr off end = AlexInput arr off end []
+#endif
 
-mkTokText :: AlexPosn -> AlexPosn -> Text -> TokKind -> Alex Tok
-mkTokText start end txt kind = do
-    file <- usFile <$> alexGetUserState
-    return
-        ( Tok
-            { tokOff    = alexAddr start
-            , tokEndOff = alexAddr end
-            , tokStart  = posnToSourcePos file start
-            , tokEnd    = posnToSourcePos file end
-            , tokText   = txt
-            , tokKind   = kind
-            }
-        )
+alexInputPrevChar :: AlexInput -> Char
+alexInputPrevChar _ = '\n'
 
-emitKind :: TokKind -> AlexInput -> Int -> Alex Tok
-emitKind kind inp len = do
-    after <- alexGetInput
-    let (pos, txt) = matched inp len
-        (end, _, _, _) = after
-    mkTokM pos end txt kind
+------------------------------------------------------------------------------
+-- Code units
 
-keyword :: TokKind -> AlexInput -> Int -> Alex Tok
-keyword = emitKind
+unitAt :: A.Array -> Int -> Int
+unitAt arr i = fromIntegral (A.unsafeIndex arr i)
+{-# INLINE unitAt #-}
 
-trivia :: AlexInput -> Int -> Alex Tok
-trivia inp len = emitKind TkTrivia inp len
+charAt :: A.Array -> Int -> U.Iter
+charAt arr i = U.iter (TI.Text arr 0 0) i
+{-# INLINE charAt #-}
 
-isWhiteSpace :: Char -> Bool
-isWhiteSpace c = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+-- | Whether a code unit starts a character (as opposed to continuing one)
+isCharStart :: Int -> Bool
+#if MIN_VERSION_text(2,0,0)
+isCharStart u = u < 0x80 || u >= 0xC0
+#else
+isCharStart u = u < 0xDC00 || u > 0xDFFF
+#endif
+{-# INLINE isCharStart #-}
 
-whiteRun :: AlexInput -> Int -> Alex Tok
-whiteRun inp len = do
-    after <- alexGetInput
-    let (start, _) = matched inp len
-        (_, _, _, rest) = after
-        extra           = Text.takeWhile isWhiteSpace rest
-        n               = len + Text.length extra
-        (_, _, _, str)  = inp
-        full            = Text.take n str
-        end             =
-            if Text.all (\c -> c == ' ') full
-                then advancePosAscii start n
-                else advancePosText start full
-        leftover        = Text.drop n str
-    alexSetInput (end, '\n', [], leftover)
-    mkTokM start end full TkTrivia
+-- | The grammar's @valid-non-ascii@, for characters at or above @\\x80@
+validNonAscii :: Char -> Bool
+validNonAscii c = Char.ord c .&. 0xFFFE /= 0xFFFE
+{-# INLINE validNonAscii #-}
 
-extendRun :: AlexInput -> Int -> (Char -> Bool) -> TokKind -> Alex Tok
-extendRun inp len isPlain kind = do
-    after <- alexGetInput
-    let (start, prefix) = matched inp len
-        (_, _, _, rest) = after
-        (extra, leftover) =
-            if Text.all isPlain prefix
-                then Text.span isPlain rest
-                else ("", rest)
-        full = prefix <> extra
-        end  = advancePosText start full
-    alexSetInput (end, '\n', [], leftover)
-    mkTokM start end full kind
+isDigitU :: Int -> Bool
+isDigitU u = 48 <= u && u <= 57
+{-# INLINE isDigitU #-}
 
-shebang :: AlexInput -> Int -> Alex Tok
-shebang inp len = do
-    let (pos@(AlexPn _ _ col), _) = matched inp len
-    if col == 1
-        then emitKind TkShebang inp len
-        else alexError "unexpected shebang"
+isHexU :: Int -> Bool
+isHexU u = isDigitU u || (65 <= u && u <= 70) || (97 <= u && u <= 102)
+{-# INLINE isHexU #-}
 
-quotedLabel :: AlexInput -> Int -> Alex Tok
-quotedLabel inp len = emitKind TkQuotedLabel inp len
-
-identTok :: AlexInput -> Int -> Alex Tok
-identTok inp len = do
-    let txt = snd (matched inp len)
-    emitKind (classifyIdent txt) inp len
-
-classifyIdent :: Text -> TokKind
-classifyIdent txt
-    | isBuiltin txt = TkBuiltin
-    | otherwise     = TkIdent
-
-isBuiltin :: Text -> Bool
-isBuiltin txt =
-    txt `elem`
-        [ "Natural/fold","Natural/build","Natural/isZero","Natural/even"
-        , "Natural/odd","Natural/toInteger","Natural/show","Natural/subtract"
-        , "Integer","Integer/clamp","Integer/negate","Integer/show","Integer/toDouble"
-        , "Double/show","List/build","List/fold","List/length","List/head"
-        , "List/last","List/indexed","List/reverse","Text/show","Text/replace"
-        , "Date/show","Time/show","TimeZone/show","Bool","True","False"
-        , "Optional","None","Natural","Double","Text","Bytes","Date","Time"
-        , "TimeZone","List","Type","Kind","Sort"
-        ]
-
-isDecimalDigit :: Char -> Bool
-isDecimalDigit c = c >= '0' && c <= '9'
-
--- The DFA matches only an optional sign and one digit, so it does not walk a
--- long digit run looking for '.' or 'e'. The rest is classified here.
-numberTok :: AlexInput -> Int -> Alex Tok
-numberTok inp _len = do
-    let (start, _, _, str) = inp
-    case classifyNumber str of
-        Left msg -> alexError msg
-        Right (n, kind) -> do
-            let full     = Text.take n str
-                end      = advancePosAscii start n
-                leftover = Text.drop n str
-            alexSetInput (end, '\n', [], leftover)
-            mkTokM start end full kind
-
-classifyNumber :: Text -> Either String (Int, TokKind)
-classifyNumber str
-    | Text.null digits = Left "invalid number"
-    | suffix > 0 =
-        let n    = signLen + Text.length digits + suffix
-            full = Text.take n str
-        in case reads (Text.unpack full) of
-            [(d, "")] -> Right (n, TkDouble d)
-            _         -> Left ("invalid double: " ++ Text.unpack full)
-    | otherwise = case Text.uncons digits of
-        Just ('0', extra)
-            | not signed && not (Text.null extra) ->
-                Left "Natural literals cannot have leading zeros"
-            | signed ->
-                let sign = if Text.head str == '-' then (-1) else 1
-                in Right (signLen + 1, TkInteger (sign * 0))
-            | otherwise ->
-                Right (1, TkNatural 0)
-        _ ->
-            let n = signLen + Text.length digits
-            in if signed
-                then
-                    let sign = if Text.head str == '-' then (-1) else 1
-                        mag  = Token.naturalFromDecimalDigits digits
-                    in Right (n, TkInteger (sign * fromIntegral mag))
-                else Right (n, TkNatural (Token.naturalFromDecimalDigits digits))
+-- | Line and column after the code units @[from, to)@.
+advance :: A.Array -> Int -> Int -> Int -> Int -> (# Int, Int #)
+advance arr from line0 col0 to = go from line0 col0
   where
-    (signed, afterSign) = case Text.uncons str of
-        Just ('+', rest) -> (True, rest)
-        Just ('-', rest) -> (True, rest)
-        _                -> (False, str)
-    (digits, afterDigits) = Text.span isDecimalDigit afterSign
-    signLen               = if signed then 1 else 0
-    suffix                = doubleSuffixLen afterDigits
-
-doubleSuffixLen :: Text -> Int
-doubleSuffixLen t =
-    case Text.uncons t of
-        Just ('.', rest) ->
-            let (frac, afterFrac) = Text.span isDecimalDigit rest
-            in if Text.null frac
-                then 0
-                else 1 + Text.length frac + exponentLen afterFrac
-        _ -> exponentLen t
-
-exponentLen :: Text -> Int
-exponentLen t =
-    case Text.uncons t of
-        Just (e, rest) | e == 'e' || e == 'E' ->
-            let (signLen, afterSign) = case Text.uncons rest of
-                    Just ('+', r) -> (1, r)
-                    Just ('-', r) -> (1, r)
-                    _             -> (0, rest)
-                (digs, _) = Text.span isDecimalDigit afterSign
-            in if Text.null digs then 0 else 1 + signLen + Text.length digs
-        _ -> 0
-
-hexNaturalTok :: AlexInput -> Int -> Alex Tok
-hexNaturalTok inp len = do
-    after <- alexGetInput
-    let (_, _, _, rest) = after
-        (more, leftover) = Text.span isAsciiHexDigit rest
-    prefixedNatural inp len more leftover Token.naturalFromHexadecimalDigits
-
-binNaturalTok :: AlexInput -> Int -> Alex Tok
-binNaturalTok inp len = do
-    after <- alexGetInput
-    let (_, _, _, rest) = after
-        (more, leftover) = Text.span isBinDigit rest
-    prefixedNatural inp len more leftover Token.naturalFromBinaryDigits
-
-signedHexNaturalTok :: AlexInput -> Int -> Alex Tok
-signedHexNaturalTok inp len = do
-    after <- alexGetInput
-    let (_, _, _, rest) = after
-        (more, leftover) = Text.span isAsciiHexDigit rest
-    signedPrefixedNatural inp len more leftover Token.naturalFromHexadecimalDigits
-
-signedBinNaturalTok :: AlexInput -> Int -> Alex Tok
-signedBinNaturalTok inp len = do
-    after <- alexGetInput
-    let (_, _, _, rest) = after
-        (more, leftover) = Text.span isBinDigit rest
-    signedPrefixedNatural inp len more leftover Token.naturalFromBinaryDigits
-
-{-# INLINE isAsciiHexDigit #-}
-isAsciiHexDigit :: Char -> Bool
-isAsciiHexDigit c =
-    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-
-{-# INLINE isBinDigit #-}
-isBinDigit :: Char -> Bool
-isBinDigit c = c == '0' || c == '1'
-
-signedPrefixedNatural
-    :: AlexInput -> Int -> Text -> Text -> (Text -> Natural) -> Alex Tok
-signedPrefixedNatural inp len more leftover convert = do
-    let (start, _) = matched inp len
-        n          = len + Text.length more
-        (_, _, _, str) = inp
-        full       = Text.take n str
-        end        = advancePosAscii start n
-    alexSetInput (end, '\n', [], leftover)
-    let (sign, unsigned) = case Text.uncons full of
-            Just ('-', xs) -> (-1, xs)
-            Just ('+', xs) -> (1, xs)
-            _              -> (1, full)
-        digits = Text.drop 2 unsigned
-    if Text.null digits
-        then alexError ("invalid integer: " ++ Text.unpack full)
-        else mkTokM start end full (TkInteger (sign * fromIntegral (convert digits)))
-
-prefixedNatural
-    :: AlexInput -> Int -> Text -> Text -> (Text -> Natural) -> Alex Tok
-prefixedNatural inp len more leftover convert = do
-    let (start, _) = matched inp len
-        n          = len + Text.length more
-        (_, _, _, str) = inp
-        full       = Text.take n str
-        end        = advancePosAscii start n
-        digits     = Text.drop 2 full
-    alexSetInput (end, '\n', [], leftover)
-    if Text.null digits
-        then alexError ("invalid natural: " ++ Text.unpack full)
-        else mkTokM start end full (TkNatural (convert digits))
-
-bytesTok :: AlexInput -> Int -> Alex Tok
-bytesTok inp len = do
-    let txt = snd (matched inp len)
-        hex = Text.take (max 0 (Text.length txt - 4)) (Text.drop 3 txt)
-    case Base16.decode (Text.Encoding.encodeUtf8 hex) of
-        Left err -> alexError err
-        Right bs -> emitKind (TkBytes bs) inp len
-
-temporalTok :: AlexInput -> Int -> Alex Tok
-temporalTok inp len = emitKind TkTemporal inp len
-
-parseMatch :: Parser a -> Text -> Either String Text
-parseMatch p str =
-    case Text.Megaparsec.parse (unParser (Text.Megaparsec.match p)) "" str of
-        Left bundle -> Left (Text.Megaparsec.errorBundlePretty bundle)
-        Right (consumed, _) -> Right consumed
-
-skipExtra :: Int -> Alex ()
-skipExtra n
-    | n <= 0 = return ()
-    | otherwise = do
-        inp <- alexGetInput
-        let (pos, c, bs, str) = inp
-            (taken, rest) = Text.splitAt n str
-            pos' = advancePosText pos taken
-        alexSetInput (pos', c, bs, rest)
-
-emitLexeme :: Int -> AlexInput -> Int -> TokKind -> Alex Tok
-emitLexeme n inp len kind = do
-    let (pos, _, _, str) = inp
-        txt = Text.take n str
-        end = advancePosText pos txt
-    skipExtra (n - len)
-    mkTokM pos end txt kind
-
-slashSlashTok :: AlexInput -> Int -> Alex Tok
-slashSlashTok inp len =
-    let (_, _, _, str) = inp
-    in if Text.isPrefixOf "//\\\\" str
-        then emitLexeme 4 inp len (TkCombineTypes ASCII)
-        else emitLexeme 2 inp len (TkPrefer ASCII)
-
-slashTok :: AlexInput -> Int -> Alex Tok
-slashTok inp len =
-    let (_, _, _, str) = inp
-    in if Text.isPrefixOf "/\\" str
-        then emitLexeme 2 inp len (TkCombine ASCII)
-        else extendPath inp len
-
-dqEscape :: AlexInput -> Int -> Alex Tok
-dqEscape inp _len = do
-    after <- alexGetInput
-    let (pos, _, _, _) = inp
-        (_, _, _, rest) = after
-        finish n = do
-            let full = Text.cons '\\' (Text.take (n - 1) rest)
-                end  = advancePosText pos full
-            skipExtra (n - 1)
-            mkTokM pos end full TkStringChunk
-    case Text.uncons rest of
-        Just ('"', _)  -> finish 2
-        Just ('$', _)  -> finish 2
-        Just ('/', _)  -> finish 2
-        Just ('\\', _) -> finish 2
-        Just ('b', _)  -> finish 2
-        Just ('f', _)  -> finish 2
-        Just ('n', _)  -> finish 2
-        Just ('r', _)  -> finish 2
-        Just ('t', _)  -> finish 2
-        Just ('u', urest) ->
-            case Text.uncons urest of
-                Just ('{', hexrest) ->
-                    let (hex, afterHex) = Text.span isHexDigit hexrest
-                    in case Text.uncons afterHex of
-                        Just ('}', _)
-                            | not (Text.null hex)
-                            , Just n <- readHexInt (Text.unpack hex)
-                            , validCp True n ->
-                                finish (4 + Text.length hex)
-                        _ -> alexError "Invalid escape sequence"
-                _ ->
-                    case Text.unpack (Text.take 4 urest) of
-                        [a, b, c, d]
-                            | all isHexDigit [a, b, c, d]
-                            , Just n <- readHexInt [a, b, c, d]
-                            , validCp False n -> finish 6
-                        _ -> alexError "Invalid escape sequence"
-        _ -> alexError "Invalid escape sequence"
-
-readHexInt :: String -> Maybe Int
-readHexInt s =
-    case readHex s of
-        [(n, "")] -> Just n
-        _         -> Nothing
-
-validCp :: Bool -> Int -> Bool
-validCp braced n
-    | n < 0 || n > 0x10FFFF = False
-    | braced && n > 0x10FFFD = False
-    | otherwise =
-        not (category == Surrogate
-          || n .&. 0xFFFE == 0xFFFE
-          || n .&. 0xFFFF == 0xFFFF)
-  where
-    category = generalCategory (chr n)
-
-extendWith :: Parser a -> TokKind -> AlexInput -> Int -> Alex Tok
-extendWith p kind inp len = do
-    let (pos, _, _, str) = inp
-    case parseMatch p str of
-        Left err -> alexError err
-        Right consumed -> do
-            skipExtra (Text.length consumed - len)
-            let end = advancePosText pos consumed
-            mkTokM pos end consumed kind
-
-extendPath :: AlexInput -> Int -> Alex Tok
-extendPath = extendWith Expression.localOnly TkPath
-
-extendHttp :: AlexInput -> Int -> Alex Tok
-extendHttp = extendWith Token.httpRaw TkHttpRaw
-
-extendEnv :: AlexInput -> Int -> Alex Tok
-extendEnv = extendWith Expression.env TkEnv
-
-extendHash :: AlexInput -> Int -> Alex Tok
-extendHash = extendWith Expression.importHash_ TkHash
-
-takeBlockComment :: Text -> Maybe Int
-takeBlockComment = go 0 1
-  where
-    go !n !d t
-        | d == 0      = Just n
-        | Text.null t = Nothing
-        | Text.isPrefixOf "{-" t =
-            go (n + 2) (d + 1) (Text.drop 2 t)
-        | Text.isPrefixOf "-}" t =
-            go (n + 2) (d - 1) (Text.drop 2 t)
+    go !i !line !col
+        | i >= to   = (# line, col #)
         | otherwise =
-            let (run, rest) = Text.break (\c -> c == '-' || c == '{') t
-            in  if Text.null run
-                    then go (n + 1) d (Text.drop 1 t)
-                    else go (n + Text.length run) d rest
+            let u = unitAt arr i
+            in  if u == 10
+                    then go (i + 1) (line + 1) 1
+                else if u == 9
+                    then go (i + 1) line (col + 8 - ((col - 1) `rem` 8))
+                else if isCharStart u
+                    then go (i + 1) line (col + 1)
+                    else go (i + 1) line col
 
-beginComment :: AlexInput -> Int -> Alex Tok
-beginComment inp len = do
-    let (start, open) = matched inp len
-    after <- alexGetInput
-    let (_, _, _, rest) = after
-    case takeBlockComment rest of
-        Nothing -> alexError "unterminated block comment"
-        Just n  -> do
-            let body = Text.take n rest
-                full = open <> body
-                end  = advancePosText start full
-                leftover = Text.drop n rest
-            alexSetInput (end, '\n', [], leftover)
-            mkTokM start end full TkTrivia
+------------------------------------------------------------------------------
+-- Lexer state
 
-beginDq :: AlexInput -> Int -> Alex Tok
-beginDq inp len = do
-    alexSetStartCode strDq
-    emitKind TkDQuote inp len
+-- | An open interpolation: whether the text literal is single-quoted, and
+-- how many record braces are open inside it
+data Frame = Frame !Bool !Int
 
-endDq :: AlexInput -> Int -> Alex Tok
-endDq inp len = do
-    alexSetStartCode 0
-    emitKind TkDQuote inp len
+data LexState = LexState
+    { lsEnv   :: !Buffer
+    , lsEnd   :: !Int
+    , lsOff   :: !Int
+    , lsLine  :: !Int
+    , lsCol   :: !Int
+    , lsStack :: [Frame]
+    }
 
-beginSq :: AlexInput -> Int -> Alex Tok
-beginSq inp len = do
-    alexSetStartCode strSq
-    emitKind TkSQuoteBegin inp len
+-- | A lexing failure at a code-unit offset
+data LexError = LexError !Int String
 
-endSq :: AlexInput -> Int -> Alex Tok
-endSq inp len = do
-    alexSetStartCode 0
-    emitKind TkSQuoteEnd inp len
+data Next = Next !Tok !LexState | NextError !Int String
 
-isDqPlain :: Char -> Bool
-isDqPlain c = c /= '"' && c /= '\x24' && c /= '\\'
+{-| Skip any shebang lines and the leading whitespace.  Returns the header
+    (the skipped text) and the state at the first token.
+-}
+initLexState :: FilePath -> Text -> Either LexError (Text, LexState)
+initLexState file (TI.Text arr off len) =
+    case shebangs off of
+        Left err -> Left err
+        Right i  ->
+            case skipWhitespace arr end i of
+                (# wsEnd, resume #)
+                    | wsEnd < 0 -> Left (LexError resume "invalid whitespace or comment")
+                    | otherwise ->
+                        let (# line, col #) = advance arr off 1 1 resume
+                        in  Right
+                                ( slice env off wsEnd
+                                , LexState env end resume line col []
+                                )
+  where
+    end = off + len
 
-isSqPlain :: Char -> Bool
-isSqPlain c = c /= '\'' && c /= '\x24'
+    env = Buffer { bufferArray = arr, bufferFile = file }
 
-strChunk :: AlexInput -> Int -> Alex Tok
-strChunk inp len = do
-    sc <- alexGetStartCode
-    let isPlain = if sc == strSq then isSqPlain else isDqPlain
-    extendRun inp len isPlain TkStringChunk
+    shebangs i
+        | i + 1 < end && unitAt arr i == 35 && unitAt arr (i + 1) == 33 =
+            case lineEnd (i + 2) of
+                Just j  -> shebangs j
+                Nothing -> Left (LexError i "invalid shebang line")
+        | otherwise = Right i
 
-interpOpen :: AlexInput -> Int -> Alex Tok
-interpOpen inp len = do
-    sc <- alexGetStartCode
-    ust <- alexGetUserState
-    alexSetUserState ust
-        { usInterpStack = (sc, usBraceDepth ust) : usInterpStack ust
-        , usBraceDepth  = 0
-        }
-    alexSetStartCode 0
-    emitKind TkInterpOpen inp len
+    -- Offset after the end-of-line that terminates a line, if every
+    -- character up to it is a @not-end-of-line@ character
+    lineEnd j
+        | j >= end  = Nothing
+        | otherwise =
+            let u = unitAt arr j
+            in  if u == 10 then Just (j + 1)
+                else if u == 13 then
+                    if j + 1 < end && unitAt arr (j + 1) == 10
+                        then Just (j + 2)
+                        else Nothing
+                else if u == 9 || (0x20 <= u && u < 0x80) then lineEnd (j + 1)
+                else if u < 0x20 then Nothing
+                else
+                    let U.Iter c d = charAt arr j
+                    in  if validNonAscii c then lineEnd (j + d) else Nothing
 
-openBrace :: AlexInput -> Int -> Alex Tok
-openBrace inp len = do
-    ust <- alexGetUserState
-    alexSetUserState ust { usBraceDepth = usBraceDepth ust + 1 }
-    emitKind TkBraceL inp len
+{-| Skip whitespace and comments starting at an offset.
 
-closeBrace :: AlexInput -> Int -> Alex Tok
-closeBrace inp len = do
-    ust <- alexGetUserState
-    case usInterpStack ust of
-        ((prev, prevDepth):rest)
-            | usBraceDepth ust == 0 -> do
-                alexSetUserState ust
-                    { usInterpStack = rest
-                    , usBraceDepth  = prevDepth
-                    }
-                alexSetStartCode prev
-                emitKind TkInterpClose inp len
-        _ -> do
-            let depth = max 0 (usBraceDepth ust - 1)
-            alexSetUserState ust { usBraceDepth = depth }
-            emitKind TkBraceR inp len
+    Returns @(# wsEnd, resume #)@: lexing resumes at @resume@, and the
+    whitespace in the sense of the grammar's @whsp@ ends at @wsEnd@.  The two
+    differ only for a final line comment without an end-of-line, which the
+    grammar allows at the end of a file but not as part of @whsp@.
+
+    A negative @wsEnd@ means that a comment is malformed at @resume@.
+-}
+skipWhitespace :: A.Array -> Int -> Int -> (# Int, Int #)
+skipWhitespace arr end = go
+  where
+    go !i
+        | i >= end  = (# i, i #)
+        | otherwise =
+            case unitAt arr i of
+                32  -> go (i + 1)
+                10  -> go (i + 1)
+                9   -> go (i + 1)
+                13  | i + 1 < end && unitAt arr (i + 1) == 10 -> go (i + 2)
+                45  | i + 1 < end && unitAt arr (i + 1) == 45 -> lineComment i (i + 2)
+                123 | i + 1 < end && unitAt arr (i + 1) == 45 -> blockComment (1 :: Int) (i + 2)
+                _   -> (# i, i #)
+
+    lineComment !start !j
+        | j >= end  = (# start, j #)
+        | otherwise =
+            let u = unitAt arr j
+            in  if u == 10 then go (j + 1)
+                else if u == 13 then
+                    if j + 1 < end && unitAt arr (j + 1) == 10
+                        then go (j + 2)
+                        else (# -1, j #)
+                else if u == 9 || (0x20 <= u && u < 0x80) then lineComment start (j + 1)
+                else if u < 0x20 then (# -1, j #)
+                else
+                    let U.Iter c d = charAt arr j
+                    in  if validNonAscii c then lineComment start (j + d) else (# -1, j #)
+
+    blockComment !depth !j
+        | j >= end  = (# -1, j #)
+        | otherwise =
+            let u = unitAt arr j
+            in  if u == 45 && j + 1 < end && unitAt arr (j + 1) == 125 then
+                    if depth == 1 then go (j + 2) else blockComment (depth - 1) (j + 2)
+                else if u == 123 && j + 1 < end && unitAt arr (j + 1) == 45 then
+                    blockComment (depth + 1) (j + 2)
+                else if u == 10 || u == 9 || (0x20 <= u && u < 0x80) then
+                    blockComment depth (j + 1)
+                else if u == 13 then
+                    if j + 1 < end && unitAt arr (j + 1) == 10
+                        then blockComment depth (j + 2)
+                        else (# -1, j #)
+                else if u < 0x20 then (# -1, j #)
+                else
+                    let U.Iter c d = charAt arr j
+                    in  if validNonAscii c then blockComment depth (j + d) else (# -1, j #)
+
+------------------------------------------------------------------------------
+-- Tokens
+
+-- | Lex the next token.
+nextToken :: LexState -> Next
+nextToken st@(LexState env end off _ _ stack)
+    | off >= end =
+        case stack of
+            [] -> emit st TkEOF off stack
+            _  -> NextError off "unterminated text literal"
+    | otherwise =
+        case alexScan (mkInput arr off end) 0 of
+            AlexToken inp _ act -> action st act (inputOffset inp)
+            AlexSkip inp _      -> NextError (inputOffset inp) "unexpected input"
+            AlexEOF             -> emit st TkEOF off stack
+            AlexError _         -> NextError off "unexpected character"
+  where
+    arr = bufferArray env
+
+-- | Build a token ending at @tokenEnd@ and skip the whitespace after it.
+emit :: LexState -> TokKind -> Int -> [Frame] -> Next
+emit (LexState env end off line col _) kind tokenEnd stack =
+    case advance arr off line col tokenEnd of
+        (# eLine, eCol #) ->
+            case skipWhitespace arr end tokenEnd of
+                (# wsEnd, resume #)
+                    | wsEnd < 0 -> NextError resume "invalid whitespace or comment"
+                    | otherwise ->
+                        case advance arr tokenEnd eLine eCol wsEnd of
+                            (# wLine, wCol #) ->
+                                case advance arr wsEnd wLine wCol resume of
+                                    (# rLine, rCol #) ->
+                                        Next
+                                            (Tok kind off tokenEnd wsEnd line col eLine eCol wLine wCol env)
+                                            (LexState env end resume rLine rCol stack)
+  where
+    arr = bufferArray env
+{-# INLINE emit #-}
+
+action :: LexState -> Act -> Int -> Next
+action st@(LexState env end off _ _ stack) act matchEnd =
+    case act of
+        AFixed kind ->
+            emit st kind matchEnd stack
+
+        ABuiltin e name ->
+            emit st (TkBuiltin e name) matchEnd stack
+
+        ALabel ->
+            emit st (TkLabel (Text.copy (slice env off matchEnd))) matchEnd stack
+
+        AQuotedLabel ->
+            emit st (TkLabel (Text.copy (slice env (off + 1) (matchEnd - 1)))) matchEnd stack
+
+        ABraceL ->
+            case stack of
+                Frame single depth : frames ->
+                    emit st TkBraceL matchEnd (Frame single (depth + 1) : frames)
+                [] ->
+                    emit st TkBraceL matchEnd stack
+
+        ABraceR ->
+            case stack of
+                Frame single 0 : frames ->
+                    case scanText single arr end matchEnd of
+                        TextError i msg -> NextError i msg
+                        TextDone j True t ->
+                            emit st (TkTextMid t) j stack
+                        TextDone j False t ->
+                            emit st (TkTextEnd t) j frames
+                Frame single depth : frames ->
+                    emit st TkBraceR matchEnd (Frame single (depth - 1) : frames)
+                [] ->
+                    emit st TkBraceR matchEnd stack
+
+        ADoubleQuote ->
+            textLiteral False
+
+        ASingleQuote ->
+            textLiteral True
+
+        APath ->
+            subParser Expression.localOnly TkLocal
+
+        AHttp schemeLength ->
+            case runSubParser Token.httpRaw env off end of
+                Just (url, j) -> emit st (TkUrl url) j stack
+                Nothing       ->
+                    let j = off + schemeLength
+                    in  emit st (TkLabel (Text.copy (slice env off j))) j stack
+
+        AEnv ->
+            subParser Expression.env TkEnv
+
+        AHash ->
+            case Base16.decode (Text.Encoding.encodeUtf8 (slice env (off + 7) matchEnd)) of
+                Right bytes
+                    | Just digest <- Dhall.Crypto.sha256DigestFromByteString bytes ->
+                        emit st (TkHash digest) matchEnd stack
+                _ -> NextError off "invalid sha256 hash"
+
+        ANumber ->
+            number
+
+        AHexNatural ->
+            let j = scanWhile isHexU arr end matchEnd
+                digits = slice env (off + 2) j
+            in  emit st (TkNatural (Token.naturalFromHexadecimalDigits digits)) j stack
+
+        ABinNatural ->
+            let j = scanWhile isBinU arr end matchEnd
+                digits = slice env (off + 2) j
+            in  emit st (TkNatural (Token.naturalFromBinaryDigits digits)) j stack
+
+        ASignedHex ->
+            let j = scanWhile isHexU arr end matchEnd
+                digits = slice env (off + 3) j
+            in  emit st (TkInteger (applySign (Token.naturalFromHexadecimalDigits digits))) j stack
+
+        ASignedBin ->
+            let j = scanWhile isBinU arr end matchEnd
+                digits = slice env (off + 3) j
+            in  emit st (TkInteger (applySign (Token.naturalFromBinaryDigits digits))) j stack
+
+        ABytes ->
+            case Base16.decode (Text.Encoding.encodeUtf8 (slice env (off + 3) (matchEnd - 1))) of
+                Right bytes -> emit st (TkBytes bytes) matchEnd stack
+                Left _      -> NextError off "invalid bytes literal"
+
+        ATemporal ->
+            case runSnippet Expression.temporalLiteral (slice env off matchEnd) of
+                Just e  -> emit st (TkTemporal e) matchEnd stack
+                Nothing -> NextError off "invalid temporal literal"
+  where
+    arr = bufferArray env
+
+    isBinU u = u == 48 || u == 49
+
+    applySign :: Natural -> Integer
+    applySign n
+        | unitAt arr off == 45 = negate (fromIntegral n)
+        | otherwise            = fromIntegral n
+
+    subParser :: Combinators.Parser ImportType -> (ImportType -> TokKind) -> Next
+    subParser p mk =
+        case runSubParser p env off end of
+            Just (importType, j) -> emit st (mk importType) j stack
+            Nothing              -> NextError off "invalid import"
+
+    textLiteral single =
+        case scanText single arr end matchEnd of
+            TextError i msg -> NextError i msg
+            TextDone j True t ->
+                emit st (TkTextBegin single t) j (Frame single 0 : stack)
+            TextDone j False t
+                | single    ->
+                    emit st (TkText (toDoubleQuoted (Chunks [] t))) j stack
+                | otherwise ->
+                    emit st (TkText (Chunks [] t)) j stack
+
+    number =
+        let signed  = unitAt arr off == 43 || unitAt arr off == 45
+            digits0 = if signed then off + 1 else off
+            digits1 = scanWhile isDigitU arr end digits0
+            fraction
+                | digits1 + 1 < end
+                , unitAt arr digits1 == 46
+                , isDigitU (unitAt arr (digits1 + 1)) =
+                    scanWhile isDigitU arr end (digits1 + 1)
+                | otherwise = digits1
+            exponent
+                | fraction < end
+                , let u = unitAt arr fraction
+                , u == 101 || u == 69 =
+                    let k = fraction + 1
+                        k' | k < end && (unitAt arr k == 43 || unitAt arr k == 45) = k + 1
+                           | otherwise = k
+                    in  if k' < end && isDigitU (unitAt arr k')
+                            then scanWhile isDigitU arr end k'
+                            else fraction
+                | otherwise = fraction
+            digits = slice env digits0 digits1
+        in  if exponent > digits1
+                then
+                    case runSnippet Token.doubleLiteral (slice env off exponent) of
+                        Just d
+                            | isInfinite d -> NextError off "double out of bounds"
+                            | otherwise    -> emit st (TkDouble d) exponent stack
+                        Nothing -> NextError off "invalid double literal"
+            else if digits1 - digits0 > 1 && unitAt arr digits0 == 48
+                then NextError off "Natural literals cannot have leading zeros"
+            else if signed
+                then emit st (TkInteger (applySign (Token.naturalFromDecimalDigits digits))) digits1 stack
+                else emit st (TkNatural (Token.naturalFromDecimalDigits digits)) digits1 stack
+
+scanWhile :: (Int -> Bool) -> A.Array -> Int -> Int -> Int
+scanWhile predicate arr end = go
+  where
+    go !i
+        | i < end && predicate (unitAt arr i) = go (i + 1)
+        | otherwise                           = i
+{-# INLINE scanWhile #-}
+
+-- | Run a Megaparsec parser on the input starting at an offset, returning the
+-- result and the offset where it stopped.
+runSubParser :: Combinators.Parser a -> Buffer -> Int -> Int -> Maybe (a, Int)
+runSubParser p env off end =
+    case Text.Megaparsec.parse (Combinators.unParser parser) "" (slice env off end) of
+        Right (a, TI.Text _ rest len)
+            | len == 0  -> Just (a, end)
+            | otherwise -> Just (a, rest)
+        Left _ -> Nothing
+  where
+    parser = (,) <$> p <*> Combinators.Parser Text.Megaparsec.getInput
+
+-- | Run a Megaparsec parser on the whole of a token's text.
+runSnippet :: Combinators.Parser a -> Text -> Maybe a
+runSnippet p t =
+    case Text.Megaparsec.parse (Combinators.unParser (p <* Combinators.Parser Text.Megaparsec.eof)) "" t of
+        Right a -> Just a
+        Left _  -> Nothing
+
+------------------------------------------------------------------------------
+-- Text literals
+
+data TextResult
+    = TextDone !Int !Bool Text
+    -- ^ Offset after the closing quotes or the opening of an
+    --   interpolation, whether an interpolation follows, and the decoded
+    --   text
+    | TextError !Int String
+
+{-| Scan the body of a text literal starting at an offset, up to and including
+    the closing quotes or the start of the next interpolation.
+-}
+scanText :: Bool -> A.Array -> Int -> Int -> TextResult
+scanText single arr end start
+    | single    = singleQuoted [] start start
+    | otherwise = doubleQuoted [] start start
+  where
+    unit i = if i < end then unitAt arr i else -1
+
+    flush acc runStart i
+        | i > runStart = TI.Text arr runStart (i - runStart) : acc
+        | otherwise    = acc
+
+    build acc runStart i =
+        case flush acc runStart i of
+            []  -> ""
+            [t] -> t
+            ts  -> Text.concat (reverse ts)
+
+    nonAscii i k =
+        let U.Iter c d = charAt arr i
+        in  if validNonAscii c then k (i + d) else TextError i "invalid character in text literal"
+
+    doubleQuoted acc !runStart !i
+        | i >= end  = TextError i "unterminated text literal"
+        | otherwise =
+            let u = unitAt arr i
+            in  if u == 34 then TextDone (i + 1) False (build acc runStart i)
+                else if u == 36 then
+                    if unit (i + 1) == 123
+                        then TextDone (i + 2) True (build acc runStart i)
+                        else doubleQuoted acc runStart (i + 1)
+                else if u == 92 then escape (flush acc runStart i) (i + 1)
+                else if 0x20 <= u && u < 0x80 then doubleQuoted acc runStart (i + 1)
+                else if u < 0x20 then TextError i "invalid character in text literal"
+                else nonAscii i (doubleQuoted acc runStart)
+
+    escape acc j =
+        let simple c = doubleQuoted (Text.singleton c : acc) (j + 1) (j + 1)
+        in  case unit j of
+                34  -> simple '"'
+                36  -> simple '$'
+                92  -> simple '\\'
+                47  -> simple '/'
+                98  -> simple '\b'
+                102 -> simple '\f'
+                110 -> simple '\n'
+                114 -> simple '\r'
+                116 -> simple '\t'
+                117 ->
+                    if unit (j + 1) == 123
+                        then
+                            let k = scanWhile isHexU arr end (j + 2)
+                                significant = Text.dropWhile (== '0') (TI.Text arr (j + 2) (k - j - 2))
+                                n = hexValue significant
+                            in  if k > j + 2
+                                    && unit k == 125
+                                    && Text.length significant <= 6
+                                    && n <= 0x10FFFD
+                                    && Token.validCodepoint n
+                                    then doubleQuoted (Text.singleton (Char.chr n) : acc) (k + 1) (k + 1)
+                                    else TextError j "Invalid escape sequence"
+                        else
+                            let k = scanWhile isHexU arr (min end (j + 5)) (j + 1)
+                                n = hexValue (TI.Text arr (j + 1) (k - j - 1))
+                            in  if k == j + 5 && Token.validCodepoint n
+                                    then doubleQuoted (Text.singleton (Char.chr n) : acc) k k
+                                    else TextError j "Invalid escape sequence"
+                _ -> TextError j "Invalid escape sequence"
+
+    singleQuoted acc !runStart !i
+        | i >= end  = TextError i "unterminated text literal"
+        | otherwise =
+            let u = unitAt arr i
+            in  if u == 39 then
+                    if unit (i + 1) == 39 then
+                        if unit (i + 2) == 39 then
+                            singleQuoted ("''" : flush acc runStart i) (i + 3) (i + 3)
+                        else if unit (i + 2) == 36 && unit (i + 3) == 123 then
+                            singleQuoted ("${" : flush acc runStart i) (i + 4) (i + 4)
+                        else
+                            TextDone (i + 2) False (build acc runStart i)
+                    else singleQuoted acc runStart (i + 1)
+                else if u == 36 then
+                    if unit (i + 1) == 123
+                        then TextDone (i + 2) True (build acc runStart i)
+                        else singleQuoted acc runStart (i + 1)
+                else if u == 13 then
+                    if unit (i + 1) == 10
+                        then singleQuoted acc runStart (i + 2)
+                        else TextError i "invalid character in text literal"
+                else if u == 9 || u == 10 || (0x20 <= u && u < 0x80) then
+                    singleQuoted acc runStart (i + 1)
+                else if u < 0x20 then TextError i "invalid character in text literal"
+                else nonAscii i (singleQuoted acc runStart)
+
+hexValue :: Text -> Int
+hexValue = Text.foldl' (\n c -> n * 16 + Char.digitToInt c) 0
+
+------------------------------------------------------------------------------
+-- Benchmarking
+
+-- | Lex a whole input and count the tokens.
+lexTokenCount :: FilePath -> Text -> Either LexError Int
+lexTokenCount file input =
+    case initLexState file input of
+        Left err        -> Left err
+        Right (_, st0)  -> go 0 st0
+  where
+    go !n st =
+        case nextToken st of
+            NextError o msg -> Left (LexError o msg)
+            Next t st'      ->
+                case tokKind t of
+                    TkEOF -> Right n
+                    _     -> go (n + 1 :: Int) st'
 }

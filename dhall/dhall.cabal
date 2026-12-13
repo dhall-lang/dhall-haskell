@@ -25,7 +25,6 @@ Data-Files:
     man/dhall.1
 Extra-Source-Files:
     CHANGELOG.md
-    src/Dhall/Parser/Lexer.x
     benchmark/deep-nested-large-record/**/*.dhall
     benchmark/evaluation/diamond_import/**/*.dhall
     benchmark/evaluation/diamond_import_transitive/**/*.dhall
@@ -402,7 +401,6 @@ Library
         Dhall.Normalize
         Dhall.Parser.Combinators
         Dhall.Parser.Grammar
-        Dhall.Parser.Lex
         Dhall.Parser.Lexer
         Dhall.Parser.TokenType
         Dhall.Pretty.Internal
@@ -436,9 +434,9 @@ Library
         Paths_dhall
     Autogen-Modules:
         Paths_dhall
-        Dhall.Parser.Lexer
     Build-Tool-Depends:
-        alex:alex >= 3.4 && < 4
+        alex:alex >= 3.4 && < 4,
+        happy:happy >= 1.20 && < 3
     if flag(with-http)
       Other-Modules:
         Dhall.Import.HTTP

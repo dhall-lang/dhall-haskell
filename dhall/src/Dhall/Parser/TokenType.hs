@@ -1,121 +1,152 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Tokens produced by the Alex lexer.
+-- | Tokens shared by "Dhall.Parser.Lexer" and "Dhall.Parser.Grammar".
 module Dhall.Parser.TokenType
-    ( Tok(..)
+    ( Buffer(..)
+    , Tok(..)
     , TokKind(..)
-    , isTrivia
-    , startsImportExpression
+    , slice
+    , tokText
+    , startPos
+    , endPos
+    , wsEndPos
+    , spaceAfter
+    , spanSrc
+    , wsSrc
+    , emptySrcAfter
     ) where
 
 import Data.ByteString (ByteString)
 import Data.Text       (Text)
+import Dhall.Crypto    (SHA256Digest)
+import Dhall.Src       (Src (..))
+import Dhall.Syntax    (CharacterSet, Chunks, Expr, Import, ImportType, URL)
 import Numeric.Natural (Natural)
-import Text.Megaparsec (SourcePos)
+import Text.Megaparsec (SourcePos (..), mkPos)
 
-import Dhall.Syntax (CharacterSet(..))
+import qualified Data.Text.Array    as A
+import qualified Data.Text.Internal as TI
 
--- | A single lexeme with source span and exact source text.
+-- | Per-input constants shared by every token.
+data Buffer = Buffer
+    { bufferArray :: !A.Array
+    -- ^ Code units of the input; token offsets index this array
+    , bufferFile  :: FilePath
+    }
+
+{-| A token.
+
+    Offsets are code-unit offsets into 'bufferArray'.  Lines and columns follow
+    Megaparsec's conventions (1-based, tabs advance to the next multiple of 8
+    plus one), so 'Src' values agree with the Megaparsec parser.
+
+    Every token also records where the whitespace (and comments) following it
+    ends, which is where the next token starts.
+-}
 data Tok = Tok
-    { tokOff    :: !Int
-    , tokEndOff :: !Int
-    , tokStart  :: SourcePos
-    , tokEnd    :: SourcePos
-    , tokText   :: Text
-    , tokKind   :: TokKind
-    } deriving (Eq, Ord, Show)
+    { tokKind   :: !TokKind
+    , tokStart  :: {-# UNPACK #-} !Int
+    , tokEnd    :: {-# UNPACK #-} !Int
+    , tokWsEnd  :: {-# UNPACK #-} !Int
+    , tokSLine  :: {-# UNPACK #-} !Int
+    , tokSCol   :: {-# UNPACK #-} !Int
+    , tokELine  :: {-# UNPACK #-} !Int
+    , tokECol   :: {-# UNPACK #-} !Int
+    , tokWLine  :: {-# UNPACK #-} !Int
+    , tokWCol   :: {-# UNPACK #-} !Int
+    , tokBuffer    :: !Buffer
+    }
 
--- | Classification of a lexeme.
+-- | Classification of a token, with its decoded value where it has one.
 data TokKind
-    = TkTrivia
-    | TkShebang
-    | TkIf | TkThen | TkElse | TkLet | TkIn | TkAs | TkUsing
-    | TkMerge | TkToMap | TkShowConstructor | TkAssert | TkWith
-    | TkSome | TkMissing
-    | TkForall CharacterSet
-    | TkIdent
-    | TkQuotedLabel
-    | TkBuiltin
+    = TkEOF
+    -- Keywords
+    | TkIf | TkThen | TkElse | TkLet | TkIn | TkAs | TkUsing | TkMerge
+    | TkMissing | TkSome | TkToMap | TkAssert | TkWith | TkShowConstructor
+    | TkForall !CharacterSet
+    -- Literals
     | TkNatural Natural
     | TkInteger Integer
-    | TkDouble Double
-    | TkInfinity Bool
+    | TkDouble !Double
+    | TkInfinity
+    | TkMinusInfinity
     | TkNaN
     | TkBytes ByteString
-    | TkTemporal
-    | TkLambda CharacterSet
-    | TkArrow CharacterSet
-    | TkEquiv CharacterSet
-    | TkCombine CharacterSet
-    | TkCombineTypes CharacterSet
-    | TkPrefer CharacterSet
+    | TkTemporal (Expr Src Import)
+    | TkText (Chunks Src Import)
+    -- ^ A complete text literal without interpolation
+    | TkTextBegin !Bool Text
+    -- ^ Text up to the first @${@; 'True' for single-quoted literals
+    | TkTextMid Text
+    -- ^ Text between @}@ and the next @${@
+    | TkTextEnd Text
+    -- ^ Text between the last @}@ and the closing quotes
+    -- Names
+    | TkLabel Text
+    -- ^ A simple label that is neither a keyword nor a builtin, or the
+    --   contents of a quoted label
+    | TkBuiltin (Expr Src Import) Text
+    -- Imports
+    | TkLocal ImportType
+    | TkEnv ImportType
+    | TkUrl URL
+    | TkHash SHA256Digest
+    -- Operators and punctuation
+    | TkLambda !CharacterSet
+    | TkArrow !CharacterSet
+    | TkEquiv !CharacterSet
+    | TkCombine !CharacterSet
+    | TkCombineTypes !CharacterSet
+    | TkPrefer !CharacterSet
     | TkOr | TkAnd | TkPlus | TkTimes | TkTextAppend | TkListAppend
     | TkEQ | TkNE | TkImportAlt
-    | TkDot | TkDoubleColon | TkEqual | TkColon | TkAt
+    | TkDot | TkComplete | TkEqual | TkColon | TkAt | TkComma | TkBar
     | TkBraceL | TkBraceR | TkBrackL | TkBrackR | TkAngleL | TkAngleR
-    | TkParenL | TkParenR | TkBar | TkComma
-    | TkDQuote | TkSQuoteBegin | TkSQuoteEnd
-    | TkStringChunk
-    | TkInterpOpen
-    | TkInterpClose
-    | TkPath
-    | TkEnv
-    | TkHttpRaw
-    | TkHash
-    | TkEOF
-    deriving (Eq, Ord, Show)
+    | TkParenL | TkParenR
 
--- | Whitespace or comment tokens.
-isTrivia :: TokKind -> Bool
-isTrivia TkTrivia  = True
-isTrivia TkShebang = True
-isTrivia _         = False
+-- | Slice of the input between two offsets, sharing the input array.
+slice :: Buffer -> Int -> Int -> Text
+slice env start end
+    | end > start = TI.Text (bufferArray env) start (end - start)
+    | otherwise   = ""
+{-# INLINE slice #-}
 
--- | First token of an import-expression (application argument).
-startsImportExpression :: TokKind -> Bool
-startsImportExpression k = case k of
-    TkTrivia            -> False
-    TkShebang           -> False
-    TkIf                -> False
-    TkThen              -> False
-    TkElse              -> False
-    TkLet               -> False
-    TkIn                -> False
-    TkAs                -> False
-    TkUsing             -> False
-    TkMerge             -> False
-    TkToMap             -> False
-    TkShowConstructor   -> False
-    TkSome              -> False
-    TkWith              -> False
-    TkAssert            -> False
-    TkForall _          -> False
-    TkArrow _           -> False
-    TkEquiv _           -> False
-    TkCombine _         -> False
-    TkCombineTypes _    -> False
-    TkPrefer _          -> False
-    TkOr                -> False
-    TkAnd               -> False
-    TkPlus              -> False
-    TkTimes             -> False
-    TkTextAppend        -> False
-    TkListAppend        -> False
-    TkEQ                -> False
-    TkNE                -> False
-    TkImportAlt         -> False
-    TkDot               -> False
-    TkDoubleColon       -> False
-    TkEqual             -> False
-    TkColon             -> False
-    TkAt                -> False
-    TkBraceR            -> False
-    TkBrackR            -> False
-    TkAngleR            -> False
-    TkParenR            -> False
-    TkBar               -> False
-    TkComma             -> False
-    TkInterpClose       -> False
-    TkSQuoteEnd         -> False
-    TkEOF               -> False
-    _                   -> True
+-- | Source text of a token.
+tokText :: Tok -> Text
+tokText t = slice (tokBuffer t) (tokStart t) (tokEnd t)
+
+mkSourcePos :: Buffer -> Int -> Int -> SourcePos
+mkSourcePos env line col = SourcePos (bufferFile env) (mkPos line) (mkPos col)
+{-# INLINE mkSourcePos #-}
+
+startPos, endPos, wsEndPos :: Tok -> SourcePos
+startPos t = mkSourcePos (tokBuffer t) (tokSLine t) (tokSCol t)
+endPos   t = mkSourcePos (tokBuffer t) (tokELine t) (tokECol t)
+wsEndPos t = mkSourcePos (tokBuffer t) (tokWLine t) (tokWCol t)
+
+-- | Whether whitespace or a comment follows the token.
+spaceAfter :: Tok -> Bool
+spaceAfter t = tokWsEnd t > tokEnd t
+{-# INLINE spaceAfter #-}
+
+{-| Span from the start of the first token to the end of the last one, or to
+    the end of the whitespace that follows the last one when @trail@ is set.
+-}
+spanSrc :: Tok -> Tok -> Bool -> Src
+spanSrc first lastTok trail
+    | trail     =
+        Src (startPos first) (wsEndPos lastTok)
+            (slice env (tokStart first) (tokWsEnd lastTok))
+    | otherwise =
+        Src (startPos first) (endPos lastTok)
+            (slice env (tokStart first) (tokEnd lastTok))
+  where
+    env = tokBuffer first
+
+-- | Span of the whitespace that follows a token.
+wsSrc :: Tok -> Src
+wsSrc t = Src (endPos t) (wsEndPos t) (slice (tokBuffer t) (tokEnd t) (tokWsEnd t))
+
+-- | Empty span at the end of a token.
+emptySrcAfter :: Tok -> Src
+emptySrcAfter t = let p = endPos t in Src p p ""
