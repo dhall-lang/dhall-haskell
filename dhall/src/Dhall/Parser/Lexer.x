@@ -39,31 +39,61 @@ import Numeric.Natural (Natural)
 import qualified Data.ByteString          as ByteString
 import qualified Data.ByteString.Base16   as Base16
 import qualified Data.Char                as Char
+import qualified Data.Scientific          as Scientific
 import qualified Data.Text                as Text
 import qualified Data.Text.Array          as A
 import qualified Data.Text.Encoding       as Text.Encoding
 import qualified Data.Text.Internal       as TI
 import qualified Data.Text.Unsafe         as U
+import qualified Data.Time                as Time
 import qualified Dhall.Crypto
-import qualified Dhall.Parser.Combinators as Combinators
-import qualified Dhall.Parser.Expression  as Expression
+import qualified Dhall.Map
 import qualified Dhall.Parser.Token       as Token
-import qualified Text.Megaparsec
 }
 
 $digit  = [0-9]
 $hexdig = [0-9A-Fa-f]
 $bindig = [01]
 $alpha  = [A-Za-z]
+$alnum  = [A-Za-z0-9]
 $ident0 = [A-Za-z_]
 $ident1 = [A-Za-z0-9_\-\/]
 $quoted = [\x20-\x5F\x61-\x7E]
 $posix  = [\x20-\x21\x23-\x3C\x3E-\x5B\x5D-\x7E]
 
+$pathchar       = [\x21\x24-\x27\x2A\x2B\x2D\x2E\x30-\x3B\x3D\x40-\x5A\x5E-\x7A\x7C\x7E]
+$quotedpathchar = [\x20\x21\x23-\x2E\x30-\x10FFFF]
+$unreserved     = [A-Za-z0-9\x2D\x2E\x5F\x7E]
+$subdelims      = [\x21\x24\x26\x27\x2A\x2B\x3B\x3D]
+
 @date   = $digit{4} "-" $digit{2} "-" $digit{2}
 @time   = $digit{2} ":" $digit{2} ":" $digit{2} ("." $digit+)?
 @tzh    = [\+\-] $digit{2} ":" $digit{2}
 @posixc = $posix | \\ [\"\\abfnrtv]
+
+@path   = ("/" ($pathchar+ | \" $quotedpathchar+ \"))+
+
+@pct        = \x25 $hexdig $hexdig
+@pchar      = $unreserved | $subdelims | ":" | "@" | @pct
+@userinfo   = ($unreserved | $subdelims | ":" | @pct)*
+@h16        = $hexdig{1,4}
+@decoctet   = $digit | [1-9] $digit | "1" $digit $digit | "2" [0-4] $digit | "25" [0-5]
+@ipv4       = @decoctet "." @decoctet "." @decoctet "." @decoctet
+@ls32       = @h16 ":" @h16 | @ipv4
+@ipv6       = (@h16 ":"){6} @ls32
+            | "::" (@h16 ":"){5} @ls32
+            | @h16? "::" (@h16 ":"){4} @ls32
+            | (@h16 (":" @h16){0,1})? "::" (@h16 ":"){3} @ls32
+            | (@h16 (":" @h16){0,2})? "::" (@h16 ":"){2} @ls32
+            | (@h16 (":" @h16){0,3})? "::" @h16 ":" @ls32
+            | (@h16 (":" @h16){0,4})? "::" @ls32
+            | (@h16 (":" @h16){0,5})? "::" @h16
+            | (@h16 (":" @h16){0,6})? "::"
+@ipvfuture  = [vV] $hexdig+ "." ($unreserved | $subdelims | ":")+
+@domain     = $alnum+ ("-"+ $alnum+)* ("." $alnum+ ("-"+ $alnum+)*)* "."?
+@host       = "[" (@ipv6 | @ipvfuture) "]" | @domain
+@authority  = (@userinfo "@")? @host (":" $digit*)?
+@url        = "http" "s"? "://" @authority ("/" @pchar*)* ("?" (@pchar | "/" | "?")*)?
 
 tokens :-
 
@@ -174,12 +204,11 @@ $ident0 $ident1*    { ALabel }
 "''" \n             { ASingleQuote }
 "''" \r \n          { ASingleQuote }
 
-"./"                { APath }
-"../"               { APath }
-"~/"                { APath }
-"/"                 { APath }
-"http://"           { AHttp 4 }
-"https://"          { AHttp 5 }
+"." @path           { ALocal }
+".." @path          { ALocal }
+"~" @path           { ALocal }
+@path               { ALocal }
+@url                { AUrl }
 "env:" [A-Za-z_] [A-Za-z0-9_]*    { AEnv }
 "env:" \" @posixc+ \"             { AEnv }
 "sha256:" $hexdig{64}             { AHash }
@@ -207,8 +236,8 @@ data Act
     | ABraceR
     | ADoubleQuote
     | ASingleQuote
-    | APath
-    | AHttp !Int
+    | ALocal
+    | AUrl
     | AEnv
     | AHash
     | ANumber
@@ -518,18 +547,14 @@ action st@(LexState env end off _ _ stack) act matchEnd =
         ASingleQuote ->
             textLiteral True
 
-        APath ->
-            subParser Expression.localOnly TkLocal
+        ALocal ->
+            emit st (TkLocal (decodeLocal (Text.copy (slice env off matchEnd)))) matchEnd stack
 
-        AHttp schemeLength ->
-            case runSubParser Token.httpRaw env off end of
-                Just (url, j) -> emit st (TkUrl url) j stack
-                Nothing       ->
-                    let j = off + schemeLength
-                    in  emit st (TkLabel (Text.copy (slice env off j))) j stack
+        AUrl ->
+            emit st (TkUrl (decodeUrl (Text.copy (slice env off matchEnd)))) matchEnd stack
 
         AEnv ->
-            subParser Expression.env TkEnv
+            emit st (TkEnv (decodeEnv (Text.copy (slice env (off + 4) matchEnd)))) matchEnd stack
 
         AHash ->
             case Base16.decode (Text.Encoding.encodeUtf8 (slice env (off + 7) matchEnd)) of
@@ -567,7 +592,7 @@ action st@(LexState env end off _ _ stack) act matchEnd =
                 Left _      -> NextError off "invalid bytes literal"
 
         ATemporal ->
-            case runSnippet Expression.temporalLiteral (slice env off matchEnd) of
+            case decodeTemporal (slice env off matchEnd) of
                 Just e  -> emit st (TkTemporal e) matchEnd stack
                 Nothing -> NextError off "invalid temporal literal"
   where
@@ -579,12 +604,6 @@ action st@(LexState env end off _ _ stack) act matchEnd =
     applySign n
         | unitAt arr off == 45 = negate (fromIntegral n)
         | otherwise            = fromIntegral n
-
-    subParser :: Combinators.Parser ImportType -> (ImportType -> TokKind) -> Next
-    subParser p mk =
-        case runSubParser p env off end of
-            Just (importType, j) -> emit st (mk importType) j stack
-            Nothing              -> NextError off "invalid import"
 
     textLiteral single =
         case scanText single arr end matchEnd of
@@ -621,11 +640,14 @@ action st@(LexState env end off _ _ stack) act matchEnd =
             digits = slice env digits0 digits1
         in  if exponent > digits1
                 then
-                    case runSnippet Token.doubleLiteral (slice env off exponent) of
-                        Just d
-                            | isInfinite d -> NextError off "double out of bounds"
-                            | otherwise    -> emit st (TkDouble d) exponent stack
-                        Nothing -> NextError off "invalid double literal"
+                    let d = decodeDouble
+                                (unitAt arr off == 45)
+                                digits
+                                (slice env (digits1 + 1) fraction)
+                                (slice env (fraction + 1) exponent)
+                    in  if isInfinite d
+                            then NextError off "double out of bounds"
+                            else emit st (TkDouble d) exponent stack
             else if digits1 - digits0 > 1 && unitAt arr digits0 == 48
                 then NextError off "Natural literals cannot have leading zeros"
             else if signed
@@ -640,24 +662,169 @@ scanWhile predicate arr end = go
         | otherwise                           = i
 {-# INLINE scanWhile #-}
 
--- | Run a Megaparsec parser on the input starting at an offset, returning the
--- result and the offset where it stopped.
-runSubParser :: Combinators.Parser a -> Buffer -> Int -> Int -> Maybe (a, Int)
-runSubParser p env off end =
-    case Text.Megaparsec.parse (Combinators.unParser parser) "" (slice env off end) of
-        Right (a, TI.Text _ rest len)
-            | len == 0  -> Just (a, end)
-            | otherwise -> Just (a, rest)
-        Left _ -> Nothing
-  where
-    parser = (,) <$> p <*> Combinators.Parser Text.Megaparsec.getInput
+------------------------------------------------------------------------------
+-- Decoding literals and imports matched by the automaton
 
--- | Run a Megaparsec parser on the whole of a token's text.
-runSnippet :: Combinators.Parser a -> Text -> Maybe a
-runSnippet p t =
-    case Text.Megaparsec.parse (Combinators.unParser (p <* Combinators.Parser Text.Megaparsec.eof)) "" t of
-        Right a -> Just a
-        Left _  -> Nothing
+{-| The value of a double literal from its sign, integer digits, fractional
+    digits and exponent (each possibly empty).  The 'Scientific' is built
+    exactly as "Dhall.Parser.Token" builds it, so the result is the same
+    'Double'.
+-}
+decodeDouble :: Bool -> Text -> Text -> Text -> Double
+decodeDouble negative integer fraction exponent
+    | negative  = negate d
+    | otherwise = d
+  where
+    d = Scientific.toRealFloat (Scientific.scientific coefficient (e - Text.length fraction))
+
+    coefficient = decimal (integer <> fraction)
+
+    e = case Text.uncons exponent of
+        Nothing          -> 0
+        Just ('-', rest) -> fromInteger (negate (decimal rest))
+        Just ('+', rest) -> fromInteger (decimal rest)
+        Just _           -> fromInteger (decimal exponent)
+
+    decimal = Text.foldl' (\n c -> n * 10 + fromIntegral (Char.digitToInt c)) 0
+
+-- | A local import such as @./a/\"b c\"/d@
+decodeLocal :: Text -> ImportType
+decodeLocal t
+    | Just rest <- Text.stripPrefix ".." t = Local Parent (file rest)
+    | Just rest <- Text.stripPrefix "." t  = Local Here (file rest)
+    | Just rest <- Text.stripPrefix "~" t  = Local Home (file rest)
+    | otherwise                            = Local Absolute (file t)
+  where
+    file rest = makeFile (map unquote (drop 1 (Text.splitOn "/" rest)))
+
+    unquote c = case Text.stripPrefix "\"" c of
+        Just inner -> Text.dropEnd 1 inner
+        Nothing    -> c
+
+makeFile :: [Text] -> File
+makeFile components = case reverse components of
+    file : directory -> File (Directory directory) file
+    []               -> File (Directory []) ""
+
+-- | A URL such as @https://user\@host:8080/a/b?query@
+decodeUrl :: Text -> URL
+decodeUrl t =
+    URL
+        { scheme    = scheme
+        , authority = authority
+        , path      = makeFile components
+        , query     = fmap snd (Text.uncons queryPart)
+        , headers   = Nothing
+        }
+  where
+    (scheme, rest)
+        | Just r <- Text.stripPrefix "https://" t = (HTTPS, r)
+        | otherwise                               = (HTTP, Text.drop 7 t)
+
+    (authority, afterAuthority) = Text.break (\c -> c == '/' || c == '?') rest
+
+    (pathPart, queryPart) = Text.break (== '?') afterAuthority
+
+    components = case Text.splitOn "/" pathPart of
+        _ : components'@(_ : _) -> components'
+        _                       -> [""]
+
+-- | An environment variable after @env:@, either bare or quoted
+decodeEnv :: Text -> ImportType
+decodeEnv t = case Text.uncons t of
+    Just ('"', quoted) -> Env (unescape (Text.dropEnd 1 quoted))
+    _                  -> Env t
+  where
+    unescape s = case Text.break (== '\\') s of
+        (before, after) -> case Text.uncons after of
+            Nothing -> before
+            Just (_, escaped) -> case Text.uncons escaped of
+                Just (c, rest) -> before <> Text.singleton (escapeChar c) <> unescape rest
+                Nothing        -> before
+
+    escapeChar c = case c of
+        'a' -> '\a'
+        'b' -> '\b'
+        'f' -> '\f'
+        'n' -> '\n'
+        'r' -> '\r'
+        't' -> '\t'
+        'v' -> '\v'
+        _   -> c
+
+{-| A temporal literal matched by one of the automaton's rules: a date, a
+    time, a numeric time zone, or a date-time with an optional time zone, or a
+    time with a time zone.  Fails for out-of-range fields.
+-}
+decodeTemporal :: Text -> Maybe (Expr Src Import)
+decodeTemporal t
+    | isDate t, Just (c, rest) <- Text.uncons (Text.drop 10 t), c == 'T' || c == 't' = do
+        date <- decodeDate (Text.take 10 t)
+        let (timeText, zoneText) = splitTime rest
+        time <- decodeTime timeText
+        if Text.null zoneText
+            then return (record [ ("date", date), ("time", time) ])
+            else do
+                zone <- decodeZone zoneText
+                return (record [ ("date", date), ("time", time), ("timeZone", zone) ])
+    | isDate t =
+        decodeDate t
+    | Just (c, _) <- Text.uncons t, c == '+' || c == '-' =
+        decodeZone t
+    | otherwise = do
+        let (timeText, zoneText) = splitTime t
+        time <- decodeTime timeText
+        if Text.null zoneText
+            then return time
+            else do
+                zone <- decodeZone zoneText
+                return (record [ ("time", time), ("timeZone", zone) ])
+  where
+    isDate s = Text.length s >= 10 && Text.index s 4 == '-'
+
+    record fields = RecordLit (Dhall.Map.fromList [ (k, makeRecordField v) | (k, v) <- fields ])
+
+    splitTime = Text.break (\c -> c == 'Z' || c == '+' || c == '-')
+
+    number :: Num n => Text -> n
+    number = Text.foldl' (\n c -> n * 10 + fromIntegral (Char.digitToInt c)) 0
+
+    decodeDate s = do
+        let year  = number (Text.take 4 s)
+            month = number (Text.take 2 (Text.drop 5 s))
+            day   = number (Text.take 2 (Text.drop 8 s))
+        guardM (1 <= month && month <= 12 && 1 <= day && day <= 31)
+        fmap DateLiteral (Time.fromGregorianValid year month day)
+
+    decodeTime s = do
+        let hour   = number (Text.take 2 s)
+            minute = number (Text.take 2 (Text.drop 3 s))
+            second = number (Text.take 2 (Text.drop 6 s))
+            digits = Text.drop 9 s
+        guardM (hour < (24 :: Int) && minute < (60 :: Int) && second < (60 :: Int))
+        return
+            (TimeLiteral
+                (fromIntegral hour)
+                (fromIntegral minute)
+                (fromIntegral second)
+                (number digits)
+                (Text.length digits))
+
+    decodeZone s
+        | s == "Z" = return (TimeZoneLiteral (Time.TimeZone 0 False ""))
+        | otherwise = do
+            let hour   = number (Text.take 2 (Text.drop 1 s)) :: Int
+                minute = number (Text.take 2 (Text.drop 4 s)) :: Int
+                minutes = hour * 60 + minute
+            guardM (hour < 24 && minute < 60)
+            return
+                (TimeZoneLiteral
+                    (Time.TimeZone
+                        (if Text.head s == '-' then negate minutes else minutes)
+                        False
+                        ""))
+
+    guardM b = if b then Just () else Nothing
 
 ------------------------------------------------------------------------------
 -- Text literals

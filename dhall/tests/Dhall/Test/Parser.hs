@@ -69,7 +69,11 @@ getTests = do
                 , failureTests
                 , internalTests
                 , Tasty.testGroup "happy and megaparsec agree"
-                    [ differentialTests, differentialSnippets, stricterThanMegaparsec ]
+                    [ differentialTests
+                    , differentialSnippets
+                    , stricterThanMegaparsec
+                    , laxerThanMegaparsec
+                    ]
                 , binaryDecodeSuccessTests
                 , binaryDecodeFailureTests
                 ]
@@ -515,6 +519,30 @@ differentialSnippets =
         , "https://example.com/a using (toMap { a = \"b\" }) as Location"
         , "http"
         , "https"
+        , "http://"
+        , "https://a.com"
+        , "https://a.com/"
+        , "https://a.com/x/"
+        , "https://a.com?q"
+        , "https://a.com/?"
+        , "https://a.com./x?a/b?c=%20&d=e"
+        , "https://user:pa%20ss@a-b--c.example.com:8080/p%2Fq/r;s=t/@:!$&'*+=?x"
+        , "https://u@h"
+        , "https://a:b"
+        , "https://[::1]:8080/a"
+        , "https://[2001:db8::1:2:3:4]/"
+        , "https://[1:2:3:4:5:6:7:8]/"
+        , "https://[::ffff:192.168.0.1]/"
+        , "https://[v1f.a:b]/"
+        , "https://1.2.3.4/x"
+        , "(https://a.com/x)"
+        , "[https://a.com/x, ./y]"
+        , "./\"a b\"/c ./a/\"\"/b"
+        , "/\"x\" ~/.config/x ../../a/./b"
+        , "./a/ b"
+        , "./a.dhall sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        , "env:\"A\\\"B\\\\C\\a\\b\\f\\n\\r\\t\\v\""
+        , "env:_A1 env:\"x\""
         , "env:FOO ? env:\"A\\nB\" ? ./a/b ? ../c ? ~/d ? /e ? missing as Bytes"
         , "env"
         , "sha256"
@@ -585,6 +613,28 @@ stricterThanMegaparsec =
         , "[] + x"
         , "\"\xFFFF\""
         , "x {- \x07 -}"
+        ]
+
+{-| Inputs that the standard accepts but the Megaparsec parser rejects:
+    Megaparsec commits to an IPv4 host before trying a domain name
+-}
+laxerThanMegaparsec :: TestTree
+laxerThanMegaparsec =
+    Tasty.testGroup "accepted unlike Megaparsec"
+        [ Tasty.HUnit.testCase (show snippet) $ do
+            case Parser.megaparsecExprAndHeaderFromText "(input)" snippet of
+                Left _  -> return ()
+                Right _ -> Tasty.HUnit.assertFailure "Megaparsec now accepts the input"
+            case Parser.exprFromText "(input)" snippet of
+                Left err -> Tasty.HUnit.assertFailure (show err)
+                Right _  -> return ()
+        | snippet <- snippets
+        ]
+  where
+    snippets :: [Text]
+    snippets =
+        [ "https://1.2.3.400/x"
+        , "https://1.2.3.4.5/x"
         ]
 
 {-| The Happy parser must produce exactly the same expression as the
