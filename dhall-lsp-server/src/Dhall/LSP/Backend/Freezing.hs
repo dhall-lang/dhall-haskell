@@ -6,6 +6,7 @@ module Dhall.LSP.Backend.Freezing (
 ) where
 
 import Control.Lens                  (universeOf, view)
+import Control.Monad                 (when)
 import Data.Text                     (Text)
 import Data.Void                     (Void)
 import Dhall                         (EvaluateSettings)
@@ -68,7 +69,10 @@ computeSemanticHash settings remoteImportMode fileid expr cache = do
             case loaded of
                 Left err ->
                     return (Left err)
-                Right (cache', expr') ->
+                Right (cache', expr') -> do
+                    when (Dhall._logNF (view Dhall.logFlags settings)) $
+                        view Dhall.reportLog settings Dhall.LogNF
+                            ("Normalizing " <> Import.prettyImport (Import.chainedImport (identifierChained fileid)))
                     return
                         (Right
                             ( cache'
@@ -105,6 +109,12 @@ hashCachedSingleImport settings fileid cache expr =
             Nothing ->
                 return (Just (hashVoidSemantics settings sem))
             Just semantics -> do
+                case Import.importNormalizationStatus semantics of
+                    Import.AlreadyNormalized -> return ()
+                    Import.TypecheckedOnly ->
+                        when (Dhall._logNF (view Dhall.logFlags settings)) $
+                            view Dhall.reportLog settings Dhall.LogNF
+                                ("Normalizing " <> Import.prettyImport imp)
                 normal <-
                     Import.alphaBetaNormalForIntegrityHash
                         status
