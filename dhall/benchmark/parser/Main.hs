@@ -17,12 +17,14 @@ import qualified Dhall.Parser         as Dhall
 type ParseFunction =
     String -> Text -> Either Dhall.ParseError (Dhall.Header, Dhall.Expr Dhall.Src Dhall.Import)
 
--- | Parser implementations to compare.  The first one is the one used by
--- `Dhall.exprFromText`.
+-- | Parser implementations to compare.
+--
+-- `exprAndHeaderFromText` is the Happy parser on any input these benchmarks
+-- accept, so timing it separately would repeat the "happy" group.  Megaparsec
+-- runs only after Happy rejects the input.
 implementations :: [(String, ParseFunction)]
 implementations =
-    [ ("default"    , Dhall.exprAndHeaderFromText)
-    , ("megaparsec" , Dhall.megaparsecExprAndHeaderFromText)
+    [ ("megaparsec" , Dhall.megaparsecExprAndHeaderFromText)
     , ("happy"      , Dhall.happyExprAndHeaderFromText)
     ]
 
