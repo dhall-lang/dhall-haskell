@@ -24,9 +24,45 @@ getTests :: IO TestTree
 getTests = do
     cseTests <- Test.Util.discover (Turtle.chars <* "A.dhall") cseTest (Turtle.lstree cseDirectory)
 
-    let testTree = Tasty.testGroup "CSE" [ cseTests ]
+    let testTree =
+            Tasty.testGroup
+                "CSE"
+                [ cseTests
+                , thresholdTests
+                ]
 
     return testTree
+
+thresholdTests :: TestTree
+thresholdTests =
+    Tasty.HUnit.testCase "minimum node threshold" $ do
+        let inputFile = "./tests/Dhall/Test/CSE/threshold0A.dhall"
+
+        inputText <- Text.IO.readFile inputFile
+
+        (_, parsedInput) <- Core.throws (Parser.exprAndHeaderFromText mempty inputText)
+
+        let denotedInput = Core.denote parsedInput
+
+        let hugeThreshold =
+                Core.cse
+                    (Core.defaultCSEOptions { Core.cseMinNodes = 100 })
+                    denotedInput
+
+        let smallPairs =
+                Core.cse
+                    (Core.defaultCSEOptions { Core.cseMinNodes = 2 })
+                    denotedInput
+
+        Tasty.HUnit.assertEqual
+            "small duplicates should be ignored with a large threshold"
+            (format denotedInput)
+            (format hugeThreshold)
+
+        Tasty.HUnit.assertEqual
+            "identical leaves below the default threshold stay duplicated"
+            (format denotedInput)
+            (format smallPairs)
 
 format :: Core.Expr Void Core.Import -> Text
 format expr =
@@ -48,7 +84,7 @@ cseTest prefix =
 
         let denotedInput = Core.denote parsedInput
 
-        let actualExpression = Core.cse denotedInput
+        let actualExpression = Core.cse Core.defaultCSEOptions denotedInput
 
         let actualText = format actualExpression
 

@@ -65,6 +65,7 @@ import Control.Monad.Trans.State.Strict
 import Data.Functor.Contravariant           (Contravariant (..), Op (..), (>$<))
 import Data.Functor.Contravariant.Divisible (Divisible (..), divided)
 import Dhall.Parser                         (Src (..))
+import Dhall.Pretty                         (ChooseCharacterSet(..))
 import Dhall.Syntax
     ( Chunks (..)
     , DhallDouble (..)
@@ -371,7 +372,13 @@ instance ToDhall a => ToDhall (Vector a) where
 instance ToDhall Time.TimeOfDay where
     injectWith _ = Encoder {..}
       where
-        embed timeOfDay = TimeLiteral timeOfDay 12
+        embed (Time.TimeOfDay hh mm pico) =
+            TimeLiteral (fromIntegral hh) (fromIntegral mm) (fromIntegral ss) frac 12
+          where
+            mantissa :: Integer
+            mantissa = truncate (pico * 10 ^ (12 :: Int))
+
+            (ss, frac) = mantissa `divMod` (10 ^ (12 :: Int))
 
         declared = Time
 
@@ -530,13 +537,13 @@ instance forall f. (Functor f, ToDhall (f (Result f))) => ToDhall (Fix f) where
     injectWith inputNormalizer = Encoder {..}
       where
         embed fixf =
-          Lam Nothing (Core.makeFunctionBinding "result" (Const Core.Type)) $
-            Lam Nothing (Core.makeFunctionBinding "Make" makeType) $
+          Lam AutoInferCharSet (Core.makeFunctionBinding "result" (Const Core.Type)) $
+            Lam AutoInferCharSet (Core.makeFunctionBinding "Make" makeType) $
               embed' . fixToResult $ fixf
 
-        declared = Pi Nothing "result" (Const Core.Type) $ Pi Nothing "_" makeType "result"
+        declared = Pi AutoInferCharSet "result" (Const Core.Type) $ Pi AutoInferCharSet "_" makeType "result"
 
-        makeType = Pi Nothing "_" declared' "result"
+        makeType = Pi AutoInferCharSet "_" declared' "result"
         Encoder embed' _ = injectWith @(Dhall.Marshal.Internal.Result f) inputNormalizer
         Encoder _ declared' = injectWith @(f (Dhall.Marshal.Internal.Result f)) inputNormalizer
 
@@ -943,6 +950,7 @@ encodeFieldWith name encodeType = RecordEncoder $ Dhall.Map.singleton name encod
 data Status = Queued Natural
             | Result Text
             | Errored Text
+            | Unreachable
 :}
 
     And assume that we have the following Dhall union that we would like to
@@ -951,6 +959,7 @@ data Status = Queued Natural
 > < Result : Text
 > | Queued : Natural
 > | Errored : Text
+> | Unreachable
 > >.Result "Finish successfully"
 
     Our encoder has type 'Encoder' @Status@, but we can't build that out of any
@@ -963,11 +972,13 @@ injectStatus = adapt >$< unionEncoder
   (   encodeConstructorWith "Queued"  inject
   >|< encodeConstructorWith "Result"  inject
   >|< encodeConstructorWith "Errored" inject
+  >|< encodeConstructorWith "Unreachable" inject
   )
   where
     adapt (Queued  n) = Left n
     adapt (Result  t) = Right (Left t)
-    adapt (Errored e) = Right (Right e)
+    adapt (Errored e) = Right (Right (Left e))
+    adapt Unreachable = Right (Right (Right ()))
 :}
 
     Or, since we are simply using the `ToDhall` instance to inject each branch, we could write
@@ -978,11 +989,13 @@ injectStatus = adapt >$< unionEncoder
   (   encodeConstructor "Queued"
   >|< encodeConstructor "Result"
   >|< encodeConstructor "Errored"
+  >|< encodeConstructor "Unreachable"
   )
   where
     adapt (Queued  n) = Left n
     adapt (Result  t) = Right (Left t)
-    adapt (Errored e) = Right (Right e)
+    adapt (Errored e) = Right (Right (Left e))
+    adapt Unreachable = Right (Right (Right ()))
 :}
 
 -}

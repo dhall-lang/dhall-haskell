@@ -98,6 +98,13 @@ subst x e expression = Lens.over Syntax.subExpressions (subst x e) expression
     normalize the accumulator on each step of the loop.  If this function
     returns `False` then they will be lazy in their accumulator and only
     normalize the final result at the end of the fold
+
+    For @Natural/fold@ on "bounded types", the short-circuit optimization will be applied.
+    See @Dhall.Eval.boundedType@ for comparison. @Dhall.Eval@ uses the same
+    shortcut on bounded types, but bangs every @Natural/fold@ accumulator
+    with @forceAccWHNF@ (list spines; non-list record fields). @vApp@
+    forces a user-lambda argument at the call site iff @whnfCheapType@
+    (primitives, function types, and one field-level of those).
 -}
 boundedType :: Expr s a -> Bool
 boundedType Bool             = True
@@ -116,7 +123,7 @@ boundedType _                = False
 
 >>> mfb = Syntax.makeFunctionBinding
 >>> alphaNormalize (Lam mempty (mfb "a" (Const Type)) (Lam mempty (mfb "b" (Const Type)) (Lam mempty (mfb "x" "a") (Lam mempty (mfb "y" "b") "x"))))
-Lam Nothing (FunctionBinding {functionBindingSrc0 = Nothing, functionBindingVariable = "_", functionBindingSrc1 = Nothing, functionBindingSrc2 = Nothing, functionBindingAnnotation = Const Type}) (Lam Nothing (FunctionBinding {functionBindingSrc0 = Nothing, functionBindingVariable = "_", functionBindingSrc1 = Nothing, functionBindingSrc2 = Nothing, functionBindingAnnotation = Const Type}) (Lam Nothing (FunctionBinding {functionBindingSrc0 = Nothing, functionBindingVariable = "_", functionBindingSrc1 = Nothing, functionBindingSrc2 = Nothing, functionBindingAnnotation = Var (V "_" 1)}) (Lam Nothing (FunctionBinding {functionBindingSrc0 = Nothing, functionBindingVariable = "_", functionBindingSrc1 = Nothing, functionBindingSrc2 = Nothing, functionBindingAnnotation = Var (V "_" 1)}) (Var (V "_" 1)))))
+Lam AutoInferCharSet (FunctionBinding {functionBindingSrc0 = Nothing, functionBindingVariable = "_", functionBindingSrc1 = Nothing, functionBindingSrc2 = Nothing, functionBindingAnnotation = Const Type}) (Lam AutoInferCharSet (FunctionBinding {functionBindingSrc0 = Nothing, functionBindingVariable = "_", functionBindingSrc1 = Nothing, functionBindingSrc2 = Nothing, functionBindingAnnotation = Const Type}) (Lam AutoInferCharSet (FunctionBinding {functionBindingSrc0 = Nothing, functionBindingVariable = "_", functionBindingSrc1 = Nothing, functionBindingSrc2 = Nothing, functionBindingAnnotation = Var (V "_" 1)}) (Lam AutoInferCharSet (FunctionBinding {functionBindingSrc0 = Nothing, functionBindingVariable = "_", functionBindingSrc1 = Nothing, functionBindingSrc2 = Nothing, functionBindingAnnotation = Var (V "_" 1)}) (Var (V "_" 1)))))
 
     α-normalization does not affect free variables:
 
@@ -202,6 +209,8 @@ normalizeWithM ctx e0 = loop (Syntax.denote e0)
                   case App f' a' of
                     App (App (App (App NaturalFold (NaturalLit n0)) t) succ') zero -> do
                       t' <- loop t
+                      -- `boundedType` is checked once, not repeated in the loop.
+                      -- `Dhall.Eval`'s `Natural/fold` uses the same split.
                       if boundedType t' then strict else lazy
                       where
                         -- Use an `Integer` for the loop, due to the following
@@ -331,20 +340,6 @@ normalizeWithM ctx e0 = loop (Syntax.denote e0)
                             return haystack
                     App (App
                             (App TextReplace (TextLit (Chunks [] needleText)))
-                            (TextLit (Chunks [] replacementText))
-                        )
-                        (TextLit (Chunks xys z)) -> do
-                            let xys' = do
-                                    (x, y) <- xys
-
-                                    let x' = Text.replace needleText replacementText x
-                                    return (x', y)
-
-                            let z' = Text.replace needleText replacementText z
-
-                            return (TextLit (Chunks xys' z'))
-                    App (App
-                            (App TextReplace (TextLit (Chunks [] needleText)))
                             replacement
                         )
                         (TextLit (Chunks [] lastText)) -> do
@@ -360,37 +355,14 @@ normalizeWithM ctx e0 = loop (Syntax.denote e0)
                                                 suffix
 
                                     loop (TextAppend (TextLit (Chunks [(prefix, replacement)] "")) (App (App (App TextReplace (TextLit (Chunks [] needleText))) replacement) (TextLit (Chunks [] remainder))))
-                    App (App
-                            (App TextReplace (TextLit (Chunks [] needleText)))
-                            replacement
-                        )
-                        (TextLit
-                            (Chunks
-                                ((firstText, firstInterpolation) : chunks)
-                                lastText
-                            )
-                        ) -> do
-                            let (prefix, suffix) =
-                                    Text.breakOn needleText firstText
-
-                            if Text.null suffix
-                                then do
-                                    loop (TextAppend (TextLit (Chunks [(firstText, firstInterpolation)] "")) (App (App (App TextReplace (TextLit (Chunks [] needleText))) replacement) (TextLit (Chunks chunks lastText))))
-                                else do
-                                    let remainder =
-                                            Text.drop
-                                                (Text.length needleText)
-                                                suffix
-
-                                    loop (TextAppend (TextLit (Chunks [(prefix, replacement)] "")) (App (App (App TextReplace (TextLit (Chunks [] needleText))) replacement) (TextLit (Chunks ((remainder, firstInterpolation) : chunks) lastText))))
                     App DateShow (DateLiteral date) ->
                         loop (TextLit (Chunks [] text))
                       where
                         text = Eval.dateShow date
-                    App TimeShow (TimeLiteral time precision) ->
+                    App TimeShow (TimeLiteral hh mm ss frac precision) ->
                         loop (TextLit (Chunks [] text))
                       where
-                        text = Eval.timeShow time precision
+                        text = Eval.timeShow hh mm ss frac precision
                     App TimeZoneShow (TimeZoneLiteral timezone) ->
                         loop (TextLit (Chunks [] text))
                       where
@@ -430,6 +402,7 @@ normalizeWithM ctx e0 = loop (Syntax.denote e0)
             where
               decide (BoolLit True )  r              = r
               decide  l              (BoolLit True ) = l
+              decide (BoolLit b)     (BoolLit c)     = BoolLit (b == c)
               decide  l               r
                   | Eval.judgmentallyEqual l r = BoolLit True
                   | otherwise                  = BoolEQ l r
@@ -437,6 +410,7 @@ normalizeWithM ctx e0 = loop (Syntax.denote e0)
             where
               decide (BoolLit False)  r              = r
               decide  l              (BoolLit False) = l
+              decide (BoolLit b)     (BoolLit c)     = BoolLit (b /= c)
               decide  l               r
                   | Eval.judgmentallyEqual l r = BoolLit False
                   | otherwise                  = BoolNE l r
@@ -505,7 +479,7 @@ normalizeWithM ctx e0 = loop (Syntax.denote e0)
           DateLiteral d -> pure (DateLiteral d)
           DateShow -> pure DateShow
           Time -> pure Time
-          TimeLiteral t p -> pure (TimeLiteral t p)
+          TimeLiteral hh mm ss frac p -> pure (TimeLiteral hh mm ss frac p)
           TimeShow -> pure TimeShow
           TimeZone -> pure TimeZone
           TimeZoneLiteral z -> pure (TimeZoneLiteral z)
@@ -807,7 +781,7 @@ isNormalized e0 = loop (Syntax.denote e0)
           App NaturalOdd (NaturalLit _) -> False
           App NaturalShow (NaturalLit _) -> False
           App DateShow (DateLiteral _) -> False
-          App TimeShow (TimeLiteral _ _) -> False
+          App TimeShow (TimeLiteral _ _ _ _ _) -> False
           App TimeZoneShow (TimeZoneLiteral _) -> False
           App (App NaturalSubtract (NaturalLit _)) (NaturalLit _) -> False
           App (App NaturalSubtract (NaturalLit 0)) _ -> False
@@ -851,11 +825,13 @@ isNormalized e0 = loop (Syntax.denote e0)
         where
           decide (BoolLit True)  _             = False
           decide  _             (BoolLit True) = False
+          decide (BoolLit _)    (BoolLit _)    = False
           decide  l              r             = not (Eval.judgmentallyEqual l r)
       BoolNE x y -> loop x && loop y && decide x y
         where
           decide (BoolLit False)  _               = False
           decide  _              (BoolLit False ) = False
+          decide (BoolLit _)     (BoolLit _)      = False
           decide  l               r               = not (Eval.judgmentallyEqual l r)
       BoolIf x y z ->
           loop x && loop y && loop z && decide x y z
@@ -912,7 +888,7 @@ isNormalized e0 = loop (Syntax.denote e0)
       DateLiteral _ -> True
       DateShow -> True
       Time -> True
-      TimeLiteral _ _ -> True
+      TimeLiteral _ _ _ _ _ -> True
       TimeShow -> True
       TimeZone -> True
       TimeZoneLiteral _ -> True

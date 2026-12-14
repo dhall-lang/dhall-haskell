@@ -60,7 +60,7 @@ import Data.Functor.Identity     (Identity (..))
 import Data.Proxy                (Proxy (..))
 import Data.Typeable             (Typeable, typeRep)
 import Dhall.Parser              (Header (..), createHeader)
-import Dhall.Pretty              (CharacterSet (..))
+import Dhall.Pretty              (CharacterSet (..), ChooseCharacterSet (..))
 import Dhall.Set                 (Set)
 import Dhall.Src                 (Src (..))
 import Dhall.Test.Format         (format)
@@ -214,6 +214,12 @@ shrinkWhitespace _  = [""]
 
 instance Arbitrary CharacterSet where
     arbitrary = Test.QuickCheck.elements [ ASCII, Unicode ]
+
+instance Arbitrary ChooseCharacterSet where
+    arbitrary = Test.QuickCheck.oneof [
+        return AutoInferCharSet
+        , Specify <$> arbitrary
+     ]
 
 instance Arbitrary Header where
     arbitrary = createHeader <$> whitespace
@@ -454,12 +460,16 @@ standardizedExpression (Annot (ToMap _ Nothing) _) =
     False
 standardizedExpression (TimeZoneLiteral (Time.TimeZone _ b t)) =
     not b && null t
-standardizedExpression (TimeLiteral (Time.TimeOfDay _ _ ss) precision) =
-    isInteger (ss * magnitude)
-  where
-    magnitude = 10 ^ precision
-
-    isInteger x = x == fromInteger (round x)
+standardizedExpression (TimeLiteral hh mm ss fraction precision) =
+       hh < 24
+    && mm < 60
+    && ss < 60
+    && fraction >= 0
+    && precision >= 0
+    && precision <= 100
+    && (  (precision == 0 && fraction == 0)
+       || (precision > 0 && fraction < 10 ^ precision)
+       )
 standardizedExpression _ =
     True
 

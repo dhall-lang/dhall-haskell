@@ -1,0 +1,1 @@
+let x = < A | B > in [ x.A, x.B, x.A, x.B ]

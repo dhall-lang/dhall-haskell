@@ -1,5 +1,6 @@
 resolver: lts-20.26
 packages:
+  - dhall-test-server
   - dhall
   - dhall-bash
   - dhall-csv
@@ -9,7 +10,6 @@ packages:
   - dhall-nix
   - dhall-openapi
   - dhall-toml
-  - dhall-yaml
 extra-deps:
   - ansi-wl-pprint-1.0.2@sha256:b817853b5310b8e7847469847608b664c3e75b4b30c332f2cb8c0d00751ef9c1,1915
   - chronos-1.1.5
@@ -22,6 +22,7 @@ extra-deps:
   - lsp-test-0.17.1.1@sha256:0eb5df735429ec88579c11ca1a8d8c20734ff049dc839ceeb697e53c845f701f,4422
   - lsp-types-2.3.0.1@sha256:a5497aa4ae7b27d956df8dab701495d3062b88eee52e3a6c65fc13fa28b7b191,34230
   - microlens-0.4.14.0@sha256:1061edc3fa96fa868692891d6e0a0e198a2983a3d154a7a0ce4a708c1c3f652f,4722
+  - mmark-0.1.0.0@sha256:7a69122e04c0ca74c741504c37a28af102b5032d585fdf5936a02a606eaf1478,4248
   - mod-0.2.0.1@sha256:eeb316fef3a8c12f4e83bbeeea748e74d75fca54d4498d574ace92e464adb05a,2409
   - optparse-applicative-0.18.1.0@sha256:b4cf8d9018e5e67cb1f14edb5130b6d05ad8bc1b5f6bd4efaa6ec0b7f28f559d,5132
   - optparse-generic-1.5.2
@@ -31,6 +32,7 @@ extra-deps:
   - turtle-1.6.2@sha256:75710c60388e572bc17cbb08a81cbb4537f2207f8dcf187e9b1928d1e0b023a6,5767
   - typerep-map-0.5.0.0
   - validation-selective-0.1.0.2
+  - connection-0.3.1
 nix:
   packages:
     - ncurses

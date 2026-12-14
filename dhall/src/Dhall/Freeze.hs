@@ -31,9 +31,12 @@ module Dhall.Freeze
 
 import Data.Foldable       (for_)
 import Data.List.NonEmpty  (NonEmpty)
-import Data.Maybe          (fromMaybe)
+import Data.Void           (Void)
 import Dhall               (EvaluateSettings)
-import Dhall.Pretty        (CharacterSet, detectCharacterSet)
+import Dhall.Pretty        (detectCharacterSet)
+import Dhall.Pretty.Internal        (ChooseCharacterSet(..), chooseCharsetOrUseDefault)
+
+import Dhall.Parser      (Src)
 import Dhall.Syntax
     ( Expr (..)
     , Import (..)
@@ -128,7 +131,7 @@ freeze
     -> NonEmpty Input
     -> Scope
     -> Intent
-    -> Maybe CharacterSet
+    -> ChooseCharacterSet
     -> Censor
     -> IO ()
 freeze = freezeWithSettings Dhall.defaultEvaluateSettings
@@ -141,7 +144,7 @@ freezeWithManager
     -> NonEmpty Input
     -> Scope
     -> Intent
-    -> Maybe CharacterSet
+    -> ChooseCharacterSet
     -> Censor
     -> IO ()
 freezeWithManager newManager = freezeWithSettings (set Dhall.newManager newManager Dhall.defaultEvaluateSettings)
@@ -182,6 +185,14 @@ freezeImportWithSettings
     -> FilePath
     -> Import
     -> IO Import
+integrityHashFallback
+    :: Maybe (Core.ReifiedNormalizer Void)
+    -> Expr Src Void
+    -> IO (Expr Void Void)
+integrityHashFallback customNormalizer expression =
+    Exception.evaluate
+        (Core.alphaNormalize (Core.normalizeWith customNormalizer expression))
+
 freezeImportWithSettings settings directory import_ = do
     let unprotectedImport =
             import_
@@ -191,18 +202,54 @@ freezeImportWithSettings settings directory import_ = do
                         }
                 }
 
-    let status = Dhall.Import.emptyStatusWithManager (view Dhall.newManager settings) directory
+    let status = Dhall.emptyStatusWithSettings settings directory
 
-    expression <- State.evalStateT (Dhall.Import.loadWith (Embed unprotectedImport)) status
+    let customNormalizer = view Dhall.normalizer settings
 
-    case Dhall.TypeCheck.typeWith (view Dhall.startingContext settings) expression of
-        Left  exception -> Exception.throwIO exception
-        Right _         -> return ()
+    (expression, status') <-
+        case customNormalizer of
+            Nothing -> do
+                ((loaded, _shared), status') <-
+                    State.runStateT
+                        (Dhall.Import.loadWithShared (Embed unprotectedImport))
+                        status
+                inferred <-
+                    State.evalStateT
+                        (Dhall.Import.typecheckLoaded
+                            (Embed unprotectedImport)
+                            loaded
+                        )
+                        status'
+                case inferred of
+                    Left exception -> Exception.throwIO exception
+                    Right _ -> return (loaded, status')
+            Just _ -> do
+                (loaded, status') <-
+                    State.runStateT
+                        (Dhall.Import.loadWith (Embed unprotectedImport))
+                        status
+                case Dhall.TypeCheck.typeWith (view Dhall.startingContext settings) loaded of
+                    Left exception -> Exception.throwIO exception
+                    Right _ -> return (loaded, status')
 
-    let normalizedExpression = Core.alphaNormalize (Core.normalizeWith (view Dhall.normalizer settings) expression)
+    maybeSemantics <-
+        Dhall.Import.lookupCachedImportSemantics status' unprotectedImport
 
-    -- make sure the frozen import is present in the semantic cache
-    Dhall.Import.writeExpressionToSemanticCache (Core.denote expression)
+    normalizedExpression <-
+        case maybeSemantics of
+            Just importSemantics ->
+                Dhall.Import.alphaBetaNormalForIntegrityHash
+                    status'
+                    customNormalizer
+                    unprotectedImport
+                    importSemantics
+            Nothing ->
+                integrityHashFallback customNormalizer expression
+
+    -- The semantic cache product is the encoded αβ-normal form.  Unhashed
+    -- Code imports are no longer β-normalized by `loadWith`, so we must
+    -- write `normalizedExpression` rather than the raw load product.
+    Dhall.Import.writeExpressionToSemanticCache normalizedExpression
 
     let expressionHash = Dhall.Import.hashExpression normalizedExpression
 
@@ -242,7 +289,7 @@ freezeWithSettings
     -> NonEmpty Input
     -> Scope
     -> Intent
-    -> Maybe CharacterSet
+    -> ChooseCharacterSet
     -> Censor
     -> IO ()
 freezeWithSettings settings outputMode transitivity0 inputs scope intent chosenCharacterSet censor =
@@ -255,7 +302,7 @@ freezeWithSettings settings outputMode transitivity0 inputs scope intent chosenC
                 InputFile file ->
                     System.FilePath.takeDirectory file
 
-        let status = Dhall.Import.emptyStatusWithManager (view Dhall.newManager settings) directory
+        let status = Dhall.emptyStatusWithSettings settings directory
 
         (inputName, originalText, transitivity) <- case input of
             InputFile file -> do
@@ -270,7 +317,7 @@ freezeWithSettings settings outputMode transitivity0 inputs scope intent chosenC
 
         (Header header, parsedExpression) <- Util.getExpressionAndHeaderFromStdinText censor inputName originalText
 
-        let characterSet = fromMaybe (detectCharacterSet parsedExpression) chosenCharacterSet
+        let characterSet = chooseCharsetOrUseDefault (detectCharacterSet parsedExpression) chosenCharacterSet
 
         case transitivity of
             Transitive ->

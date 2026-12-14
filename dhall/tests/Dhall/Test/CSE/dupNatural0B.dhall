@@ -1,0 +1,1 @@
+let _1 = Natural+0 1 in [ _1, _1 ]

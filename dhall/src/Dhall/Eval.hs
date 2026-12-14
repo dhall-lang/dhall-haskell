@@ -14,6 +14,16 @@
     normal forms. Fairly similar to GHCI's STG machine algorithmically, but much
     simpler, with no known call optimization or environment trimming.
 
+    'vApp' forces a 'VLam' argument at the call site when 'whnfCheapType'
+    (primitives, function types, and one field-level of those; not lists,
+    not nested records). That bang must sit on 'vApp'
+    itself: putting it in lazy 'Extend' only wraps a thunk and still leaves
+    ChurchEval as @s (s (s z))@ towers. 'Natural/fold' bangs each step with
+    'forceAccWHNF' (list spines; record fields that are not lists); the
+    @succ acc ≡ acc@ shortcut is only for 'boundedType'. 'forceAccWHNF' is
+    'NOINLINE' so that record-field walker does not inflate 'eval' (large5).
+    Church-encoded *list* constructors stay lazy: see 'vApp'.
+
     Potential optimizations without changing Expr:
 
     * In conversion checking, get non-shadowing variables not by linear
@@ -36,6 +46,7 @@ module Dhall.Eval (
   , alphaNormalize
   , eval
   , quote
+  , quoteBounded
   , envNames
   , countNames
   , conv
@@ -57,11 +68,13 @@ import Data.Foldable      (foldr', toList)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Sequence      (Seq, ViewL (..), ViewR (..))
 import Data.Text          (Text)
-import Data.Time          (Day, TimeOfDay (..), TimeZone)
+import Data.Time          (Day, TimeZone)
 import Data.Void          (Void)
+import Data.Word          (Word8)
 import Dhall.Map          (Map)
 import Dhall.Set          (Set)
 import GHC.Natural        (Natural)
+import Lens.Micro         (anyOf)
 import Prelude            hiding (succ)
 
 import Dhall.Syntax
@@ -85,14 +98,36 @@ import qualified Data.Time     as Time
 import qualified Dhall.Map     as Map
 import qualified Dhall.Set
 import qualified Dhall.Syntax  as Syntax
+import qualified Control.Monad.Trans.State.Strict as State
 import qualified Text.Printf   as Printf
 
+-- | Evaluation environment. The 'Val' in 'Extend' is intentionally lazy:
+-- unused @let@-bound values (and unused lambda arguments, once instantiated)
+-- are not forced. The environment spine is strict. 'Imports' sits at the
+-- bottom and resolves an 'Embed' to one shared thunk; looking a reference up
+-- does not force the other imports.
 data Environment a
     = Empty
+    | Imports !(a -> Val a)
     | Skip   !(Environment a) {-# UNPACK #-} !Text
     | Extend !(Environment a) {-# UNPACK #-} !Text (Val a)
 
-deriving instance (Show a, Show (Val a -> Val a)) => Show (Environment a)
+instance (Show a, Show (Val a -> Val a)) => Show (Environment a) where
+    showsPrec _ Empty = showString "Empty"
+    showsPrec d (Imports _) =
+        showParen (d > 10) (showString "Imports _")
+    showsPrec d (Skip env x) =
+        showParen (d > 10)
+            (showString "Skip " . showsPrec 11 env . showChar ' ' . showsPrec 11 x)
+    showsPrec d (Extend env x v) =
+        showParen (d > 10)
+            ( showString "Extend "
+                . showsPrec 11 env
+                . showChar ' '
+                . showsPrec 11 x
+                . showChar ' '
+                . showsPrec 11 v
+            )
 
 errorMsg :: String
 errorMsg = unlines
@@ -149,12 +184,41 @@ deriving instance (Show a, Show (Val a -> Val a)) => Show (HLamInfo a)
 pattern VPrim :: (Val a -> Val a) -> Val a
 pattern VPrim f = VHLam Prim f
 
+-- | View a function type as a Haskell function on values. Dependent 'VPi'
+-- closures go through 'instantiate', which is lazy in the argument: the
+-- argument is forced only if the type body mentions it. Non-dependent types
+-- are 'VHPi' and ignore the argument entirely (see 'boundVarOccurs').
 toVHPi :: Eq a => Val a -> Maybe (Text, Val a, Val a -> Val a)
 toVHPi (VPi a b@(Closure x _ _)) = Just (x, a, instantiate b)
 toVHPi (VHPi x a b             ) = Just (x, a, b)
 toVHPi  _                        = Nothing
 {-# INLINABLE toVHPi #-}
 
+-- | Whether @V x i@ occurs free in an expression (avoids importing
+-- `Dhall.Normalize.freeIn`, which would create an import cycle).
+--
+-- Used when evaluating @Pi@ to choose @VHPi@ for non-dependent function types
+-- so type-checking need not evaluate unused arguments.
+boundVarOccurs :: Eq a => Text -> Int -> Expr Void a -> Bool
+boundVarOccurs x i = go i
+  where
+    go !j = \case
+        Var (V x' j') ->
+            x == x' && j == j'
+        Lam _ FunctionBinding{ functionBindingVariable = y
+                             , functionBindingAnnotation = a } b ->
+            go j a || go (if x == y then j + 1 else j) b
+        Pi _ y a b ->
+            go j a || go (if x == y then j + 1 else j) b
+        Let (Binding _ y _ mA _ a) b ->
+               maybe False (\(_, t) -> go j t) mA
+            || go j a
+            || go (if x == y then j + 1 else j) b
+        Note _ e ->
+            go j e
+        expression ->
+            anyOf Syntax.subExpressions (go j) expression
+    
 data Val a
     = VConst !Const
     | VVar !Text !Int
@@ -212,7 +276,7 @@ data Val a
     | VDateLiteral Time.Day
     | VDateShow !(Val a)
     | VTime
-    | VTimeLiteral Time.TimeOfDay Word
+    | VTimeLiteral Word8 Word8 Word8 Integer Int
     | VTimeShow !(Val a)
     | VTimeZone
     | VTimeZoneLiteral Time.TimeZone
@@ -262,11 +326,25 @@ countEnvironment :: Text -> Environment a -> Int
 countEnvironment x = go (0 :: Int)
   where
     go !acc Empty             = acc
+    go  acc (Imports _      ) = acc
     go  acc (Skip env x'    ) = go (if x == x' then acc + 1 else acc) env
     go  acc (Extend env x' _) = go (if x == x' then acc + 1 else acc) env
 
+-- | Instantiate a user-lambda closure.
+--
+-- The argument is stored in 'Extend' without an extra bang here. Forcing
+-- belongs in 'vApp' (call-site @!u@), not here: 'Extend' is lazy in the
+-- value, so a @forceWHNF u@ passed into 'instantiate' is only another thunk.
+-- Constructor-like lambdas such as @λ(x : List a) → λ(as : List a) → [x] # as@
+-- have a non-cheap binder, so @x@ stays a thunk in the list spine. A blanket
+-- @!u@ here would reintroduce the Iterate O(n²) blow-up for that encoding.
+--
+-- Bodies that inspect the argument (arithmetic, @conv@, @quote@, …) still
+-- force it when they pattern-match. 'instantiate' does not check whether the
+-- variable occurs in the body (that would be slow); non-dependent @Pi@ types
+-- are classified once as 'VHPi' via 'boundVarOccurs'.
 instantiate :: Eq a => Closure a -> Val a -> Val a
-instantiate (Closure x env t) !u = eval (Extend env x u) t
+instantiate (Closure x env t) u = eval (Extend env x u) t
 {-# INLINE instantiate #-}
 
 -- Out-of-env variables have negative de Bruijn levels.
@@ -283,13 +361,55 @@ vVar env0 (V x i0) = go env0 i0
             if i == 0 then VVar x (countEnvironment x env) else go env (i - 1)
         | otherwise =
             go env i
+    go (Imports _) i =
+        VVar x (negate i - 1)
     go Empty i =
         VVar x (negate i - 1)
 
+-- | Apply a function value.
+--
+-- The function is forced (@!t@) so we can see whether it is a lambda, a
+-- builtin, or a neutral.
+--
+-- [Lazy 'VHLam'] Builtins and other Haskell-encoded functions. Eliminators
+-- ('List/length', 'Natural/isZero', …) force the argument themselves by
+-- pattern-matching. Constructors must not: 'List/build' synthesizes
+--
+-- @
+-- cons = \\x -> \\as -> vListAppend (VListLit Nothing (pure x)) as
+-- @
+--
+-- which is the same as the β-normal @ [x] # xs @, whose source 'ListLit' is
+-- built with lazy @fmap eval@. A bang on @u@ at this call site would force
+-- @x@ *before* that Haskell function ran (a lazy @\\ ~x ->@ cannot undo it).
+--
+-- After delayed β-normalization of unhashed Code imports (#2808), Prelude
+-- @List/iterate@ is inlined still containing 'List/build'. Strict 'VHLam'
+-- application then forced every @Natural/fold@ while building the spine, so
+-- @List/length (iterate n …)@ became O(n²) and OOMed the Iterate benchmark
+-- at @n = 300000@ (#2831).
+--
+-- ['VLam' and 'whnfCheapType'] User lambdas go through 'instantiate'. If the
+-- binder type is 'whnfCheapType' ('Natural', 'Bool', function types, a flat
+-- record of those, …), the argument is forced to WHNF *in this function*
+-- (@let !u' = u@) before 'instantiate'. That is the original @vApp !t !u@
+-- behaviour, gated so that @s (s (s z))@ in ChurchEval is a tight loop of
+-- 'VNaturalLit's rather than a tower of @eval@ thunks. A @forceWHNF@ stored
+-- in lazy 'Extend' does *not* suffice: 'vApp' would still return without
+-- entering the inner application. Nested record types are not cheap (see
+-- 'whnfCheapTypeNested'): classifying @λ(base : baseSchema.Type)@ must not
+-- walk the k8s product on every apply (large4).
+--
+-- List binders stay lazy, so a user Church @cons@ @λ(x : List a) → [x] # xs@
+-- does not force @x@. Do not use 'whnfCheapType' to bang 'VHLam' arguments:
+-- 'List/build''s @cons@ is 'Typed' at the element type, which may be
+-- 'Natural', but must still park the element without forcing it.
 vApp :: Eq a => Val a -> Val a -> Val a
-vApp !t !u =
+vApp !t u =
     case t of
-        VLam _ t'  -> instantiate t' u
+        VLam ty t'
+            | whnfCheapType ty -> let !u' = u in instantiate t' u'
+            | otherwise        -> instantiate t' u
         VHLam _ t' -> t' u
         t'        -> VApp t' u
 {-# INLINE vApp #-}
@@ -444,6 +564,109 @@ vWith (VSome  _) (WithQuestion :| []     ) v = VSome v
 vWith (VSome  t) (WithQuestion :| k₁ : ks) v = VSome (vWith t (k₁ :| ks) v)
 vWith e₀ ks v₀ = VWith e₀ ks v₀
 
+-- | Val-level counterpart of @Dhall.Normalize.boundedType@.
+--
+-- Decides the 'Natural/fold' *shortcut* (see the @NaturalFold@ case of
+-- 'eval'): conversion @succ acc ≡ acc@ is only cheap on small types.
+--
+-- * 'True' — Natural/Integer/Text/Bool/Double, Optional of those,
+--   records/unions of those. The fold may stop early via @succ acc ≡ acc@.
+-- * 'False' — lists, functions, and mixed records. The fold still uses
+--   'forceAccWHNF' each step, but does not run 'conv'.
+boundedType :: Val a -> Bool
+boundedType = \case
+    VBool       -> True
+    VNatural    -> True
+    VInteger    -> True
+    VDouble     -> True
+    VText       -> True
+    VList _     -> False
+    VOptional t -> boundedType t
+    VRecord m   -> all boundedType m
+    VUnion m    -> all (all boundedType) m
+    _           -> False
+
+-- | Types whose WHNF is a lambda or a small primitive. Used to decide
+-- whether 'vApp' bangs a 'VLam' argument (not used by 'Natural/fold').
+--
+-- Functions are included: WHNF is 'VLam'/'VHLam'. Lists are not: a user
+-- Church @cons@ @λ(x : List a) → [x] # xs@ must park @x@ without forcing
+-- it.
+--
+-- Records and unions are cheap only one field-level deep: every immediate
+-- field or payload must be 'whnfCheapTypeNested'. That bangs ListBench
+-- @λ(p : { next : Natural, rest : list → list })@ without walking nested
+-- products such as large4 @baseSchema.Type@ on every apply.
+whnfCheapType :: Val a -> Bool
+whnfCheapType = \case
+    VRecord m   -> all whnfCheapTypeNested m
+    VUnion m    -> all (all whnfCheapTypeNested) m
+    VOptional t -> whnfCheapType t
+    t           -> whnfCheapTypeNested t
+
+-- | Leaves of 'whnfCheapType': primitives, function types, and 'Optional' of
+-- those. A nested 'VRecord'/'VUnion' is not cheap — do not recurse.
+whnfCheapTypeNested :: Val a -> Bool
+whnfCheapTypeNested = \case
+    VBool       -> True
+    VNatural    -> True
+    VInteger    -> True
+    VDouble     -> True
+    VText       -> True
+    VPi _ _     -> True
+    VHPi _ _ _  -> True
+    VOptional t -> whnfCheapTypeNested t
+    _           -> False
+{-# INLINE whnfCheapTypeNested #-}
+
+-- | Force a 'Natural/fold' accumulator far enough that the next step does
+-- not see a thunk tower, without forcing list *elements* or list-typed
+-- record fields.
+--
+-- Matching a 'VListLit' already bangs the 'Seq' spine (@<>@ is O(log n)).
+-- Matching a 'VRecordLit' does *not* force fields: 'Dhall.Map' stores an
+-- unbanged inner 'Data.Map'. This walks fields whose *type* is not a list
+-- (ListBench @next : Natural@, @rest : list → list@). List-typed fields are
+-- left as thunks: IterateAlt's @next : List Natural@ is not needed by
+-- @List/length@ of the outer spine, and forcing it built lists of length
+-- @1..n@. Does not enter 'VLam'/'VHLam' bodies.
+--
+-- The first argument is the accumulator type from 'Natural/fold' (so we can
+-- skip list fields without matching the value, which would force a 'Seq').
+--
+-- Not inlined into 'eval': the walker is a 'VRecordLit' fold, and inlining it
+-- into the 'NaturalFold' branch bloated 'eval' enough to regress large5
+-- (128 copies of a large record, no 'Natural/fold' in the tree).
+forceAccWHNF :: Val a -> Val a -> Val a
+forceAccWHNF accTy !v =
+    case (accTy, v) of
+        (VRecord tm, VRecordLit vm) ->
+            let !_ = Map.foldMapWithKey (seqField tm) vm
+            in  v
+        (VOptional t, VSome x) ->
+            let !x' = forceAccWHNF t x
+            in  VSome x'
+        _ ->
+            v
+{-# NOINLINE forceAccWHNF #-}
+
+-- | @()@ if this record field should stay a thunk ('VList'); otherwise
+-- force it with 'forceAccWHNF'. Must not pattern-match a list field: that
+-- would bang the 'Seq' spine.
+seqField :: Map Text (Val a) -> Text -> Val a -> ()
+seqField tm k x =
+    case Map.lookup k tm of
+        Just fty | skipListField fty -> ()
+        Just fty -> forceAccWHNF fty x `seq` ()
+        Nothing  -> ()
+
+skipListField :: Val a -> Bool
+skipListField = \case
+    VList _     -> True
+    VOptional t -> skipListField t
+    _           -> False
+{-# INLINE skipListField #-}
+
 eval :: forall a. Eq a => Environment a -> Expr Void a -> Val a
 eval !env t0 =
     case t0 of
@@ -454,10 +677,18 @@ eval !env t0 =
         Lam _ (FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = a }) t ->
             VLam (eval env a) (Closure x env t)
         Pi _ x a b ->
-            VPi (eval env a) (Closure x env b)
+            -- Classify once: non-dependent Pis become lazy VHPi so applying
+            -- the type during type-checking does not force an unused argument
+            -- (e.g. @List a → List b@).  Dependent Pis stay as VPi closures.
+            let !a' = eval env a
+            in  if boundVarOccurs x 0 b
+                then VPi a' (Closure x env b)
+                else VHPi x a' (\_ -> eval (Skip env x) b)
         App t u ->
             vApp (eval env t) (eval env u)
         Let (Binding _ x _ _mA _ a) b ->
+            -- `Extend` is lazy in the bound `Val`, so an unused let is not
+            -- evaluated. `!env'` only forces the environment spine.
             let !env' = Extend env x (eval env a)
             in  eval env' b
         Annot t _ ->
@@ -486,12 +717,14 @@ eval !env t0 =
             case (eval env t, eval env u) of
                 (VBoolLit True, u')       -> u'
                 (t', VBoolLit True)       -> t'
+                (VBoolLit b, VBoolLit c)  -> VBoolLit (b == c)
                 (t', u') | conv env t' u' -> VBoolLit True
                 (t', u')                  -> VBoolEQ t' u'
         BoolNE t u ->
             case (eval env t, eval env u) of
                 (VBoolLit False, u')      -> u'
                 (t', VBoolLit False)      -> t'
+                (VBoolLit b, VBoolLit c)  -> VBoolLit (b /= c)
                 (t', u') | conv env t' u' -> VBoolLit False
                 (t', u')                  -> VBoolNE t' u'
         BoolIf b t f ->
@@ -527,12 +760,34 @@ eval !env t0 =
                                 -- following issue:
                                 --
                                 -- https://github.com/ghcjs/ghcjs/issues/782
-                                go zero (fromIntegral n' :: Integer) where
-                                  go !acc 0 = acc
-                                  go acc m =
-                                  -- Detect a shortcut: if succ acc == acc then return acc immediately.
-                                    let next = vApp succ acc
-                                    in  if conv env next acc then acc else go next (m - 1)
+                                --
+                                -- Bang `next` with `forceAccWHNF` at the fold
+                                -- type: list spines; non-list record fields
+                                -- (ListBench Naturals). List-typed record
+                                -- fields stay lazy (IterateAlt inner lists).
+                                -- Lazy `VHLam` cons / list-binder `VLam` keep
+                                -- Iterate *elements* unforced (#2831). The
+                                -- `succ acc ≡ acc` shortcut stays
+                                -- `boundedType`-only.
+                                let steps = fromIntegral n' :: Integer
+                                in  if boundedType natural
+                                    then shortcutFold steps
+                                    else strictFold steps
+                              where
+                                shortcutFold = go zero
+                                  where
+                                    go !acc 0 = acc
+                                    go !acc m =
+                                        let !next = forceAccWHNF natural (vApp succ acc)
+                                        in  if conv env next acc
+                                            then acc
+                                            else go next (m - 1)
+                                strictFold = go zero
+                                  where
+                                    go !acc 0 = acc
+                                    go !acc m =
+                                        let !next = forceAccWHNF natural (vApp succ acc)
+                                        in  go next (m - 1)
                             _ -> inert
         NaturalBuild ->
             VPrim $ \case
@@ -683,12 +938,12 @@ eval !env t0 =
                 t              -> VDateShow t
         Time ->
             VTime
-        TimeLiteral t p ->
-            VTimeLiteral t p
+        TimeLiteral hh mm ss frac p ->
+            VTimeLiteral hh mm ss frac p
         TimeShow ->
             VPrim $ \case
-                VTimeLiteral d p -> VTextLit (VChunks [] (timeShow d p))
-                t                -> VTimeShow t
+                VTimeLiteral hh mm ss frac p -> VTextLit (VChunks [] (timeShow hh mm ss frac p))
+                t                            -> VTimeShow t
         TimeZone ->
             VTimeZone
         TimeZoneLiteral z ->
@@ -710,6 +965,8 @@ eval !env t0 =
                     VListBuild a VPrimVar
                 t ->       t
                     `vApp` VList a
+                    -- Constructor: must not force `x`. Laziness is `vApp`'s
+                    -- `VHLam` branch (a `~x` pattern here cannot undo `vApp !u`).
                     `vApp` VHLam (Typed "a" a) (\x ->
                            VHLam (Typed "as" (VList a)) (\as ->
                            vListAppend (VListLit Nothing (pure x)) as))
@@ -871,7 +1128,7 @@ eval !env t0 =
         ImportAlt t _ ->
             eval env t
         Embed a ->
-            VEmbed a
+            embedded env a
   where
     evalChunks :: Chunks Void a -> VChunks a
     evalChunks (Chunks xys z) = foldr' cons nil xys
@@ -928,16 +1185,10 @@ dateShow :: Day -> Text
 dateShow = Text.pack . Time.formatTime Time.defaultTimeLocale "%0Y-%m-%d"
 
 -- | Utility that powers the @Time/show@ built-in
-timeShow :: TimeOfDay -> Word -> Text
-timeShow (TimeOfDay hh mm seconds) precision =
+timeShow :: Word8 -> Word8 -> Word8 -> Integer -> Int -> Text
+timeShow hh mm ss fraction precision =
     Text.pack (Printf.printf "%02d:%02d:%02d" hh mm ss <> suffix)
   where
-    magnitude :: Integer
-    magnitude = 10 ^ precision
-
-    (ss, fraction) =
-        truncate (seconds * fromInteger magnitude) `divMod` magnitude
-
     suffix
         | precision == 0 = ""
         | otherwise      = Printf.printf ".%0*d" precision fraction
@@ -1057,8 +1308,8 @@ conv !env t0 t0' =
             conv env t t'
         (VTime, VTime) ->
             True
-        (VTimeLiteral tl pl, VTimeLiteral tr pr) ->
-            tl == tr && pl == pr
+        (VTimeLiteral hhL mmL ssL fL pL, VTimeLiteral hhR mmR ssR fR pR) ->
+            hhL == hhR && mmL == mmR && ssL == ssR && fL == fR && pL == pR
         (VTimeShow t, VTimeShow t') ->
             conv env t t'
         (VTimeZone, VTimeZone) ->
@@ -1157,8 +1408,17 @@ data Names
 
 envNames :: Environment a -> Names
 envNames Empty = EmptyNames
+envNames (Imports _) = EmptyNames
 envNames (Skip   env x  ) = Bind (envNames env) x
 envNames (Extend env x _) = Bind (envNames env) x
+
+-- | Resolve an 'Embed' by walking to 'Imports'.  'Empty' leaves it embedded,
+--   which is what 'normalize' does for an import-free expression.
+embedded :: Environment a -> a -> Val a
+embedded (Imports resolve) a = resolve a
+embedded (Skip env _) a = embedded env a
+embedded (Extend env _ _) a = embedded env a
+embedded Empty a = VEmbed a
 
 countNames :: Text -> Names -> Int
 countNames x = go 0
@@ -1279,8 +1539,8 @@ quote !env !t0 =
             DateShow `qApp` t
         VTime ->
             Time
-        VTimeLiteral t p ->
-            TimeLiteral t p
+        VTimeLiteral hh mm ss frac p ->
+            TimeLiteral hh mm ss frac p
         VTimeShow t ->
             TimeShow `qApp` t
         VTimeZone ->
@@ -1372,6 +1632,360 @@ quote !env !t0 =
     quoteRecordField :: Val a -> RecordField Void a
     quoteRecordField = Syntax.makeRecordField . quote env
     {-# INLINE quoteRecordField #-}
+
+-- | Quote a value, stopping after about @budget@ bytes of rendered text.
+--
+--   This is a different function from 'quote'.  @--max-output-size@ passes its
+--   byte count here.  The count is not a syntax-node count: each node spends
+--   a few bytes of syntax plus the length of any name or literal it prints.
+--   A long text literal therefore spends many bytes in one node, and quoting
+--   stops once the estimate reaches @budget@.  'Dhall.Bounded.prettyBounded'
+--   still cuts the real rendering at that same count, because layout
+--   (indentation and line breaks) is not known yet.
+--
+--   Returns the expression and whether it was cut short.  A cut-off expression
+--   ends in @\"…\"@ and does not force the parts that were not quoted: lambda
+--   bodies, the tail of a list, later record fields, and the payload of
+--   @Some@.  Strict fields are already evaluated; this only limits how much
+--   of them is turned into syntax.
+--
+--   A budget that cannot pay for one node yields the truncation marker.
+quoteBounded
+    :: forall a. Eq a => Int -> Names -> Val a -> (Expr Void a, Bool)
+quoteBounded budget env0 val0 =
+    State.evalState (go env0 val0) budget
+  where
+    -- Punctuation, spaces, and a typical bit of indentation.  Payload length
+    -- is charged separately, so this is not a guess at the size of a literal.
+    syntacticBytes :: Int
+    syntacticBytes = 4
+
+    marker :: Expr Void a
+    marker = TextLit (Chunks [] "…")
+
+    -- | Pay @cost@ bytes.  'False' means this node does not fit and must not
+    --   be forced.
+    charge :: Int -> State.State Int Bool
+    charge cost = do
+        left <- State.get
+        if left <= 0 || cost > left
+            then return False
+            else do
+                State.put (left - cost)
+                return True
+
+    go :: Names -> Val a -> State.State Int (Expr Void a, Bool)
+    go env val = do
+        paid <- charge syntacticBytes
+        if not paid
+            then return (marker, True)
+            else step env val
+
+    child :: Names -> Val a -> State.State Int (Expr Void a, Bool)
+    child = go
+
+    both
+        :: Names
+        -> Val a
+        -> Val a
+        -> (Expr Void a -> Expr Void a -> Expr Void a)
+        -> State.State Int (Expr Void a, Bool)
+    both env t u k = do
+        (t', cutT) <- child env t
+        if cutT
+            then return (k t' marker, True)
+            else do
+                (u', cutU) <- child env u
+                return (k t' u', cutU)
+
+    one :: Names -> Val a -> (Expr Void a -> Expr Void a) -> State.State Int (Expr Void a, Bool)
+    one env t k = do
+        (t', cut) <- child env t
+        return (k t', cut)
+
+    qAppE :: Names -> Expr Void a -> Val a -> State.State Int (Expr Void a, Bool)
+    qAppE _ t VPrimVar = return (t, False)
+    qAppE env t u = do
+        (u', cut) <- child env u
+        return (App t u', cut)
+
+    apps :: Names -> Expr Void a -> [Val a] -> State.State Int (Expr Void a, Bool)
+    apps _ t [] = return (t, False)
+    apps env t (u : us) = do
+        (t', cut) <- qAppE env t u
+        if cut
+            then return (t', True)
+            else do
+                (t'', cut') <- apps env t' us
+                return (t'', cut')
+
+    quoteSeq :: Names -> Seq (Val a) -> State.State Int (Seq (Expr Void a), Bool)
+    quoteSeq env ts = case Sequence.viewl ts of
+        EmptyL -> return (Sequence.empty, False)
+        x :< xs -> do
+            left <- State.get
+            if left <= 0
+                then return (Sequence.singleton marker, True)
+                else do
+                    (x', cut) <- child env x
+                    if cut
+                        then return (Sequence.singleton x', True)
+                        else do
+                            (xs', cut') <- quoteSeq env xs
+                            return (x' Sequence.<| xs', cut')
+
+    freshName :: Names -> Text -> (Text, Val a)
+    freshName env x = (x, VVar x (countNames x env))
+
+    step :: Names -> Val a -> State.State Int (Expr Void a, Bool)
+    step env val = case val of
+        VConst k -> return (Const k, False)
+        VVar x i -> do
+            paid <- charge (Text.length x)
+            if paid
+                then return (Var (V x (countNames x env - i - 1)), False)
+                else return (marker, True)
+        VPrimVar -> return (marker, True)
+        VApp t u -> do
+            (t', cut) <- child env t
+            if cut then return (t', True) else qAppE env t' u
+        VLam a closure@(Closure x _ _) -> do
+            (a', cut) <- child env a
+            if cut
+                then return (Lam mempty (Syntax.makeFunctionBinding x a') marker, True)
+                else do
+                    let v = snd (freshName env x)
+                    (b', cut') <- child (Bind env x) (instantiate closure v)
+                    return (Lam mempty (Syntax.makeFunctionBinding x a') b', cut')
+        VHLam i t -> case i of
+            Typed x a -> do
+                (a', cut) <- child env a
+                if cut
+                    then return (Lam mempty (Syntax.makeFunctionBinding x a') marker, True)
+                    else do
+                        let v = snd (freshName env x)
+                        (b', cut') <- child (Bind env x) (t v)
+                        return (Lam mempty (Syntax.makeFunctionBinding x a') b', cut')
+            Prim -> child env (t VPrimVar)
+            NaturalSubtractZero ->
+                return (App NaturalSubtract (NaturalLit 0), False)
+            TextReplaceEmpty ->
+                return (App TextReplace (TextLit (Chunks [] "")), False)
+            TextReplaceEmptyArgument replacement ->
+                qAppE env (App TextReplace (TextLit (Chunks [] ""))) replacement
+        VPi a closure@(Closure x _ _) -> do
+            (a', cut) <- child env a
+            if cut
+                then return (Pi mempty x a' marker, True)
+                else do
+                    let v = snd (freshName env x)
+                    (b', cut') <- child (Bind env x) (instantiate closure v)
+                    return (Pi mempty x a' b', cut')
+        VHPi x a b -> do
+            (a', cut) <- child env a
+            if cut
+                then return (Pi mempty x a' marker, True)
+                else do
+                    let v = snd (freshName env x)
+                    (b', cut') <- child (Bind env x) (b v)
+                    return (Pi mempty x a' b', cut')
+        VBool -> return (Bool, False)
+        VBoolLit b -> return (BoolLit b, False)
+        VBoolAnd t u -> both env t u BoolAnd
+        VBoolOr t u -> both env t u BoolOr
+        VBoolEQ t u -> both env t u BoolEQ
+        VBoolNE t u -> both env t u BoolNE
+        VBoolIf t u v -> do
+            (t', c1) <- child env t
+            (u', c2) <- child env u
+            (v', c3) <- child env v
+            return (BoolIf t' u' v', c1 || c2 || c3)
+        VBytes -> return (Bytes, False)
+        VBytesLit b -> return (BytesLit b, False)
+        VNatural -> return (Natural, False)
+        VNaturalLit n -> do
+            paid <- charge (decimalDigits (fromIntegral n :: Integer))
+            if paid
+                then return (NaturalLit n, False)
+                else return (marker, True)
+        VNaturalFold a t u v -> apps env NaturalFold [a, t, u, v]
+        VNaturalBuild t -> apps env NaturalBuild [t]
+        VNaturalIsZero t -> apps env NaturalIsZero [t]
+        VNaturalEven t -> apps env NaturalEven [t]
+        VNaturalOdd t -> apps env NaturalOdd [t]
+        VNaturalToInteger t -> apps env NaturalToInteger [t]
+        VNaturalShow t -> apps env NaturalShow [t]
+        VNaturalSubtract x y -> apps env NaturalSubtract [x, y]
+        VNaturalPlus t u -> both env t u NaturalPlus
+        VNaturalTimes t u -> both env t u NaturalTimes
+        VInteger -> return (Integer, False)
+        VIntegerLit n -> do
+            paid <- charge (decimalDigits n)
+            if paid
+                then return (IntegerLit n, False)
+                else return (marker, True)
+        VIntegerClamp t -> apps env IntegerClamp [t]
+        VIntegerNegate t -> apps env IntegerNegate [t]
+        VIntegerShow t -> apps env IntegerShow [t]
+        VIntegerToDouble t -> apps env IntegerToDouble [t]
+        VDouble -> return (Double, False)
+        VDoubleLit n -> return (DoubleLit n, False)
+        VDoubleShow t -> apps env DoubleShow [t]
+        VText -> return (Text, False)
+        VTextLit (VChunks xys z) -> do
+            let payload =
+                    2 + Text.length z + sum [ Text.length txt | (txt, _) <- xys ]
+            paid <- charge payload
+            if not paid
+                then return (marker, True)
+                else do
+                    (pieces, cut) <- quoteChunks env xys
+                    return (TextLit (Chunks pieces z), cut)
+        VTextAppend t u -> both env t u TextAppend
+        VTextShow t -> apps env TextShow [t]
+        VTextReplace a b c -> apps env TextReplace [a, b, c]
+        VDate -> return (Date, False)
+        VDateLiteral d -> return (DateLiteral d, False)
+        VDateShow t -> apps env DateShow [t]
+        VTime -> return (Time, False)
+        VTimeLiteral hh mm ss frac p -> return (TimeLiteral hh mm ss frac p, False)
+        VTimeShow t -> apps env TimeShow [t]
+        VTimeZone -> return (TimeZone, False)
+        VTimeZoneLiteral z -> return (TimeZoneLiteral z, False)
+        VTimeZoneShow t -> apps env TimeZoneShow [t]
+        VList t -> apps env List [t]
+        VListLit ma ts -> do
+            (ma', cutA) <- case ma of
+                Nothing -> return (Nothing, False)
+                Just a -> do
+                    (a', c) <- child env a
+                    return (Just a', c)
+            (ts', cutS) <- quoteSeq env ts
+            return (ListLit ma' ts', cutA || cutS)
+        VListAppend t u -> both env t u ListAppend
+        VListBuild a t -> apps env ListBuild [a, t]
+        VListFold a l t u v -> apps env ListFold [a, l, t, u, v]
+        VListLength a t -> apps env ListLength [a, t]
+        VListHead a t -> apps env ListHead [a, t]
+        VListLast a t -> apps env ListLast [a, t]
+        VListIndexed a t -> apps env ListIndexed [a, t]
+        VListReverse a t -> apps env ListReverse [a, t]
+        VOptional a -> apps env Optional [a]
+        VSome t -> one env t Some
+        VNone t -> apps env None [t]
+        VRecord m -> do
+            (m', cut) <- quoteMap env m
+            return (Record m', cut)
+        VRecordLit m -> do
+            (m', cut) <- quoteMap env m
+            return (RecordLit m', cut)
+        VUnion m -> do
+            (m', cut) <- quoteMaybeMap env m
+            return (Union m', cut)
+        VCombine mk t u -> do
+            (t', c1) <- child env t
+            (u', c2) <- child env u
+            return (Combine mempty mk t' u', c1 || c2)
+        VCombineTypes t u -> do
+            (t', c1) <- child env t
+            (u', c2) <- child env u
+            return (CombineTypes mempty t' u', c1 || c2)
+        VPrefer t u -> do
+            (t', c1) <- child env t
+            (u', c2) <- child env u
+            return (Prefer mempty PreferFromSource t' u', c1 || c2)
+        VMerge t u ma -> do
+            (t', c1) <- child env t
+            (u', c2) <- child env u
+            (ma', c3) <- case ma of
+                Nothing -> return (Nothing, False)
+                Just a -> do
+                    (a', c) <- child env a
+                    return (Just a', c)
+            return (Merge t' u' ma', c1 || c2 || c3)
+        VToMap t ma -> do
+            (t', c1) <- child env t
+            (ma', c2) <- case ma of
+                Nothing -> return (Nothing, False)
+                Just a -> do
+                    (a', c) <- child env a
+                    return (Just a', c)
+            return (ToMap t' ma', c1 || c2)
+        VShowConstructor t -> one env t ShowConstructor
+        VField t k -> one env t (\e -> Field e (Syntax.makeFieldSelection k))
+        VInject m k Nothing -> do
+            (m', cut) <- quoteMaybeMap env m
+            return (Field (Union m') (Syntax.makeFieldSelection k), cut)
+        VInject m k (Just t) -> do
+            (m', cut) <- quoteMaybeMap env m
+            if cut
+                then return (Field (Union m') (Syntax.makeFieldSelection k), True)
+                else qAppE env (Field (Union m') (Syntax.makeFieldSelection k)) t
+        VProject t p -> do
+            (t', c1) <- child env t
+            case p of
+                Left s -> return (Project t' (Left (Dhall.Set.toList s)), c1)
+                Right u -> do
+                    (u', c2) <- child env u
+                    return (Project t' (Right u'), c1 || c2)
+        VAssert t -> one env t Assert
+        VEquivalent t u -> do
+            (t', c1) <- child env t
+            (u', c2) <- child env u
+            return (Equivalent mempty t' u', c1 || c2)
+        VWith e ks v -> do
+            (e', c1) <- child env e
+            (v', c2) <- child env v
+            return (With e' ks v', c1 || c2)
+        VEmbed a -> return (Embed a, False)
+
+    quoteChunks _ [] = return ([], False)
+    quoteChunks env ((txt, bit) : rest) = do
+        (e, cut) <- child env bit
+        if cut
+            then return ([(txt, e)], True)
+            else do
+                (rest', cut') <- quoteChunks env rest
+                return ((txt, e) : rest', cut')
+
+    -- A record field prints at least the label and a separator.
+    fieldCost k = Text.length k + 4
+
+    quoteMap env m = goPairs [] (Map.toList m)
+      where
+        goPairs acc [] = return (Map.fromList (reverse acc), False)
+        goPairs acc ((k, v) : rest) = do
+            paid <- charge (fieldCost k)
+            if not paid
+                then return (Map.fromList (reverse acc), True)
+                else do
+                    (e, cut) <- child env v
+                    let acc' = (k, Syntax.makeRecordField e) : acc
+                    if cut
+                        then return (Map.fromList (reverse acc'), True)
+                        else goPairs acc' rest
+
+    quoteMaybeMap env m = goPairs [] (Map.toList m)
+      where
+        goPairs acc [] = return (Map.fromList (reverse acc), False)
+        goPairs acc ((k, mv) : rest) = do
+            paid <- charge (fieldCost k)
+            if not paid
+                then return (Map.fromList (reverse acc), True)
+                else case mv of
+                    Nothing -> goPairs ((k, Nothing) : acc) rest
+                    Just v -> do
+                        (e, cut) <- child env v
+                        let acc' = (k, Just e) : acc
+                        if cut
+                            then return (Map.fromList (reverse acc'), True)
+                            else goPairs acc' rest
+
+decimalDigits :: Integer -> Int
+decimalDigits n
+    | n < 0 = 1 + decimalDigits (-n)
+    | n < 10 = 1
+    | otherwise = 1 + decimalDigits (n `div` 10)
 
 -- | Normalize an expression in an environment of values. Any variable pointing out of
 --   the environment is treated as opaque free variable.
@@ -1488,8 +2102,8 @@ alphaNormalize = goEnv EmptyNames
                 DateShow
             Time ->
                 Time
-            TimeLiteral t p ->
-                TimeLiteral t p
+            TimeLiteral hh mm ss frac p ->
+                TimeLiteral hh mm ss frac p
             TimeShow ->
                 TimeShow
             TimeZone ->

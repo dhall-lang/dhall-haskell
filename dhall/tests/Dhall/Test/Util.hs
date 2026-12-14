@@ -4,6 +4,8 @@
 {-# LANGUAGE RankNTypes        #-}
 {-# LANGUAGE ViewPatterns      #-}
 
+{-# OPTIONS_GHC -Wno-unused-imports #-}
+
 module Dhall.Test.Util
     ( code
     , codeWith
@@ -24,6 +26,7 @@ module Dhall.Test.Util
     , pathNotIn
     , pathNotPrefixOf
     , pathNotSuffixOf
+    , pathNotInfixOf
     , toDhallPath
     , managedTestEnvironment
     ) where
@@ -73,7 +76,8 @@ import qualified Data.Foldable
 #else
 import Control.Monad.IO.Class (MonadIO (..))
 import Dhall.Core             (Directory (..), File (..), URL (..))
-import Lens.Micro.Mtl         (zoom)
+import Lens.Micro        (Lens', set)
+import Lens.Micro.Extras (view)
 
 import qualified Data.Foldable
 import qualified Data.Text.Encoding
@@ -115,6 +119,12 @@ loadWith :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadWith = Dhall.Import.loadWith
 
 #else
+-- Field zoom for Status.  The library helper is not exported.
+zoom :: Monad m => Lens' s a -> State.StateT a m r -> State.StateT s m r
+zoom l action = State.StateT $ \s -> do
+    (r, a) <- State.runStateT action (view l s)
+    return (r, set l a s)
+
 loadWith :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadWith expr = do
     zoom Dhall.Import.remote (State.put mockRemote)
@@ -189,6 +199,88 @@ mockRemote url@URL{ authority = "httpbin.org", path, headers } =
             return ("{\n  \"user-agent\": \"Dhall\"\n}\n")
         _ -> do
             fail ("Unable to mock URL: " <> Text.unpack (Dhall.Core.pretty url))
+
+mockRemote url@URL{ authority = "localhost:18080", path, headers } =
+    case (path, fmap Dhall.Import.toHeaders headers) of
+        (File (Directory []) "user-agent", Just [("user-agent", userAgent)]) -> do
+            let agentText = Data.Text.Encoding.decodeUtf8 userAgent
+
+            return ("{\n  \"user-agent\": \"" <> agentText <> "\"\n}\n")
+        (File (Directory []) "user-agent", Nothing) -> do
+            return ("{\n  \"user-agent\": \"Dhall\"\n}\n")
+        (File (Directory []) "headers", _) -> do
+            return "{}\n"
+        (File (Directory []) "foo", Just [("test", _)]) ->
+            return "./bar"
+        (File (Directory []) "bar", Just [("test", _)]) ->
+            return "True"
+        (File (Directory []) "random-string", _) ->
+            return "dhall-test-random-string-1"
+        (File (Directory ["foo", ".."]) "random-string", _) ->
+            return "dhall-test-random-string-1"
+        (File (Directory ["cors"]) "AllowedAll.dhall", _) ->
+            return "42"
+        (File (Directory ["cors"]) "OnlyGithub.dhall", _) ->
+            return "42"
+        (File (Directory ["cors"]) "OnlySelf.dhall", _) ->
+            return "42"
+        (File (Directory ["cors"]) "OnlyOther.dhall", _) ->
+            return "42"
+        (File (Directory ["cors"]) "Empty.dhall", _) ->
+            return "42"
+        (File (Directory ["cors"]) "NoCORS.dhall", _) ->
+            return "42"
+        (File (Directory ["cors"]) "Null.dhall", _) ->
+            return "42"
+        (File (Directory ["cors"]) "SelfImportAbsolute.dhall", _) ->
+            return "https://localhost:18443/cors/NoCORS.dhall"
+        (File (Directory ["cors"]) "SelfImportRelative.dhall", _) ->
+            return "./NoCORS.dhall"
+        (File (Directory ["cors"]) "TwoHopsFail.dhall", _) ->
+            return "https://localhost:18443/cors/OnlySelf.dhall"
+        (File (Directory ["cors"]) "TwoHopsSuccess.dhall", _) ->
+            return "https://localhost:18443/cors/OnlyGithub.dhall"
+        (File (Directory ["tests", "import", "data"]) "example.txt", _) ->
+            return "Hello, world!\n"
+        (File (Directory ["tests", "import", "data"]) "simple.dhall", _) ->
+            return "3"
+        (File (Directory ["tests", "import", "data"]) "simpleLocation.dhall", _) ->
+            return "./simple.dhall as Location"
+        (File (Directory ["tests", "import", "data", "cors"]) "AllowedAll.dhall", _) ->
+            return "https://127.0.0.1:18443/cors/AllowedAll.dhall"
+        (File (Directory ["tests", "import", "data", "cors"]) "OnlyGithub.dhall", _) ->
+            return "https://127.0.0.1:18443/cors/OnlyGithub.dhall"
+        (File (Directory ["tests", "import", "data", "cors"]) "OnlySelf.dhall", _) ->
+            return "https://127.0.0.1:18443/cors/OnlySelf.dhall"
+        (File (Directory ["tests", "import", "data", "cors"]) "OnlyOther.dhall", _) ->
+            return "https://127.0.0.1:18443/cors/OnlyOther.dhall"
+        (File (Directory ["tests", "import", "data", "cors"]) "Empty.dhall", _) ->
+            return "https://127.0.0.1:18443/cors/Empty.dhall"
+        (File (Directory ["tests", "import", "data", "cors"]) "NoCORS.dhall", _) ->
+            return "https://127.0.0.1:18443/cors/NoCORS.dhall"
+        (File (Directory ["tests", "import", "data", "cors"]) "Null.dhall", _) ->
+            return "https://127.0.0.1:18443/cors/Null.dhall"
+        (File (Directory ["tests", "import", "data", "cors"]) "SelfImportAbsolute.dhall", _) ->
+            return "https://127.0.0.1:18443/cors/SelfImportAbsolute.dhall"
+        (File (Directory ["tests", "import", "data", "cors"]) "SelfImportRelative.dhall", _) ->
+            return "https://127.0.0.1:18443/cors/SelfImportRelative.dhall"
+        (File (Directory ["tests", "import", "success"]) "customHeadersA.dhall", _) ->
+            return "https://localhost:18443/user-agent using [ { mapKey = \"User-Agent\", mapValue = \"Dhall\" } ] as Text"
+        (File (Directory ["nadrieril", "dhall", "tests", "import", "success", "unit", "asLocation"]) "Canonicalize3A.dhall", _) ->
+            return "./../bar/import.dhall as Location"
+        (File (Directory ["nadrieril", "dhall", "tests", "import", "success", "unit", "asLocation"]) "Canonicalize5A.dhall", _) ->
+            return "./foo/../../bar/import.dhall as Location"
+        (File (Directory ["nadrieril", "dhall", "tests", "import", "success", "unit", "asLocation"]) "MissingA.dhall", _) ->
+            return "missing as Location"
+        (File (Directory ["nadrieril", "dhall", "tests", "import", "success", "unit", "asLocation"]) "EnvA.dhall", _) ->
+            return "env:HOME as Location"
+        (File (Directory ["nadrieril", "dhall", "tests", "import", "success", "unit", "bar"]) "import.dhall", _) ->
+            return "2"
+        _ -> do
+            fail ("Unable to mock URL: " <> Text.unpack (Dhall.Core.pretty url))
+
+mockRemote url@URL{ authority = "127.0.0.1:18080", path, headers } =
+    mockRemote url { authority = "localhost:18080", path = path, headers = headers }
 
 mockRemote url = do
     let urlString = Text.unpack (Dhall.Core.pretty url)
@@ -324,6 +416,10 @@ pathNotPrefixOf this =
 pathNotSuffixOf :: Alternative f => FilePath -> FilePath -> f ()
 pathNotSuffixOf this =
     guard . not . List.isSuffixOf (FilePath.normalise this) . FilePath.normalise
+
+pathNotInfixOf :: Alternative f => FilePath -> FilePath -> f ()
+pathNotInfixOf this =
+    guard . not . List.isInfixOf (FilePath.normalise this) . FilePath.normalise
 
 {-| Path names on Windows are not valid Dhall paths due to using backslashes
     instead of forwardslashes to separate path components.  This utility fixes

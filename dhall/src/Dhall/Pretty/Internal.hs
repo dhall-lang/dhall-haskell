@@ -20,6 +20,8 @@ module Dhall.Pretty.Internal (
     , prettySrcExpr
 
     , CharacterSet(..)
+    , ChooseCharacterSet(..)
+    , chooseCharsetOrUseDefault
     , defaultCharacterSet
     , detectCharacterSet
     , prettyCharacterSet
@@ -113,6 +115,7 @@ import qualified Prettyprinter.Render.String   as Pretty
 import qualified Prettyprinter.Render.Terminal as Terminal
 import qualified Prettyprinter.Render.Text     as Pretty
 import qualified Text.Printf                   as Printf
+import Data.Aeson (Value(Null))
 
 {-| Annotation type used to tag elements in a pretty-printed document for
     syntax highlighting purposes
@@ -161,6 +164,28 @@ instance FromJSON CharacterSet where
 defaultCharacterSet :: CharacterSet
 defaultCharacterSet = Unicode
 
+data ChooseCharacterSet = AutoInferCharSet | Specify CharacterSet
+    deriving (Eq, Ord, Show, Data, Generic, Lift, NFData)
+
+instance Semigroup ChooseCharacterSet where
+    AutoInferCharSet <> other = other
+    other <> AutoInferCharSet = other
+    Specify x <> Specify y = Specify (x <> y)
+
+instance Monoid ChooseCharacterSet where
+    mempty = AutoInferCharSet
+
+instance FromJSON ChooseCharacterSet where
+    parseJSON Null = pure mempty
+    parseJSON v@(String _) = Specify <$> (parseJSON v)
+    parseJSON v = typeMismatch "String" v
+
+chooseCharsetOrUseDefault :: CharacterSet -> ChooseCharacterSet -> CharacterSet
+chooseCharsetOrUseDefault c chooseCS = case chooseCS of
+    AutoInferCharSet -> c
+    Specify x -> x
+
+
 -- | Detect which character set is used for the syntax of an expression
 -- If any parts of the expression uses the Unicode syntax, the whole expression
 -- is deemed to be using the Unicode syntax.
@@ -169,12 +194,12 @@ detectCharacterSet = foldMapOf (cosmosOf subExpressions) exprToCharacterSet
   where
     exprToCharacterSet = \case
         Embed _ -> mempty -- Don't go down the embed route, otherwise: <<loop>>
-        Lam (Just Unicode) _ _ -> Unicode
-        Pi (Just Unicode) _ _ _ -> Unicode
-        Combine (Just Unicode) _ _ _ -> Unicode
-        CombineTypes (Just Unicode) _ _ -> Unicode
-        Prefer (Just Unicode) _ _ _ -> Unicode
-        Equivalent (Just Unicode) _ _ -> Unicode
+        Lam (Specify Unicode) _ _ -> Unicode
+        Pi (Specify Unicode) _ _ _ -> Unicode
+        Combine (Specify Unicode) _ _ _ -> Unicode
+        CombineTypes (Specify Unicode) _ _ -> Unicode
+        Prefer (Specify Unicode) _ _ _ -> Unicode
+        Equivalent (Specify Unicode) _ _ -> Unicode
         _ -> mempty
 
 -- | Pretty print an expression
@@ -244,7 +269,18 @@ renderComment text =
         then mempty
         else " "
 
-    oldLines = Text.splitOn "\n" text
+    -- Drop `\r` rather than turning it into a newline.  `\r\n` is an end-of-line
+    -- so the `\n` remains; a bare `\r` is not valid comment text (line comments
+    -- stop before `\r`), and treating it as a line break splits the comment so
+    -- the following characters parse as code.
+    --
+    -- Also strip trailing spaces/tabs: `layout` runs `removeTrailingWhitespace`
+    -- *after* measuring width, so those characters would otherwise inflate
+    -- column counts and a later format pass could pick a different `group`
+    -- layout.
+    oldLines =
+        map (Text.dropWhileEnd horizontalSpace)
+            (Text.splitOn "\n" (Text.filter (/= '\r') text))
 
     spacePrefix = Text.takeWhile horizontalSpace
 
@@ -1372,7 +1408,7 @@ prettyPrinters characterSet =
         builtin "Date/show"
     prettyPrimitiveExpression Time =
         builtin "Time"
-    prettyPrimitiveExpression (TimeLiteral (Time.TimeOfDay hh mm seconds) precision) =
+    prettyPrimitiveExpression (TimeLiteral hh mm ss fraction precision) =
         literal
             (   Pretty.pretty (Printf.printf "%02d" hh :: String)
             <>  ":"
@@ -1382,11 +1418,6 @@ prettyPrinters characterSet =
             <>  suffix
             )
       where
-        magnitude :: Integer
-        magnitude = 10 ^ precision
-
-        (ss, fraction) = truncate (seconds * fromInteger magnitude) `divMod` magnitude
-
         suffix
             | precision == 0 = ""
             | otherwise      = "." <> Pretty.pretty (Printf.printf "%0*d" precision fraction :: String)

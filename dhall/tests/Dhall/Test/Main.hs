@@ -4,6 +4,9 @@ module Main where
 import System.FilePath ((</>))
 import Test.Tasty      (TestTree)
 
+import qualified Dhall.Test.Bounded
+import qualified Dhall.Test.CacheFill
+import qualified Dhall.Test.DelayedNormalization
 import qualified Dhall.Test.Dhall
 import qualified Dhall.Test.Diff
 import qualified Dhall.Test.DirectoryTree
@@ -17,14 +20,19 @@ import qualified Dhall.Test.Package
 import qualified Dhall.Test.Parser
 import qualified Dhall.Test.QuickCheck
 import qualified Dhall.Test.Regression
+import qualified Dhall.Test.Repl
 import qualified Dhall.Test.Schemas
 import qualified Dhall.Test.SemanticHash
+import qualified Dhall.Test.SemisemanticCache
+import qualified Dhall.Test.Substitution
 #ifndef CROSS
 import qualified Dhall.Test.TH
 #endif
 import qualified Dhall.Test.Tags
 import qualified Dhall.Test.Tutorial
 import qualified Dhall.Test.TypeInference
+import qualified Dhall.Test.TypingContext
+import qualified Dhall.Test.Server
 import qualified GHC.IO.Encoding
 import qualified System.Directory
 import qualified System.Environment
@@ -42,6 +50,12 @@ getAllTests = do
     typeinferenceTests <- Dhall.Test.TypeInference.getTests
 
     importingTests <- Dhall.Test.Import.getTests
+
+    cacheFillTests <- Dhall.Test.CacheFill.getTests
+
+    delayedNormalizationTests <- Dhall.Test.DelayedNormalization.getTests
+
+    semisemanticCacheTests <- Dhall.Test.SemisemanticCache.getTests
 
     lintTests <- Dhall.Test.Lint.getTests
 
@@ -62,6 +76,9 @@ getAllTests = do
                 [ normalizationTests
                 , parsingTests
                 , importingTests
+                , cacheFillTests
+                , delayedNormalizationTests
+                , semisemanticCacheTests
                 , typeinferenceTests
                 , formattingTests
                 , lintTests
@@ -73,9 +90,13 @@ getAllTests = do
                 , schemaTests
                 , Dhall.Test.DirectoryTree.tests
                 , Dhall.Test.Regression.tests
+                , Dhall.Test.Repl.tests
+                , Dhall.Test.Substitution.tests
+                , Dhall.Test.TypingContext.tests
                 , Dhall.Test.Tutorial.tests
                 , Dhall.Test.QuickCheck.tests
                 , Dhall.Test.Dhall.tests
+                , Dhall.Test.Bounded.tests
 #ifndef CROSS
                 , Dhall.Test.TH.tests
 #endif
@@ -88,6 +109,15 @@ main :: IO ()
 main = do
     GHC.IO.Encoding.setLocaleEncoding System.IO.utf8
 
+    -- A repl test re-executes this program to own the standard handles.
+    -- Return before the import test server starts.
+    isReplWorker <- Dhall.Test.Repl.runAsReplWorker
+    if isReplWorker
+        then return ()
+        else runTests
+
+runTests :: IO ()
+runTests = do
     pwd <- System.Directory.getCurrentDirectory
 
     System.Environment.setEnv "XDG_CACHE_HOME" (pwd </> ".cache")
@@ -98,6 +128,11 @@ main = do
     -- https://github.com/feuerbach/tasty/issues/273#issuecomment-657054281
     System.Environment.setEnv "TASTY_HIDE_SUCCESSES" "true"
 
-    allTests <- getAllTests
+    -- Import tests share process-wide DHALL_HEADERS. tasty-1.5.4's default -j
+    -- is getNumProcessors (and it raises +RTS -N), so RTS -N1 is not enough.
+    System.Environment.setEnv "TASTY_NUM_THREADS" "1"
 
-    Test.Tasty.defaultMain allTests
+    Dhall.Test.Server.withServers $ do
+        allTests <- getAllTests
+
+        Test.Tasty.defaultMain allTests

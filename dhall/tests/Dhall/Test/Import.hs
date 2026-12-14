@@ -4,29 +4,45 @@
 
 module Dhall.Test.Import where
 
-import Control.Exception (SomeException)
+import Control.Exception (Exception, SomeException)
+import qualified Data.IORef as IORef
 import Data.Text         (Text)
 import Data.Void         (Void)
-import System.FilePath   ((</>))
-import Test.Tasty        (TestTree)
+#if __GLASGOW_HASKELL__ >= 906
+import Data.Default      (def)
+#endif
+import System.Environment (setEnv, unsetEnv)
+import System.FilePath    ((</>))
+import Test.Tasty         (TestTree)
 
 import qualified Control.Exception                as Exception
 import qualified Control.Monad.Trans.State.Strict as State
+import qualified Data.ByteString.Char8            as ByteString.Char8
+import qualified Data.List                        as List
 import qualified Data.Text                        as Text
 import qualified Data.Text.IO                     as Text.IO
 import qualified Dhall.Core                       as Core
+import qualified Dhall.Crypto
+import qualified Dhall.Map                        as Map
+import qualified Dhall
+import qualified Lens.Micro                       as Lens
 import qualified Dhall.Import                     as Import
 import qualified Dhall.Parser                     as Parser
 import qualified Dhall.Test.Util                  as Test.Util
+import qualified System.Directory                 as Directory
 import qualified System.FilePath                  as FilePath
 import qualified System.IO.Temp                   as Temp
 import qualified Test.Tasty                       as Tasty
 import qualified Test.Tasty.HUnit                 as Tasty.HUnit
 import qualified Turtle
 
-#if defined(WITH_HTTP) && defined(NETWORK_TESTS)
+#if defined(WITH_HTTP)
+import qualified Network.Connection      as Connection
 import qualified Network.HTTP.Client     as HTTP
 import qualified Network.HTTP.Client.TLS as HTTP
+#if __GLASGOW_HASKELL__ >= 906
+import Network.TLS             (Supported(..))
+#endif
 #endif
 
 
@@ -35,43 +51,20 @@ importDirectory = "./dhall-lang/tests/import"
 
 getTests :: IO TestTree
 getTests = do
-    let flakyTests =
-            [ -- This test is flaky, occasionally failing with:
-              --
-              --     Error: Remote host not found
-              --
-              --     URL: https://test.dhall-lang.org/Bool/package.dhall
-              importDirectory </> "success/headerForwardingA.dhall"
-            , importDirectory </> "success/unit/RemoteAsTextA.dhall"
-            , importDirectory </> "success/unit/SimpleRemoteA.dhall"
-            , importDirectory </> "success/unit/asLocation/RemoteChain1A.dhall"
-            , importDirectory </> "success/unit/asLocation/RemoteChain2A.dhall"
-            , importDirectory </> "success/unit/asLocation/RemoteChain3A.dhall"
-            , importDirectory </> "success/unit/asLocation/RemoteChainMissingA.dhall"
-
-              -- Skip all tests that reference httpbin.org to avoid clobbering
-              -- their servers.  These should eventually be replaced by tests
-              -- that depend on an equivalent endpoint on test.dhall-lang.org
-              -- instead of httpbin.org.
-            , importDirectory </> "failure/customHeadersUsingBoundVariable.dhall"
-            , importDirectory </> "failure/originHeadersFromRemote.dhall"
-            , importDirectory </> "failure/originHeadersFromRemoteENV.dhall"
-            , importDirectory </> "success/customHeadersA.dhall"
-            , importDirectory </> "success/noHeaderForwardingA.dhall"
-            , importDirectory </> "success/success/originHeadersA.dhall"
-            , importDirectory </> "success/originHeadersENV.dhall"
-            , importDirectory </> "success/originHeadersImportA.dhall"
-            , importDirectory </> "success/originHeadersImportENV.dhall"
-            , importDirectory </> "success/originHeadersImportFromEnvA.dhall"
-            , importDirectory </> "success/originHeadersImportFromEnvENV.dhall"
-            , importDirectory </> "success/originHeadersOverrideA.dhall"
-            , importDirectory </> "success/originHeadersOverrideENV.dhall"
-            ]
-
     successTests <- Test.Util.discover (Turtle.chars <* "A.dhall") successTest (do
         path <- Turtle.lstree (importDirectory </> "success")
 
-        path `Test.Util.pathNotIn` flakyTests
+#if !defined(WITH_HTTP)
+        -- HTTP is compiled out (`-f-with-http`); skip tests that need the
+        -- local test server.
+        "cors" `Test.Util.pathNotInfixOf` path
+        "Remote" `Test.Util.pathNotInfixOf` path
+        "header" `Test.Util.pathNotInfixOf` path
+        "Header" `Test.Util.pathNotInfixOf` path
+        "originHeaders" `Test.Util.pathNotInfixOf` path
+        "customHeaders" `Test.Util.pathNotInfixOf` path
+        "normalCachingOfProtected" `Test.Util.pathNotInfixOf` path
+#endif
 
         return path )
 
@@ -81,16 +74,7 @@ getTests = do
         let expectedSuccesses =
                 [ importDirectory </> "failure/unit/DontRecoverCycle.dhall"
                 , importDirectory </> "failure/unit/DontRecoverTypeError.dhall"
-#if !(defined(WITH_HTTP) && defined(NETWORK_TESTS))
-                -- We attempt to simulate test.dhall-lang.org, but even so
-                -- some tests unexpectedly succeed due to the inadequacy of
-                -- the simulation
-                , importDirectory </> "failure/unit/cors/OnlySelf.dhall"
-                , importDirectory </> "failure/unit/cors/OnlyOther.dhall"
-                , importDirectory </> "failure/unit/cors/Null.dhall"
-                , importDirectory </> "failure/unit/cors/TwoHops.dhall"
-                , importDirectory </> "failure/unit/cors/Empty.dhall"
-                , importDirectory </> "failure/unit/cors/NoCORS.dhall"
+#if !defined(WITH_HTTP)
                 , importDirectory </> "failure/originHeadersFromRemote.dhall"
 #endif
                 ]
@@ -104,6 +88,17 @@ getTests = do
             Tasty.testGroup "import tests"
                 [ successTests
                 , failureTests
+                , plainImportErrorTests
+                , collectImportErrorTests
+                , sharedImportEvaluationTests
+                , customNormalizerEvaluatesInlinedTree
+                , customNormalizerSharedTreeStillNormalizes
+                , sharedImportRefsHaveBodies
+                , defaultStatusRecordsSources
+                , omittingImportSourcesLeavesResolutionUnchanged
+                , invalidSubstitutionKeepsParseSource
+                , noRemoteTests
+                , logFlagsTests
                 ]
 
     return testTree
@@ -116,18 +111,7 @@ successTest prefix = do
 
     let directoryString = FilePath.takeDirectory inputPath
 
-    let expectedFailures =
-            [
-              -- Importing relative to the home directory works, but I'm too
-              -- lazy to mock the home directory for testing purposes
-              importDirectory </> "success/unit/ImportRelativeToHome"
-#if !(defined(WITH_HTTP) && defined(NETWORK_TESTS))
-            , importDirectory </> "success/originHeadersImportFromEnv"
-            , importDirectory </> "success/originHeadersImport"
-            , importDirectory </> "success/originHeadersOverride"
-            , importDirectory </> "success/unit/asLocation/RemoteChainEnv"
-#endif
-            ]
+    let expectedFailures = []
 
     Test.Util.testCase prefix expectedFailures (do
 
@@ -139,32 +123,28 @@ successTest prefix = do
 
         expectedExpr <- Core.throws (Parser.exprFromText mempty expectedText)
 
+        homeDirectory <- Directory.makeAbsolute (importDirectory </> "home")
+
         let originalCache = "dhall-lang/tests/import/cache"
 
-#if defined(WITH_HTTP) && defined(NETWORK_TESTS)
-        let httpManager =
-                HTTP.newManager
-                    HTTP.tlsManagerSettings
-                        { HTTP.managerResponseTimeout = HTTP.responseTimeoutMicro (120 * 1000 * 1000) }
+        let status = importStatus directoryString
 
-        let status =
-                Import.makeEmptyStatus
-                    httpManager
-                    (pure Import.envOriginHeaders)
-                    directoryString
-#else
-        let status = Import.emptyStatus directoryString
-#endif
+        let status' =
+                status
+                    { Import._reportWarning = \_ -> return ()
+                    , Import._getHomeDirectory = pure homeDirectory
+                    }
 
         let load =
                 State.evalStateT
-                    (Test.Util.loadWith actualExpr)
-                    status
+                    (importLoadWith actualExpr)
+                    status'
 
         let usesCache = [ "hashFromCache"
                         , "unit/asLocation/Hash"
                         , "unit/IgnorePoisonedCache"
                         , "unit/DontCacheIfHash"
+                        , "normalCachingOfProtected"
                         ]
 
         let endsIn path' =
@@ -226,10 +206,16 @@ failureTest prefix = do
         actualExpr <- do
           Core.throws (Parser.exprFromText mempty (Test.Util.toDhallPath path))
 
+        homeDirectory <- Directory.makeAbsolute (importDirectory </> "home")
+
+        let status =
+                (importStatus ".")
+                    { Import._getHomeDirectory = pure homeDirectory }
+
         let setup = Test.Util.managedTestEnvironment prefix
 
         let run = Exception.catch @SomeException
-              (Test.Util.load actualExpr >> return True)
+              (State.evalStateT (importLoadWith actualExpr) status >> return True)
               (\_ -> return False)
 
         succeeded <- Turtle.with setup (const run)
@@ -237,3 +223,594 @@ failureTest prefix = do
         if succeeded
             then fail "Import should have failed, but it succeeds"
             else return () )
+
+-- | Use the real importer against `dhall-test-server` (localhost) whenever HTTP
+-- is compiled in.  `Test.Util.loadWith` still mocks remotes when
+-- `-f-network-tests` is set, which is only needed for non-import tests and for
+-- Tutorial doctests that hit the public internet.
+#if defined(WITH_HTTP)
+importLoadWith :: Core.Expr Parser.Src Core.Import -> State.StateT Import.Status IO (Core.Expr Parser.Src Void)
+importLoadWith = Import.loadWith
+
+importStatus :: FilePath -> Import.Status
+importStatus directoryString =
+    Import.makeEmptyStatus
+        testHttpManager
+        (pure Import.envOriginHeaders)
+        directoryString
+
+testHttpManager :: IO Import.Manager
+testHttpManager =
+    HTTP.newManager
+        (HTTP.mkManagerSettings testTlsSettings Nothing)
+            { HTTP.managerResponseTimeout = HTTP.responseTimeoutMicro (120 * 1000 * 1000) }
+
+testTlsSettings :: Connection.TLSSettings
+testTlsSettings =
+#if __GLASGOW_HASKELL__ >= 906
+-- note: MIN_VERSION_crypton_connection is defined only if we are building with GHC 9.6 and later
+#if MIN_VERSION_crypton_connection(0,4,0)
+    let defaultSupported :: Supported
+        defaultSupported = def
+    in Connection.TLSSettingsSimple
+        { Connection.settingDisableCertificateValidation = True
+        , Connection.settingDisableSession = False
+        , Connection.settingUseServerName = True
+        , Connection.settingClientSupported = defaultSupported
+        }
+#else
+    Connection.TLSSettingsSimple
+        { Connection.settingDisableCertificateValidation = True
+        , Connection.settingDisableSession = False
+        , Connection.settingUseServerName = True
+        }
+#endif
+#else
+    Connection.TLSSettingsSimple
+        { Connection.settingDisableCertificateValidation = True
+        , Connection.settingDisableSession = False
+        , Connection.settingUseServerName = True
+        }
+#endif
+#else
+importLoadWith :: Core.Expr Parser.Src Core.Import -> State.StateT Import.Status IO (Core.Expr Parser.Src Void)
+importLoadWith = Test.Util.loadWith
+
+importStatus :: FilePath -> Import.Status
+importStatus = Import.emptyStatus
+#endif
+
+-- | A fold imported through two files is evaluated once, and the normal form
+--   matches normalizing the fully inlined tree.  @site1@ projects away the
+--   expensive field.
+sharedImportEvaluationTests :: TestTree
+sharedImportEvaluationTests =
+    Tasty.HUnit.testCase "shared import evaluation matches inlined normalization" $
+        Temp.withSystemTempDirectory "dhall-shared-import" $ \dir -> do
+            let write name text = Text.IO.writeFile (dir </> name) text
+            write "prelude.dhall" $ Text.unlines
+                [ "let increment = \\(x : Natural) -> x + 1"
+                , "let factor = 4"
+                , "let expensive = Natural/fold factor Natural increment 0"
+                , "let cheap = 1"
+                , "in { increment, expensive, cheap }"
+                ]
+            write "site1.dhall"
+                "let Prelude = ./prelude.dhall in Prelude.increment Prelude.cheap\n"
+            write "site2.dhall"
+                "let Prelude = ./prelude.dhall in Prelude.expensive\n"
+            write "main.dhall"
+                "{ used = ./site2.dhall, ignored = ./site1.dhall }\n"
+
+            (site1Shared, site1Inlined) <- normalizePair dir "site1.dhall"
+            site1Shared Tasty.HUnit.@?= site1Inlined
+            site1Shared Tasty.HUnit.@?= Core.NaturalLit 2
+
+            (mainShared, mainInlined) <- normalizePair dir "main.dhall"
+            mainShared Tasty.HUnit.@?= mainInlined
+
+-- | A custom normalizer is applied to the fully inlined tree.  Shared
+--   evaluation does not consult it, so this result is the rewritten natural
+--   at every use site.
+customNormalizerEvaluatesInlinedTree :: TestTree
+customNormalizerEvaluatesInlinedTree =
+    Tasty.HUnit.testCase "custom normalizer evaluates the inlined tree" $
+        Temp.withSystemTempDirectory "dhall-custom-normalizer" $ \dir -> do
+            Text.IO.writeFile (dir </> "shared.dhall") "0\n"
+            let normalizer (Core.NaturalLit 0) = Just (Core.NaturalLit 7)
+                normalizer _ = Nothing
+                settings =
+                    Lens.set
+                        Dhall.normalizer
+                        (Just (Core.ReifiedNormalizer (pure . normalizer)))
+                        (Lens.set Dhall.rootDirectory dir Dhall.defaultInputSettings)
+            result <-
+                Dhall.inputExprWithSettings
+                    settings
+                    "{ a = ./shared.dhall, b = ./shared.dhall }\n"
+            let expected =
+                    Core.RecordLit
+                        ( Map.fromList
+                            [ ("a", Core.makeRecordField (Core.NaturalLit 7))
+                            , ("b", Core.makeRecordField (Core.NaturalLit 7))
+                            ]
+                        )
+            Core.denote result Tasty.HUnit.@?= (expected :: Core.Expr Void Void)
+
+-- | 'resolveSharedWithSettings' keeps import bodies even when a custom
+--   normalizer is set, and 'normalizeLoaded' performs ordinary built-in
+--   normalization of that shared tree.
+customNormalizerSharedTreeStillNormalizes :: TestTree
+customNormalizerSharedTreeStillNormalizes =
+    Tasty.HUnit.testCase "custom normalizer leaves normalizeLoaded on the builtin path" $
+        Temp.withSystemTempDirectory "dhall-custom-normalizer-shared" $ \dir -> do
+            Text.IO.writeFile (dir </> "shared.dhall") "0\n"
+            (resolved, shared, status) <- resolveShared dir
+            let sharedNF = Core.denote (Import.normalizeLoaded status shared)
+                builtinNF = Core.denote (Core.normalize resolved)
+                expected =
+                    Core.RecordLit
+                        ( Map.fromList
+                            [ ("a", Core.makeRecordField (Core.NaturalLit 0))
+                            , ("b", Core.makeRecordField (Core.NaturalLit 0))
+                            ]
+                        )
+            (sharedNF :: Core.Expr Void Void) Tasty.HUnit.@?= builtinNF
+            sharedNF Tasty.HUnit.@?= (expected :: Core.Expr Void Void)
+
+sharedImportRefsHaveBodies :: TestTree
+sharedImportRefsHaveBodies =
+    Tasty.HUnit.testCase "every shared ImportRef has a body" $
+        Temp.withSystemTempDirectory "dhall-shared-bodies" $ \dir -> do
+            Text.IO.writeFile (dir </> "shared.dhall") "0\n"
+            (_, shared, status) <- resolveShared dir
+            let refs = importRefs shared
+            Tasty.HUnit.assertBool "shared tree has an import" (not (null refs))
+            mapM_ (assertHasBody status) refs
+  where
+    assertHasBody status ref =
+        Tasty.HUnit.assertBool "missing import body" $
+            Map.member ref (Import._importBodies status)
+
+    importRefs (Core.Embed ref) = [ref]
+    importRefs expr = concatMap importRefs (Lens.toListOf Core.subExpressions expr)
+
+defaultStatusRecordsSources :: TestTree
+defaultStatusRecordsSources =
+    Tasty.HUnit.testCase "the default status records import sources" $
+        Temp.withSystemTempDirectory "dhall-import-sources" $ \dir -> do
+            Text.IO.writeFile (dir </> "shared.dhall") "0\n"
+            parsed <- sharedExpr
+            let settings = Lens.set Dhall.rootDirectory dir Dhall.defaultInputSettings
+            (_, status) <- Dhall.resolveAndStatusWithSettings settings parsed
+            Tasty.HUnit.assertBool "import sources are empty" $
+                not (null (Map.keys (Import._importSources status)))
+
+omittingImportSourcesLeavesResolutionUnchanged :: TestTree
+omittingImportSourcesLeavesResolutionUnchanged =
+    Tasty.HUnit.testCase "dropping import sources does not change resolution" $
+        Temp.withSystemTempDirectory "dhall-omit-sources" $ \dir -> do
+            Text.IO.writeFile (dir </> "shared.dhall") "0\n"
+            parsed <- sharedExpr
+            (kept, keptStatus) <- loadSources dir parsed True
+            (dropped, droppedStatus) <- loadSources dir parsed False
+            (Core.denote kept :: Core.Expr Void Void) Tasty.HUnit.@?= Core.denote dropped
+            Tasty.HUnit.assertBool "sources were not recorded" $
+                not (null (Map.keys (Import._importSources keptStatus)))
+            null (Map.keys (Import._importSources droppedStatus))
+                Tasty.HUnit.@?= True
+
+            missing <- Core.throws (Parser.exprFromText "(test)" "./missing.dhall\n")
+            keptError <- Exception.try @SomeException (evalMissing dir missing True)
+            droppedError <- Exception.try @SomeException (evalMissing dir missing False)
+            case (keptError, droppedError) of
+                (Left left, Left right) ->
+                    show left Tasty.HUnit.@?= show right
+                _ ->
+                    Tasty.HUnit.assertFailure "missing import should fail"
+  where
+    loadSources dir parsed keep = do
+        let status =
+                (Import.emptyStatus dir)
+                    { Import._keepImportSources = keep
+                    , Import._semanticCacheMode = Import.IgnoreSemanticCache
+                    }
+        State.runStateT (Import.loadWith parsed) status
+
+    evalMissing dir parsed keep =
+        State.evalStateT (Import.loadWith parsed) $
+            (Import.emptyStatus dir)
+                { Import._keepImportSources = keep
+                , Import._semanticCacheMode = Import.IgnoreSemanticCache
+                }
+
+invalidSubstitutionKeepsParseSource :: TestTree
+invalidSubstitutionKeepsParseSource =
+    Tasty.HUnit.testCase "an invalid substitution keeps its parse source" $
+        Temp.withSystemTempDirectory "dhall-substitution-source" $ \dir -> do
+            Text.IO.writeFile (dir </> "child.dhall") "Bad\n"
+            bad <- Import.assertNoImports =<<
+                Core.throws (Parser.exprFromText "(substitution)" "1 : Bool\n")
+            let settings =
+                    Lens.set
+                        Dhall.substitutions
+                        (Map.fromList [("Bad", bad)])
+                        (Lens.set Dhall.rootDirectory dir Dhall.defaultInputSettings)
+            result <- Exception.try @SomeException $
+                Dhall.inputExprWithSettings settings "./child.dhall\n"
+            case result of
+                Right _ ->
+                    Tasty.HUnit.assertFailure "expected a type error"
+                Left err ->
+                    Tasty.HUnit.assertBool (show err) $
+                        "(substitution)" `List.isInfixOf` show err
+
+resolveShared
+    :: FilePath
+    -> IO (Core.Expr Parser.Src Void, Core.Expr Parser.Src Import.ImportRef, Import.Status)
+resolveShared dir = do
+    parsed <- sharedExpr
+    let normalizer (Core.NaturalLit 0) = Just (Core.NaturalLit 7)
+        normalizer _ = Nothing
+        settings =
+            Lens.set
+                Dhall.normalizer
+                (Just (Core.ReifiedNormalizer (pure . normalizer)))
+                (Lens.set Dhall.rootDirectory dir Dhall.defaultInputSettings)
+    Dhall.resolveSharedWithSettings settings parsed
+
+sharedExpr :: IO (Core.Expr Parser.Src Core.Import)
+sharedExpr =
+    Core.throws (Parser.exprFromText "(test)" "{ a = ./shared.dhall, b = ./shared.dhall }\n")
+
+normalizePair
+    :: FilePath
+    -> FilePath
+    -> IO (Core.Expr Void Void, Core.Expr Void Void)
+normalizePair dir file = do
+    text <- Text.IO.readFile (dir </> file)
+    parsed <- Core.throws (Parser.exprFromText file text)
+    let status =
+            (Import.emptyStatus dir)
+                { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+    ((inlined, twin), status') <-
+        State.runStateT (Import.loadWithShared parsed) status
+    let sharedNF = Core.denote (Import.normalizeLoaded status' twin)
+        inlinedNF = Core.denote (Core.normalize inlined)
+    return (sharedNF, inlinedNF)
+
+-- | 'Show' for import errors embeds ANSI colour.  'Import.plainShowImportError'
+--   is that same text with the colour codes removed.
+plainImportErrorTests :: TestTree
+plainImportErrorTests =
+    Tasty.testGroup "plain import errors"
+        [ assertPlainImportError
+            "missing file"
+            (Import.MissingImports
+                [Exception.toException (Import.MissingFile "missing.dhall")]
+            )
+            ["Missing file", "missing.dhall"]
+        , assertPlainImportError
+            "missing environment variable"
+            (Import.MissingEnvironmentVariable "DHALL_MISSING")
+            ["Missing environment variable", "DHALL_MISSING"]
+        , assertPlainImportError
+            "no valid imports"
+            (Import.MissingImports [])
+            ["No valid imports"]
+        , assertPlainImportError
+            "several failed imports"
+            (Import.MissingImports
+                [ Exception.toException (Import.MissingFile "a.dhall")
+                , Exception.toException
+                    (Import.MissingEnvironmentVariable "NOT_SET")
+                ]
+            )
+            [ "Failed to resolve imports"
+            , "Missing file"
+            , "a.dhall"
+            , "Missing environment variable"
+            , "NOT_SET"
+            ]
+        , assertPlainImportError
+            "hash mismatch"
+            (Import.HashMismatch
+                { Import.expectedHash =
+                    Dhall.Crypto.sha256Hash (ByteString.Char8.pack "expected")
+                , Import.actualHash =
+                    Dhall.Crypto.sha256Hash (ByteString.Char8.pack "actual")
+                }
+            )
+            ["Import integrity check failed", "Expected hash:", "Actual hash:"]
+        ]
+
+assertPlainImportError :: Exception e => String -> e -> [String] -> TestTree
+assertPlainImportError name exception fragments =
+    Tasty.HUnit.testCase name $ do
+        let coloured = show exception
+        Tasty.HUnit.assertBool
+            ("Show output should contain ANSI colour codes:\n" ++ coloured)
+            (hasAnsi coloured)
+        let plain = Import.plainShowImportError (Exception.toException exception)
+        Tasty.HUnit.assertBool
+            ("plainShowImportError should not contain ANSI colour codes:\n" ++ plain)
+            (not (hasAnsi plain))
+        mapM_
+            (\fragment -> do
+                Tasty.HUnit.assertBool
+                    ("Show output should contain " ++ show fragment)
+                    (fragment `List.isInfixOf` coloured)
+                Tasty.HUnit.assertBool
+                    ("plain output should contain " ++ show fragment)
+                    (fragment `List.isInfixOf` plain)
+            )
+            fragments
+
+hasAnsi :: String -> Bool
+hasAnsi text = "\ESC[" `List.isInfixOf` text
+
+-- | 'loadRelativeTo' throws on the first missing import.  'loadCollecting'
+--   records every one.
+collectImportErrorTests :: TestTree
+collectImportErrorTests =
+    Tasty.testGroup "collected import errors"
+        [ Tasty.HUnit.testCase "load stops at the first missing import" $
+            withTwoMissingImports $ \dir -> do
+                expr <- parseParent dir
+                result <-
+                    Exception.try @SomeException
+                        (Import.loadRelativeTo dir Import.IgnoreSemanticCache expr)
+                case result of
+                    Right _ ->
+                        Tasty.HUnit.assertFailure "load succeeded"
+                    Left err -> do
+                        let paths = missingFilePaths err
+                        assertPathMentioned "missing-a.dhall" paths
+                        assertPathAbsent "missing-b.dhall" paths
+        , Tasty.HUnit.testCase "CollectErrors returns every missing import" $
+            withTwoMissingImports $ \dir -> do
+                expr <- parseParent dir
+                (_resolved, errs) <-
+                    Import.loadCollecting dir Import.IgnoreSemanticCache expr
+                let paths =
+                        concatMap
+                            (concatMap missingFilePaths . Import.collectedErrors)
+                            errs
+                Tasty.HUnit.assertEqual "number of failures" 2 (length errs)
+                assertPathMentioned "missing-a.dhall" paths
+                assertPathMentioned "missing-b.dhall" paths
+        ]
+
+withTwoMissingImports :: (FilePath -> IO a) -> IO a
+withTwoMissingImports action =
+    Temp.withSystemTempDirectory "dhall-collect-imports" $ \dir -> do
+        Text.IO.writeFile
+            (dir </> "parent.dhall")
+            "[ ./missing-a.dhall, ./missing-b.dhall ]\n"
+        action dir
+
+parseParent :: FilePath -> IO (Core.Expr Parser.Src Core.Import)
+parseParent dir = do
+    text <- Text.IO.readFile (dir </> "parent.dhall")
+    Core.throws (Parser.exprFromText mempty text)
+
+missingFilePaths :: SomeException -> [FilePath]
+missingFilePaths exception =
+    case Exception.fromException @(Parser.SourcedException Import.MissingImports) exception of
+        Just (Parser.SourcedException _ (Import.MissingImports es)) ->
+            concatMap missingFilePaths es
+        Nothing ->
+            case Exception.fromException @Import.MissingImports exception of
+                Just (Import.MissingImports es) ->
+                    concatMap missingFilePaths es
+                Nothing ->
+                    case Exception.fromException @(Import.Imported Import.MissingFile) exception of
+                        Just (Import.Imported _ (Import.MissingFile path)) ->
+                            [path]
+                        Nothing ->
+                            case Exception.fromException @Import.MissingFile exception of
+                                Just (Import.MissingFile path) ->
+                                    [path]
+                                Nothing ->
+                                    []
+
+assertPathMentioned :: String -> [FilePath] -> IO ()
+assertPathMentioned fragment paths =
+    Tasty.HUnit.assertBool
+        (fragment ++ " missing from " ++ show paths)
+        (any (List.isInfixOf fragment) paths)
+
+noRemoteTests :: TestTree
+noRemoteTests =
+    Tasty.testGroup "no-remote"
+        [ expectRemoteDisabled "https://example.com/foo.dhall"
+        , expectRemoteDisabled "https://example.com/foo.dhall as Text"
+        , expectRemoteDisabled "https://example.com/foo.dhall as Bytes"
+        , expectRemoteDisabled
+            "https://example.com/foo.dhall sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        , Tasty.HUnit.testCase "https as Location" $ do
+            expr <- resolveRejected "https://example.com/foo.dhall as Location"
+            let rendered = Core.pretty (Core.denote expr)
+            Tasty.HUnit.assertBool
+                (Text.unpack rendered)
+                (Text.isInfixOf ".Remote" rendered
+                    && Text.isInfixOf "\"https://example.com/foo.dhall\"" rendered
+                )
+        , Tasty.HUnit.testCase "local as Text and as Bytes" $
+            Temp.withSystemTempDirectory "no-remote" $ \dir -> do
+                Text.IO.writeFile (dir </> "note.txt") "hello"
+                ByteString.Char8.writeFile
+                    (dir </> "note.bin")
+                    (ByteString.Char8.pack "hi")
+                textExpr <-
+                    resolveIn dir Import.RejectRemoteImports "./note.txt as Text"
+                bytesExpr <-
+                    resolveIn dir Import.RejectRemoteImports "./note.bin as Bytes"
+                Tasty.HUnit.assertEqual
+                    "as Text"
+                    (Core.TextLit (Core.Chunks [] "hello") :: Core.Expr Void Void)
+                    (Core.denote textExpr :: Core.Expr Void Void)
+                Tasty.HUnit.assertEqual
+                    "as Bytes"
+                    (Core.BytesLit (ByteString.Char8.pack "hi") :: Core.Expr Void Void)
+                    (Core.denote bytesExpr :: Core.Expr Void Void)
+        , Tasty.HUnit.testCase "env import" $
+            Exception.bracket_
+                (setEnv "DHALL_NO_REMOTE_TEST_VALUE" "1")
+                (unsetEnv "DHALL_NO_REMOTE_TEST_VALUE")
+                $ do
+                    expr <- resolveRejected "env:DHALL_NO_REMOTE_TEST_VALUE"
+                    Tasty.HUnit.assertEqual
+                        "env"
+                        (Core.NaturalLit 1 :: Core.Expr Void Void)
+                        (Core.denote expr :: Core.Expr Void Void)
+        , Tasty.HUnit.testCase "import alternative" $ do
+            expr <- resolveRejected "https://example.com/foo.dhall ? 1"
+            Tasty.HUnit.assertEqual
+                "alternative"
+                (Core.NaturalLit 1 :: Core.Expr Void Void)
+                (Core.denote expr :: Core.Expr Void Void)
+        ]
+
+expectRemoteDisabled :: Text -> TestTree
+expectRemoteDisabled code =
+    Tasty.HUnit.testCase (Text.unpack code) $ do
+        result <-
+            Exception.try @SomeException
+                (resolveRejected code)
+        case remoteDisabledUrl result of
+            Just url
+                | "https://example.com/foo.dhall" `List.isInfixOf` url ->
+                    pure ()
+            other ->
+                Tasty.HUnit.assertFailure
+                    ("expected RemoteImportsDisabled, got " ++ show other)
+
+remoteDisabledUrl :: Either SomeException (Core.Expr Parser.Src Void) -> Maybe String
+remoteDisabledUrl (Right _) = Nothing
+remoteDisabledUrl (Left some) =
+    case missingImports some of
+        Just [one]
+            | Just (Import.Imported _ (Import.RemoteImportsDisabled url)) <-
+                Exception.fromException one ->
+                Just url
+        _ ->
+            Nothing
+  where
+    missingImports exception =
+        case Exception.fromException @(Parser.SourcedException Import.MissingImports) exception of
+            Just (Parser.SourcedException _ (Import.MissingImports es)) ->
+                Just es
+            Nothing ->
+                case Exception.fromException @Import.MissingImports exception of
+                    Just (Import.MissingImports es) ->
+                        Just es
+                    Nothing ->
+                        Nothing
+
+resolveRejected :: Text -> IO (Core.Expr Parser.Src Void)
+resolveRejected = resolveIn "." Import.RejectRemoteImports
+
+resolveIn
+    :: FilePath
+    -> Import.RemoteImportMode
+    -> Text
+    -> IO (Core.Expr Parser.Src Void)
+resolveIn directory remoteImportMode code = do
+    parsed <- Core.throws (Parser.exprFromText "(test)" code)
+    let status =
+            (Import.emptyStatus directory)
+                { Import._remoteImportMode = remoteImportMode }
+    State.evalStateT (Import.loadWith parsed) status
+
+assertPathAbsent :: String -> [FilePath] -> IO ()
+assertPathAbsent fragment paths =
+    Tasty.HUnit.assertBool
+        (fragment ++ " unexpectedly in " ++ show paths)
+        (all (not . List.isInfixOf fragment) paths)
+
+logFlagsTests :: TestTree
+logFlagsTests =
+    Tasty.testGroup "progress logging"
+        [ Tasty.HUnit.testCase "defaultLogFlags emits no logs" $
+            Temp.withSystemTempDirectory "dhall-log-test" $ \dir -> do
+                Text.IO.writeFile (dir </> "dep.dhall") "1 + 2\n"
+                events <- runWithLogs dir Import.defaultLogFlags "./dep.dhall"
+                Tasty.HUnit.assertEqual "expected no logs" [] events
+        , Tasty.HUnit.testCase "logImport logs uncached resolution and cache hits" $
+            Temp.withSystemTempDirectory "dhall-log-test" $ \dir ->
+                Temp.withSystemTempDirectory "dhall-log-cache" $ \cacheDir ->
+                    Exception.bracket
+                        (setEnv "XDG_CACHE_HOME" cacheDir)
+                        (\_ -> unsetEnv "XDG_CACHE_HOME")
+                        $ \_ -> do
+                            Text.IO.writeFile (dir </> "dep.dhall") "1 + 2\n"
+                            let flags = Import.defaultLogFlags { Import._logImport = True }
+                            firstRun <- runWithLogs dir flags "./dep.dhall"
+                            Tasty.HUnit.assertBool
+                                ("expected Resolving log in " ++ show firstRun)
+                                (any (\(p, m) -> p == Import.LogImport && "Resolving" `Text.isInfixOf` m) firstRun)
+                            Tasty.HUnit.assertBool
+                                ("expected no typecheck/NF logs in " ++ show firstRun)
+                                (all (\(p, _) -> p == Import.LogImport) firstRun)
+
+                            secondRun <- runWithLogs dir flags "./dep.dhall"
+                            Tasty.HUnit.assertBool
+                                ("expected Semisemantic cache hit log in " ++ show secondRun)
+                                (any (\(p, m) -> p == Import.LogImport && "Semisemantic cache hit" `Text.isInfixOf` m) secondRun)
+        , Tasty.HUnit.testCase "logTypecheck and logNF log typechecking and normalization" $
+            Temp.withSystemTempDirectory "dhall-log-test" $ \dir -> do
+                Text.IO.writeFile (dir </> "dep.dhall") "1 + 2\n"
+                logRef <- IORef.newIORef []
+                let flags = Import.LogFlags True True True
+                    settings =
+                          Lens.set Dhall.rootDirectory dir
+                        . Lens.set Dhall.logFlags flags
+                        . Lens.set Dhall.reportLog (\p m -> IORef.modifyIORef' logRef ((p, m) :))
+                        $ Dhall.defaultInputSettings
+                _ <- Dhall.inputExprWithSettings settings "./dep.dhall"
+                events <- fmap reverse (IORef.readIORef logRef)
+                Tasty.HUnit.assertBool
+                    ("expected LogImport in " ++ show events)
+                    (any ((== Import.LogImport) . fst) events)
+                Tasty.HUnit.assertBool
+                    ("expected LogTypecheck in " ++ show events)
+                    (any ((== Import.LogTypecheck) . fst) events)
+                Tasty.HUnit.assertBool
+                    ("expected LogNF in " ++ show events)
+                    (any ((== Import.LogNF) . fst) events)
+        , Tasty.HUnit.testCase "remote import logs omit header secrets" $ do
+            logRef <- IORef.newIORef []
+            let flags = Import.defaultLogFlags { Import._logImport = True }
+                code = "https://example.com/secret.dhall using [{ mapKey = \"Authorization\", mapValue = \"Bearer topsecret\" }]"
+            parsed <- Core.throws (Parser.exprFromText "(test)" code)
+            let status =
+                    (Import.emptyStatus ".")
+                        { Import._remote = \_ -> return "1 + 2\n"
+                        , Import._logFlags = flags
+                        , Import._reportLog = \p m -> IORef.modifyIORef' logRef ((p, m) :)
+                        }
+            _ <- State.evalStateT (Import.loadWith parsed) status
+            events <- fmap reverse (IORef.readIORef logRef)
+            Tasty.HUnit.assertBool
+                ("expected Resolving log in " ++ show events)
+                (any (\(_, m) -> "Resolving https://example.com/secret.dhall" `Text.isInfixOf` m) events)
+            Tasty.HUnit.assertBool
+                ("expected Fetching log in " ++ show events)
+                (any (\(_, m) -> "Fetching https://example.com/secret.dhall" `Text.isInfixOf` m) events)
+            Tasty.HUnit.assertBool
+                ("header secret leaked in " ++ show events)
+                (all (\(_, m) -> not ("topsecret" `Text.isInfixOf` m)) events)
+        ]
+  where
+    runWithLogs dir flags code = do
+        logRef <- IORef.newIORef []
+        parsed <- Core.throws (Parser.exprFromText "(test)" code)
+        let status =
+                (Import.emptyStatus dir)
+                    { Import._logFlags = flags
+                    , Import._reportLog = \p m -> IORef.modifyIORef' logRef ((p, m) :)
+                    }
+        resolved <- State.evalStateT (Import.loadWith parsed) status
+        _ <- State.evalStateT (Import.typecheckLoaded parsed resolved) status
+        fmap reverse (IORef.readIORef logRef)

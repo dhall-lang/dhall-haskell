@@ -51,7 +51,6 @@ import Dhall.Syntax
     )
 
 import Data.Foldable (toList)
-import Data.Ratio    ((%))
 import Data.Void     (Void, absurd)
 import GHC.Float     (double2Float, float2Double)
 import Numeric.Half  (fromHalf, toHalf)
@@ -315,7 +314,9 @@ decodeExpressionInternal decodeEmbed = go
                                     _ -> do
                                         Decoding.decodeNull
 
-                                        xs <- Data.Sequence.replicateA (len - 2) go
+                                        -- Strict sequence builder to avoid the thunk tree created by
+                                        -- 'Data.Sequence.replicateA'.
+                                        !xs <- Data.Sequence.fromList <$> replicateDecoder (len - 2) go
                                         return (ListLit Nothing xs)
 
                             5 -> do
@@ -639,11 +640,13 @@ decodeExpressionInternal decodeEmbed = go
                                         Decoding.decodeInteger
                                     _ ->
                                         die ("Unexpected token type for mantissa: " <> show tokenType₂)
-                                let precision = fromIntegral (negate exponent)
+                                let precision = fromIntegral (negate exponent) :: Int
 
-                                let ss = fromRational (mantissa % (10 ^ precision))
+                                let magnitude = 10 ^ precision
 
-                                return (TimeLiteral (Time.TimeOfDay hh mm ss) precision)
+                                let (ss, fraction) = mantissa `divMod` magnitude
+
+                                return (TimeLiteral (fromIntegral hh) (fromIntegral mm) (fromIntegral ss) fraction precision)
                             32 -> do
                                 b   <- Decoding.decodeBool
                                 _HH <- Decoding.decodeInt
@@ -1071,21 +1074,21 @@ encodeExpressionInternal encodeEmbed = go
           where
             (_YYYY, _MM, _DD) = Time.toGregorian day
 
-        TimeLiteral (Time.TimeOfDay hh mm ss) precision ->
+        TimeLiteral hh mm ss fraction precision ->
             encodeList4
                 (Encoding.encodeInt 31)
-                (Encoding.encodeInt hh)
-                (Encoding.encodeInt mm)
+                (Encoding.encodeInt (fromIntegral hh))
+                (Encoding.encodeInt (fromIntegral mm))
                 (   Encoding.encodeTag 4
                 <>  encodeList2
                         (Encoding.encodeInt exponent)
                         encodedMantissa
                 )
           where
-            exponent = negate (fromIntegral precision)
+            exponent = negate precision
 
             mantissa :: Integer
-            mantissa = truncate (ss * 10 ^ precision)
+            mantissa = fromIntegral ss * 10 ^ precision + fraction
 
             encodedMantissa
                 |  fromIntegral (minBound :: Int) <= mantissa
@@ -1420,18 +1423,20 @@ instance Show DecodingFailure where
         <>  "\n"
         <>  "The following bytes do not encode a valid Dhall expression\n"
         <>  "\n"
-        <>  "↳ 0x" <> concatMap toHex (Data.ByteString.Lazy.unpack bytes) <> "\n"
+        <>  "↳ 0x" <> concatMap toHex (Data.ByteString.Lazy.unpack shownBytes) <> suffix
       where
+        errorByteShowLimit = 1024
         toHex = Printf.printf "%02x "
+        (shownBytes, rest) = Data.ByteString.Lazy.splitAt errorByteShowLimit bytes
+        suffix
+            | Data.ByteString.Lazy.null rest = "\n"
+            | otherwise = "... (truncated; showing first " <> show errorByteShowLimit <> " bytes)\n"
 
--- | This specialized version of 'Control.Monad.replicateM' reduces
--- decoding timings by roughly 10%.
 replicateDecoder :: Int -> Decoder s a -> Decoder s [a]
-replicateDecoder n0 decoder = go n0
+replicateDecoder n0 decoder = go n0 []
   where
-    go n
-      | n <= 0    = pure []
+    go n !acc
+      | n <= 0    = pure $! reverse acc
       | otherwise = do
-            x <- decoder
-            xs <- go (n - 1)
-            pure (x:xs)
+            !x <- decoder
+            go (pred n) (x:acc)
