@@ -1,5 +1,19 @@
 1.42.4
 
+* Allow `Some` as a field selector and union constructor (`e.Some`), matching
+  `e.None` / `e.List`. `Some e` is still the Optional special form. `dhall format`
+  now prints `e.Some` without backticks.
+* BREAKING CHANGE: Remove `Expr` constructors for predefined functions
+  (`NaturalFold`, `ListHead`, `TextShow`, and the rest). Those names are
+  ordinary `Var`s; reduction and type-checking look them up in
+  `Dhall.Eval.unboundBuiltinTypes` / `unboundBuiltinValues`.
+* Look up predefined functions from a name table when a variable is free
+  (empty environment / leftover De Bruijn index 0), including `x@1` under one
+  binder of `x`. Types and values live in `Dhall.Eval.unboundBuiltinTypes` /
+  `unboundBuiltinValues`.
+* Treat `Infinity` and `NaN` as fixed symbols (like `True` / `False`): they
+  cannot be bound, even when quoted, and may be used as record field names.
+  They remain `Double` literals.
 * Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`
   (`--log-NF`) flags to `dhall`, along with `LogFlags`, `LogPhase`, `logFlags`,
   and `reportLog` in `Dhall` and `Dhall.Import`, to log import resolution,
@@ -14,11 +28,18 @@
   also no longer depends on `mmorph` or `microlens-mtl`.
 * `Dhall.Scope` resolves `let`, lambda, `forall` and record-field names,
   including `x@n`. `dhall-docs` uses it for jump-to-definition for those items.
-* `dhall --max-output-size BYTES` truncates a rendered normal form and
-  requires a byte count. Quoting spends that budget on the text each syntax
-  node prints, instead of treating one byte as one node, and stops once the
-  estimate is used up. The rendered text is then cut at the same byte count
-  and ends with `…`.
+* BREAKING CHANGE: The semantic integrity hash is SHA-256 of canonical DAG
+  CBOR (`["Dhall-DAG", 1, nodes, root]`). Frozen `sha256:` imports from the
+  old expression-tree encoding no longer match; refreeze them with
+  `dhall freeze --all`. Semantic-cache files live in `dhall-dag-v1/`.
+  `dhall encode` and `dhall decode` use the same envelope. Each node inside
+  it still uses the existing expression CBOR tags.
+* The default `dhall` command, `dhall normalize`, `dhall type`, the REPL,
+  diffs, LSP hover, and type errors print the CSE presentation of a normal
+  form. There is no `dhall cse` subcommand.
+* `dhall --max-output-size BYTES` truncates the CSE presentation of a
+  normal form and requires a byte count. The limit cuts that rendered text
+  and ends it with `…`. It does not switch to an expanded quote.
 * `dhall --max-allocation BYTES` stops normalization after it allocates that
   many bytes. `dhall --max-evaluation-time SECONDS` stops type-checking,
   normalization, and rendering after that many seconds. Each flag requires
@@ -67,8 +88,8 @@
   of keeping a separate `_manager` field.
 * Faster disk cache for local imports without integrity checks. Cache keys
   hash this file's syntax plus hashes of its imports, instead of hashing the
-  fully resolved tree. Entries go in `dhall-haskell-v2/` so they are not mixed
-  with older `dhall-haskell/` files. Entries store the inferred type, or a
+  fully resolved tree. Entries go in `dhall-haskell-v3/` so they are not mixed
+  with older `dhall-haskell/` or `dhall-haskell-v2/` files. Entries store the inferred type as DAG CBOR, or a
   one-byte "already type-checked" marker when the type is not available.
   Starting-context and substitution hashes are computed once per import run.
 * Fast-path `shiftSubstitutions` when a binder cannot capture a substitution,

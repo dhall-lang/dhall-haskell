@@ -8,6 +8,7 @@ module Bench.Common
     , ColdResolveBench (..)
     , say
     , timed
+    , tryLoad
     , patternFromArgs
     , couldMatch
     , phaseLabels
@@ -38,10 +39,19 @@ module Bench.Common
     , endToEndWarmBenchGroup
     ) where
 
-import Control.Exception (bracket, throw)
+import Control.Exception
+    ( SomeAsyncException
+    , SomeException
+    , bracket
+    , displayException
+    , fromException
+    , throw
+    , throwIO
+    , try
+    )
 import Data.Char (toLower)
 import Data.List (isInfixOf, isPrefixOf)
-import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Data.Void (Void)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
@@ -53,8 +63,9 @@ import Test.Tasty.Bench
 import qualified Data.ByteString.Lazy as ByteString
 import qualified Data.Text.IO as Text.IO
 import qualified Dhall
-import qualified Dhall.Binary as Binary
 import qualified Dhall.Core as Core
+import qualified Dhall.Core.DAG as DAG
+import qualified Dhall.Core.DAG.CBOR as DAGCBOR
 import qualified Dhall.Import as Import
 import qualified Dhall.Parser as Parser
 import qualified Dhall.TypeCheck as TypeCheck
@@ -85,9 +96,27 @@ timed label action = do
     say $ "  " <> label <> ": " <> formatDuration seconds
     pure result
 
+-- | Run a fixture load. A failure, including an import whose integrity hash
+-- does not match, is reported and skipped so the other benchmarks still run.
+-- Asynchronous exceptions are rethrown.
+tryLoad :: String -> IO a -> IO (Maybe a)
+tryLoad label action = do
+    result <- try action
+    case result of
+        Right value -> pure (Just value)
+        Left ex
+            | isAsync ex -> throwIO ex
+            | otherwise -> do
+                say $ "Skipping " <> label <> " (failed to load):"
+                say (displayException ex)
+                pure Nothing
+
+isAsync :: SomeException -> Bool
+isAsync ex = isJust (fromException ex :: Maybe SomeAsyncException)
+
 -- | Resolve imports using the normal semantic / semisemantic disk caches.
--- Used for fixture preparation (Mode A) so broken fixtures fail early and
--- typecheck/evaluation benches have a resolved AST. See ../README.md.
+-- Used for fixture preparation (Mode A). A fixture that fails here is skipped
+-- by 'tryLoad'; the other benchmarks still run. See ../README.md.
 resolveWithCache :: Dhall.InputSettings -> ParsedExpr -> IO ResolvedExpr
 resolveWithCache settings parsed =
     Import.loadWithStatus
@@ -99,7 +128,7 @@ resolveWithCache settings parsed =
         parsed
 
 -- | Resolve imports with the semantic disk cache disabled (as with
--- @dhall --no-cache@). Semisemantic cache (@dhall-haskell-v2/@) is still read.
+-- @dhall --no-cache@). Semisemantic cache (@dhall-haskell-v3/@) is still read.
 -- Used for Mode A timed @resolve@ benches.
 resolveWithoutCache :: Dhall.InputSettings -> ParsedExpr -> IO ResolvedExpr
 resolveWithoutCache settings parsed =
@@ -227,11 +256,14 @@ endToEndWarmBenchName :: String
 endToEndWarmBenchName = "warm"
 
 encodeNormalized :: ResolvedExpr -> ByteString.ByteString
-encodeNormalized = Binary.encodeExpression . Core.denote
+encodeNormalized =
+    ByteString.fromStrict . DAGCBOR.encodeGraph . DAG.fromExpr . Core.denote
 
 decodeNormalized :: ByteString.ByteString -> Core.Expr Void Void
-decodeNormalized =
-    either throw id . Binary.decodeExpression
+decodeNormalized bytes =
+    case DAGCBOR.decodeGraph (ByteString.toStrict bytes) of
+        Left err -> throw (userError err)
+        Right graph -> DAG.toSharedExpr graph
 
 data PipelineBench = PipelineBench
     { pbGroupLabel :: String

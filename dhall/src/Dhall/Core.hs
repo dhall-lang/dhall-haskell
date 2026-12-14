@@ -37,6 +37,17 @@ module Dhall.Core (
     -- * Normalization
     , alphaNormalize
     , normalize
+    , normalizeToGraph
+    , normalizeWithConfigToGraph
+    , normalizeToExprLegacy
+    , CanonicalGraph (..)
+    , PresentationGraph (..)
+    , toPresentationGraph
+    , presentationExpr
+    , exprFromCanonical
+    , alphaCanonical
+    , normalizeGraph
+    , normalizeGraphWith
     , normalizeWith
     , normalizeWithM
     , Normalizer
@@ -50,6 +61,11 @@ module Dhall.Core (
     , denote
     , renote
     , shallowDenote
+    , cse
+    , cseWith
+    , cseGraph
+    , CseOptions(..)
+    , defaultCseOptions
     , freeIn
 
     -- * Pretty-printing
@@ -63,6 +79,32 @@ module Dhall.Core (
     , recordFieldExprs
     , functionBindingExprs
 
+    -- * Hash-consed core
+    , DAG.CoreGraph
+    , DAG.SharingMode(..)
+    , DAG.fromExpr
+    , DAG.toSharedExpr
+    , prettyPresentation
+    , DAG.graphMetrics
+    , DAG.GraphMetrics(..)
+    , DAG.alphaNormalizeGraph
+    , hashExpressionGraph
+    -- * Canonical DAG CBOR, the semantic-hash encoding
+    , DAGCBOR.encodeGraph
+    , DAGCBOR.decodeGraph
+    , DAGCBOR.hashGraph
+    -- * Evaluation
+    , Eval.EvalConfig(..)
+    , Eval.EvalStats(..)
+    , Eval.defaultEvalConfig
+    , Eval.normalizeWithConfig
+    , Eval.normalizeWithStats
+    , Eval.eval
+    , Eval.quoteInRun
+    , Eval.quoteGraph
+    , Eval.Environment(Empty)
+    , Eval.Names(EmptyNames)
+
     -- * Let-blocks
     , multiLet
     , wrapInLets
@@ -71,6 +113,8 @@ module Dhall.Core (
     -- * Miscellaneous
     , internalError
     , reservedIdentifiers
+    , reservedFunctionNames
+    , fixedSymbolIdentifiers
     , escapeText
     , pathCharacter
     , throws
@@ -82,6 +126,25 @@ module Dhall.Core (
 import Control.Exception      (Exception)
 import Control.Monad.IO.Class (MonadIO (..))
 import Data.Text              (Text)
+import Data.Void              (Void)
+import Dhall.Core.CSE
+    ( CseOptions (..)
+    , cse
+    , cseGraph
+    , cseWith
+    , defaultCseOptions
+    )
+import Dhall.Core.NormalForm
+    ( CanonicalGraph (..)
+    , PresentationGraph (..)
+    , alphaCanonical
+    , normalizeToExprLegacy
+    , normalizeToGraph
+    , normalizeWithConfigToGraph
+    , presentationExpr
+    , exprFromCanonical
+    , toPresentationGraph
+    )
 import Dhall.Normalize
 import Dhall.Pretty.Internal
 import Dhall.Src              (Src (..))
@@ -92,12 +155,31 @@ import Prettyprinter          (Pretty)
 
 import qualified Control.Exception
 import qualified Data.Text
-import qualified Dhall.Eval        as Eval
+import qualified Dhall.Core.DAG      as DAG
+import qualified Dhall.Core.DAG.CBOR as DAGCBOR
+import qualified Dhall.Crypto
+import qualified Dhall.Eval          as Eval
 
 -- | Pretty-print a value
 pretty :: Pretty a => a -> Text
 pretty = pretty_
-{-# INLINE pretty #-}
+
+-- | Print the CSE presentation of a graph.
+prettyPresentation :: (Eq a, Pretty a) => DAG.CoreGraph a -> Text
+prettyPresentation = pretty_ . presentationExpr . CanonicalGraph
+
+-- | Hash-consed beta-normal form. 'normalize' is this graph rebuilt as a
+-- physically shared 'Expr'.
+normalizeGraph :: Eq a => Expr s a -> DAG.CoreGraph a
+normalizeGraph = Eval.normalizeGraph
+
+-- | Same as 'normalizeGraph' with intern sharing enabled or disabled.
+normalizeGraphWith :: Eq a => DAG.SharingMode -> Expr s a -> DAG.CoreGraph a
+normalizeGraphWith = Eval.normalizeGraphWith
+
+-- | SHA-256 of the canonical DAG CBOR. This is the semantic integrity hash.
+hashExpressionGraph :: DAG.CoreGraph Void -> Dhall.Crypto.SHA256Digest
+hashExpressionGraph = DAGCBOR.hashGraph
 
 {-| Escape a `Data.Text.Text` literal using Dhall's escaping rules
 

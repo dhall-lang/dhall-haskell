@@ -1,5 +1,6 @@
 {-# LANGUAGE DeriveDataTypeable  #-}
 {-# LANGUAGE OverloadedStrings   #-}
+{-# LANGUAGE PatternSynonyms     #-}
 {-# LANGUAGE RankNTypes          #-}
 {-# LANGUAGE RecordWildCards     #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -13,6 +14,9 @@ module Dhall.TypeCheck (
     -- * Type-checking
       typeWith
     , typeOf
+    , typeOfToGraph
+    , typeOfWithConfig
+    , typeOfWithStats
     , typeWithA
     , typeWithImports
     , TypingContext
@@ -40,7 +44,8 @@ module Dhall.TypeCheck (
     , ErrorMessages(..)
     ) where
 
-import Control.Exception                 (Exception)
+import Control.Exception                 (Exception, evaluate)
+import GHC.Clock                         (getMonotonicTimeNSec)
 import Control.Monad.Trans.Class         (lift)
 import Control.Monad.Trans.Writer.Strict (execWriterT, tell)
 import Data.List.NonEmpty                (NonEmpty (..))
@@ -52,12 +57,26 @@ import Data.Text                         (Text)
 import Data.Typeable                     (Typeable)
 import Data.Void                         (Void, absurd)
 import Dhall.Context                     (Context)
-import Dhall.Eval
-    ( Environment (..)
-    , Names (..)
-    , Val (..)
-    , (~>)
+import Dhall.Eval hiding
+    ( Names
+    , eval
+    , quote
+    , quoteGraph
+    , normalize
+    , normalizeGraph
+    , normalizeGraphWith
+    , alphaNormalize
+    , judgmentallyEqual
+    , conv
+    , envNames
+    , countNames
     )
+import Dhall.Eval
+    ( Names (..)
+    )
+import Dhall.Core.NormalForm (CanonicalGraph (..))
+import qualified Dhall.Core.NormalForm as NormalForm
+import qualified Dhall.Bounded as Bounded
 import Dhall.Pretty                      (Ann, UnescapedLabel (..))
 import Dhall.Src                         (Src)
 import Lens.Micro                        (anyOf, over)
@@ -77,6 +96,7 @@ import Dhall.Syntax
 
 import qualified Data.Foldable               as Foldable
 import qualified Data.Foldable.WithIndex     as Foldable.WithIndex
+import qualified Data.HashMap.Strict         as HashMap
 import qualified Data.List.NonEmpty          as NonEmpty
 import qualified Data.Map
 import qualified Data.Sequence
@@ -150,7 +170,8 @@ typeWithA
     -> Expr s a
     -> Either (TypeError s a) (Expr s a)
 typeWithA tpa context expression =
-    fmap (Dhall.Core.renote . Eval.quote EmptyNames) (infer tpa ctx expression)
+    fmap (Dhall.Core.renote . Eval.quoteInRun EmptyNames)
+        (infer tpa ctx expression)
   where
     ctx = contextToCtx context
 
@@ -175,13 +196,13 @@ typeWithImports typer semantics context expression =
     env = install baseValues
 
     install Empty =
-        Imports resolve
+        imports resolve
     install (Skip rest name) =
-        Skip (install rest) name
+        skip (install rest) name
     install (Extend rest name value) =
-        Extend (install rest) name value
+        extend (install rest) name value
     install (Imports _) =
-        Imports resolve
+        imports resolve
 
     ctx = Ctx env types
 
@@ -294,9 +315,10 @@ typeWithContext
 typeWithContext (TypingContext ctx) expression =
     fmap (Dhall.Core.renote . Eval.quote EmptyNames) (infer absurd ctx expression)
 
--- | Like 'typeWithContext', but stop quoting the inferred type once the
---   estimated rendered size reaches @budget@ bytes.  The 'Bool' is 'True'
---   when quoting was cut short.
+-- | Like 'typeWithContext', but the type is the CSE presentation.  The 'Bool'
+--   is 'True' when the default rendering of that presentation exceeds
+--   @budget@ bytes.  Callers that render with another layout should apply
+--   their own limit to the text.
 typeWithContextBounded
     :: Int
     -> TypingContext s
@@ -304,8 +326,19 @@ typeWithContextBounded
     -> Either (TypeError s X) (Expr s X, Bool)
 typeWithContextBounded budget (TypingContext ctx) expression = do
     typeVal <- infer absurd ctx expression
-    let (quoted, cut) = Eval.quoteBounded budget Eval.EmptyNames typeVal
-    return (Dhall.Core.renote quoted, cut)
+    let presented =
+            Dhall.Core.renote
+                ( NormalForm.presentationExpr
+                    ( CanonicalGraph (quoteToGraph EmptyNames typeVal) )
+                )
+    return (presented, presentationExceeds budget presented)
+
+-- | 'True' when the default rendering of an expression exceeds @budget@.
+presentationExceeds :: Pretty a => Int -> Expr s a -> Bool
+presentationExceeds budget expr =
+    case Bounded.prettyBounded budget (pretty expr) of
+        Bounded.Truncated _ -> True
+        Bounded.Complete _ -> False
 
 -- | Normalize an expression using values already stored in the context.
 --
@@ -318,24 +351,28 @@ normalizeWithContext (TypingContext ctx) expression =
   where
     env = values ctx
 
--- | Like 'normalizeWithContext', but stop quoting once the estimated rendered
---   size reaches @budget@ bytes.  The 'Bool' is 'True' when quoting was cut
---   short.  Parts that were not quoted are not forced.
+-- | Like 'normalizeWithContext', but the result is the CSE presentation.  The
+--   'Bool' is 'True' when the default rendering exceeds @budget@ bytes.
 normalizeWithContextBounded
     :: Int
     -> TypingContext s
     -> Expr t X
     -> (Expr u X, Bool)
 normalizeWithContextBounded budget (TypingContext ctx) expression =
-    (Dhall.Core.renote quoted, cut)
+    (presented, presentationExceeds budget presented)
   where
     env = values ctx
 
-    (quoted, cut) =
-        Eval.quoteBounded
-            budget
-            (Eval.envNames env)
-            (Eval.eval env (Dhall.Core.denote expression))
+    presented =
+        Dhall.Core.renote
+            ( NormalForm.presentationExpr
+                ( CanonicalGraph
+                    ( quoteToGraph
+                        (Eval.envNames env)
+                        (Eval.eval env (Dhall.Core.denote expression))
+                    )
+                )
+            )
 
 contextToCtx :: Eq a => Context (Expr s a) -> Ctx a
 contextToCtx context = loop (Dhall.Context.toList context)
@@ -344,7 +381,7 @@ contextToCtx context = loop (Dhall.Context.toList context)
         Ctx Empty TypesEmpty
 
     loop ((x, t):rest) =
-        Ctx (Skip vs x) (TypesBind ts x (Eval.eval vs (Dhall.Core.denote t)))
+        Ctx (skip vs x) (TypesBind ts x (Eval.eval vs (Dhall.Core.denote t)))
       where
         Ctx vs ts = loop rest
 
@@ -355,7 +392,7 @@ ctxToContext (Ctx {..}) = loop types
       where
         ns = typesToNames ts
 
-        t' = Dhall.Core.renote (Eval.quote ns t)
+        t' = Dhall.Core.renote (Eval.quoteExpr ns t)
     loop TypesEmpty = Dhall.Context.empty
 
 typesToNames :: Types a -> Names
@@ -364,15 +401,17 @@ typesToNames (TypesBind ts x _) = Bind ns x
     ns = typesToNames ts
 typesToNames TypesEmpty = EmptyNames
 
-data Types a = TypesEmpty | TypesBind !(Types a) {-# UNPACK #-} !Text (Val a)
+data Types a
+    = TypesEmpty
+    | TypesBind !(Types a) {-# UNPACK #-} !Text (Val a)
 
 data Ctx a = Ctx { values :: !(Environment a), types :: !(Types a) }
 
 addType :: Text -> Val a -> Ctx a -> Ctx a
-addType x t (Ctx vs ts) = Ctx (Skip vs x) (TypesBind ts x t)
+addType x t (Ctx vs ts) = Ctx (skip vs x) (TypesBind ts x t)
 
 addTypeValue :: Text -> Val a -> Val a -> Ctx a -> Ctx a
-addTypeValue x t v (Ctx vs ts) = Ctx (Extend vs x v) (TypesBind ts x t)
+addTypeValue x t v (Ctx vs ts) = Ctx (extend vs x v) (TypesBind ts x t)
 
 fresh :: Ctx a -> Text -> Val a
 fresh Ctx{..} x = VVar x (Eval.countNames x (Eval.envNames values))
@@ -407,12 +446,19 @@ infer typer = loop
        * Two primes (`x''`): An `Expr` generated from `quote`ing a `Val`
     -}
     loop :: Ctx a -> Expr s a -> Either (TypeError s a) (Val a)
-    loop ctx@Ctx{..} expression = case expression of
+    loop = loop1
+
+    loop1 :: Ctx a -> Expr s a -> Either (TypeError s a) (Val a)
+    loop1 ctx@Ctx{..} expression = case expression of
         Const c ->
             fmap VConst (axiom c)
 
         Var (V x0 n0) -> do
-            let go TypesEmpty _ =
+            let go TypesEmpty 0 =
+                    case HashMap.lookup x0 Eval.unboundBuiltinTypes of
+                        Just t  -> return t
+                        Nothing -> die (UnboundVariable x0)
+                go TypesEmpty _ =
                     die (UnboundVariable x0)
                 go (TypesBind ts x t) n
                     | x == x0   = if n == 0 then return t else go ts (n - 1)
@@ -441,7 +487,7 @@ infer typer = loop
                 VConst _ -> return ()
                 _        -> die (InvalidOutputType _B'')
 
-            return (VHPi x _A' (\u -> Eval.eval (Extend values x u) _B''))
+            return (VHPi x _A' (\u -> Eval.eval (extend values x u) _B''))
 
         Pi _ x _A _B -> do
             tA' <- loop ctx _A
@@ -639,48 +685,6 @@ infer typer = loop
         NaturalLit _ ->
             return VNatural
 
-        NaturalFold ->
-            return
-                (   VNatural
-                ~>  VHPi "natural" (VConst Type) (\natural ->
-                        VHPi "succ" (natural ~> natural) (\_succ ->
-                            VHPi "zero" natural (\_zero ->
-                                natural
-                            )
-                        )
-                    )
-                )
-
-        NaturalBuild ->
-            return
-                (   VHPi "natural" (VConst Type) (\natural ->
-                        VHPi "succ" (natural ~> natural) (\_succ ->
-                            VHPi "zero" natural (\_zero ->
-                                natural
-                            )
-                        )
-                    )
-                ~>  VNatural
-                )
-
-        NaturalIsZero ->
-            return (VNatural ~> VBool)
-
-        NaturalEven ->
-            return (VNatural ~> VBool)
-
-        NaturalOdd ->
-            return (VNatural ~> VBool)
-
-        NaturalToInteger ->
-            return (VNatural ~> VInteger)
-
-        NaturalShow ->
-            return (VNatural ~> VText)
-
-        NaturalSubtract ->
-            return (VNatural ~> VNatural ~> VNatural)
-
         NaturalPlus l r -> do
             tl' <- loop ctx l
 
@@ -717,26 +721,11 @@ infer typer = loop
         IntegerLit _ ->
             return VInteger
 
-        IntegerClamp ->
-            return (VInteger ~> VNatural)
-
-        IntegerNegate ->
-            return (VInteger ~> VInteger)
-
-        IntegerShow ->
-            return (VInteger ~> VText)
-
-        IntegerToDouble ->
-            return (VInteger ~> VDouble)
-
         Double ->
             return (VConst Type)
 
         DoubleLit _ ->
             return VDouble
-
-        DoubleShow ->
-            return (VDouble ~> VText)
 
         Text ->
             return (VConst Type)
@@ -768,27 +757,11 @@ infer typer = loop
 
             return VText
 
-        TextReplace ->
-            return
-                (   VHPi "needle" VText  (\_needle ->
-                        VHPi "replacement" VText (\_replacement ->
-                            VHPi "haystack" VText (\_haystack ->
-                                VText
-                            )
-                        )
-                    )
-                )
-        TextShow ->
-            return (VText ~> VText)
-
         Date ->
             return (VConst Type)
 
         DateLiteral _ ->
             return VDate
-
-        DateShow ->
-            return (VDate ~> VText)
 
         Time ->
             return (VConst Type)
@@ -796,17 +769,11 @@ infer typer = loop
         TimeLiteral _ _ _ _ _ ->
             return VTime
 
-        TimeShow ->
-            return (VTime ~> VText)
-
         TimeZone ->
             return (VConst Type)
 
         TimeZoneLiteral _ ->
             return VTimeZone
-
-        TimeZoneShow ->
-            return (VTimeZone ~> VText)
 
         List ->
             return (VConst Type ~> VConst Type)
@@ -886,56 +853,6 @@ infer typer = loop
                     die (ListAppendMismatch _A₀'' _A₁'')
 
             return (VList _A₀')
-
-        ListBuild ->
-            return
-                (   VHPi "a" (VConst Type) (\a ->
-                            VHPi "list" (VConst Type) (\list ->
-                                VHPi "cons" (a ~> list ~> list) (\_cons ->
-                                    (VHPi "nil" list (\_nil -> list))
-                                )
-                            )
-                        ~>  VList a
-                    )
-                )
-
-        ListFold ->
-            return
-                (   VHPi "a" (VConst Type) (\a ->
-                            VList a
-                        ~>  VHPi "list" (VConst Type) (\list ->
-                                VHPi "cons" (a ~> list ~> list) (\_cons ->
-                                    (VHPi "nil" list (\_nil -> list))
-                                )
-                            )
-                    )
-                )
-
-        ListLength ->
-            return (VHPi "a" (VConst Type) (\a -> VList a ~> VNatural))
-
-        ListHead ->
-            return (VHPi "a" (VConst Type) (\a -> VList a ~> VOptional a))
-
-        ListLast ->
-            return (VHPi "a" (VConst Type) (\a -> VList a ~> VOptional a))
-
-        ListIndexed ->
-            return
-                (   VHPi "a" (VConst Type) (\a ->
-                            VList a
-                        ~>  VList
-                                (VRecord
-                                    (Dhall.Map.unorderedFromList
-                                        [ ("index", VNatural)
-                                        , ("value", a       )
-                                        ]
-                                    )
-                                )
-                    )
-                )
-        ListReverse ->
-            return (VHPi "a" (VConst Type) (\a -> VList a ~> VList a))
 
         Optional ->
             return (VConst Type ~> VConst Type)
@@ -1557,7 +1474,7 @@ infer typer = loop
 
         eval vs e = Eval.eval vs (Dhall.Core.denote e)
 
-        quote ns value = Dhall.Core.renote (Eval.quote ns value)
+        quote ns value = Dhall.Core.renote (Eval.quoteExpr ns value)
 
 {-| `typeOf` is the same as `typeWith` with an empty context, meaning that the
     expression must be closed (i.e. no free variables), otherwise type-checking
@@ -1565,6 +1482,50 @@ infer typer = loop
 -}
 typeOf :: Expr s X -> Either (TypeError s X) (Expr s X)
 typeOf = typeWith Dhall.Context.empty
+
+-- | Inferred type as a canonical graph. Does not rebuild an 'Expr'.
+typeOfToGraph
+    :: Expr s X
+    -> Either (TypeError s X) (CanonicalGraph X)
+typeOfToGraph expr =
+    fmap (CanonicalGraph . quoteToGraph EmptyNames)
+        (infer absurd (contextToCtx Dhall.Context.empty) expr)
+
+-- | 'typeOf' under an explicit 'EvalConfig'. The default 'typeOf' is unchanged.
+--   Used by the evaluation A/B benchmark; not a behavior change for callers
+--   of 'typeOf'.
+typeOfWithConfig
+    :: EvalConfig
+    -> Expr s X
+    -> Either (TypeError s X) (Expr s X)
+typeOfWithConfig cfg expr =
+    fmap (Dhall.Core.renote . quoteWith (internSharing cfg) EmptyNames)
+        (infer absurd (contextToCtx Dhall.Context.empty) expr)
+
+-- | One-shot 'typeOfWithConfig' that also reports 'EvalStats'.
+--   Forces the result before reading counters, so the stats include infer.
+typeOfWithStats
+    :: EvalConfig
+    -> Expr s X
+    -> IO (Either (TypeError s X) (Expr Void X), EvalStats)
+typeOfWithStats cfg expr = do
+    t0 <- getMonotonicTimeNSec
+    let inferred = infer absurd (contextToCtx Dhall.Context.empty) expr
+    inferred' <- evaluate inferred
+    t1 <- getMonotonicTimeNSec
+    let quoted =
+            fmap
+                ( Dhall.Core.denote
+                    . Dhall.Core.renote
+                    . quoteWith (internSharing cfg) EmptyNames
+                )
+                inferred'
+    quoted' <- evaluate quoted
+    t2 <- getMonotonicTimeNSec
+    return
+        ( quoted'
+        , EvalStats { evalNanos = t1 - t0, quoteNanos = t2 - t1 }
+        )
 
 -- | The specific type error
 data TypeMessage s a

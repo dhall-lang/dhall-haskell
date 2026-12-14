@@ -24,6 +24,7 @@ import Dhall.Src              (Src (..))
 import Dhall.Syntax
 import {-# SOURCE #-} Dhall.Pretty.Internal (ChooseCharacterSet (..))
 
+import qualified Data.HashSet       as HashSet
 import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Sequence      as Sequence
 import qualified Data.Text          as Text
@@ -193,7 +194,7 @@ selector :: { E }
 
 selectorchain :: { E }
     : primitive                                             { $1 }
-    | selectorchain '.' anylabel                            { fieldE $1 $2 $3 }
+    | selectorchain '.' anylabelorsome                     { fieldE $1 $2 $3 }
     | selectorchain '.' '{' labels '}'                      { E (eFirst $1) $5 False (Project (eExpr $1) (Left $4)) }
     | selectorchain '.' '(' expression ')'                  { E (eFirst $1) $5 False (Project (eExpr $1) (Right (eExpr $4))) }
 
@@ -222,7 +223,7 @@ primitive :: { E }
     | TEMPORAL                                              { tokenE $1 (temporalOf $1) }
     | BUILTIN                                               { tokenE $1 (builtinOf $1) }
     | LABEL                                                 { tokenE $1 (Var (V (labelOf $1) 0)) }
-    | LABEL '@' NATURAL                                     { noteE (E $1 $3 False (Var (V (labelOf $1) (fromIntegral (naturalValue $3))))) }
+    | LABEL '@' NATURAL                                     {% indexedVarE $1 $3 }
     | text                                                  { $1 }
     | '{' recordbody '}'                                    {% recordE $1 $1 $2 $3 }
     | '{' ',' recordbody '}'                                {% recordE $1 $2 $3 $4 }
@@ -437,6 +438,25 @@ labelOf t = case tokKind t of
     TkSome        -> "Some"
     _             -> ""
 
+-- | Fixed symbols stay double literals or constructors. A quoted occurrence
+--   is still not a binder, and an index on one is not a variable.
+rejectFixed :: Tok -> P ()
+rejectFixed x
+    | labelOf x `HashSet.member` fixedSymbolIdentifiers =
+        failAt (tokStart x) "fixed symbols cannot be bound"
+    | otherwise =
+        returnP ()
+
+indexedVarE :: Tok -> Tok -> P E
+indexedVarE label index
+    | labelOf label `HashSet.member` fixedSymbolIdentifiers =
+        failAt (tokStart label) "Built-in identifiers cannot have a de Bruijn index"
+    | otherwise =
+        returnP
+            (noteE
+                (E label index False
+                    (Var (V (labelOf label) (fromIntegral (naturalValue index))))))
+
 charSet :: Tok -> CharacterSet
 charSet t = case tokKind t of
     TkLambda cs       -> cs
@@ -492,6 +512,7 @@ urlOf t = case tokKind t of
 
 lambdaE :: Tok -> Tok -> Tok -> Tok -> E -> Tok -> E -> P E
 lambdaE lambda open x colon a arrow b =
+    rejectFixed x `thenP_`
     requireSpace colon `thenP_`
     returnP (noteE (E lambda (eLast b) (eTrail b) (Lam cs binding (eExpr b))))
   where
@@ -507,6 +528,7 @@ lambdaE lambda open x colon a arrow b =
 
 forallE :: Tok -> Tok -> Tok -> E -> Tok -> E -> P E
 forallE forall_ x colon a arrow b =
+    rejectFixed x `thenP_`
     requireSpace colon `thenP_`
     returnP (noteE (E forall_ (eLast b) (eTrail b) (Pi cs (labelOf x) (eExpr a) (eExpr b))))
   where
@@ -521,6 +543,7 @@ ifE if_ a then_ b else_ c =
 
 letBindingE :: Tok -> Tok -> Maybe (Tok, E) -> Tok -> E -> P (Tok, Binding Src Import)
 letBindingE let_ x annotation equal value =
+    rejectFixed x `thenP_`
     requireSpace let_ `thenP_`
     maybe (returnP ()) (requireSpace . fst) annotation `thenP_`
     requireSpace (eLast value) `thenP_`

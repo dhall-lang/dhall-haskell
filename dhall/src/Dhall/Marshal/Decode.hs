@@ -1183,11 +1183,21 @@ functionWith
 functionWith inputNormalizer (Encoder {..}) (Decoder extractIn expectedIn) =
     Decoder extractOut expectedOut
   where
+    -- Decoder boundary. 'extractIn' matches 'Expr' constructors. A custom
+    -- normalizer is itself an Expr function, so this application stays on
+    -- that type. TODO: match the canonical graph once decoders do.
     normalizer_ = Just (getInputNormalizer inputNormalizer)
 
-    extractOut e = pure (\i -> case extractIn (Core.normalizeWith normalizer_ (App e (embed i))) of
-        Success o  -> o
-        Failure _e -> error "FromDhall: You cannot decode a function if it does not have the correct type" )
+    extractOut e = pure (\i ->
+        let applied = App e (embed i)
+        in case extractIn (Core.normalizeWith normalizer_ applied) of
+            Success o  -> o
+            Failure _ ->
+                case extractIn (Core.renote (Core.normalizeToExprLegacy applied)) of
+                    Success o  -> o
+                    Failure _e ->
+                        error "FromDhall: You cannot decode a function if it does not have the correct type"
+        )
 
     expectedOut = Pi mempty "_" declared <$> expectedIn
 

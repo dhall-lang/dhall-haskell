@@ -16,9 +16,11 @@ import Data.Void                        (Void)
 import Dhall.Src                        (Src)
 import System.FilePath                  (takeDirectory, takeFileName, (</>))
 import Test.Tasty                       (TestTree)
-import Test.Tasty.HUnit                 (assertBool, assertEqual, testCase)
+import Test.Tasty.HUnit                 (assertBool, assertEqual, assertFailure, testCase)
 
+import qualified Data.ByteString        as ByteString
 import qualified Data.Text              as Text
+import qualified Dhall.Core.DAG.CBOR    as DAGCBOR
 import qualified Dhall
 import qualified Dhall.Core             as Core
 import qualified Dhall.Import           as Import
@@ -39,6 +41,7 @@ getTests = return
         , testCase "Hash on successful right branch is ignored" hashOnRightIsIgnoredTest
         , testCase "Opportunistic fill normalizes unhashed Code" fillFromUnnormalizedImportTest
         , testCase "Matching fill returns the semantic-cache normal form" fillReturnsNormalizedTermTest
+        , testCase "semanticCacheRoundTrip" semanticCacheRoundTripTest
         ])
 
 -- | Isolate each test in a fresh semantic cache directory.
@@ -60,11 +63,11 @@ withTempCache action =
 semanticCacheFile :: FilePath -> Core.Expr s Void -> FilePath
 semanticCacheFile cacheDir expr =
     let hash = Import.hashExpression (Core.denote expr)
-    in  cacheDir </> "dhall" </> ("1220" <> show hash)
+    in  cacheDir </> Import.semanticCacheDirectory </> ("1220" <> show hash)
 
 clearSemanticCache :: FilePath -> IO ()
 clearSemanticCache cacheDir = do
-    let semanticCacheDir = cacheDir </> "dhall"
+    let semanticCacheDir = cacheDir </> Import.semanticCacheDirectory
     exists <- Directory.doesDirectoryExist semanticCacheDir
     when exists (Directory.removeDirectoryRecursive semanticCacheDir)
 
@@ -166,6 +169,14 @@ fillThenHitTest = withTempCache $ \cacheDir -> do
     cachedAfterFill <- Directory.doesFileExist cacheFile
     assertBool "matching fallback should write the semantic cache" cachedAfterFill
 
+    cachedBytes <- ByteString.readFile cacheFile
+    assertBool
+        "semantic cache bytes are DAG CBOR, not tree CBOR"
+        (ByteString.isInfixOf "Dhall-DAG" cachedBytes)
+    case DAGCBOR.decodeGraph cachedBytes :: Either String (Core.CoreGraph Void) of
+        Left err -> assertFailure err
+        Right _  -> pure ()
+
     step3 <- Dhall.inputExpr ("missing " <> hashCode <> " ? 50")
     assertNormalizedEqual
         "after fill, resolution should come from the semantic cache"
@@ -238,7 +249,7 @@ hashMismatchDoesNotFillTest = withTempCache $ \cacheDir -> do
         step2
 
     let wrongCacheFile =
-            cacheDir </> "dhall" </>
+            cacheDir </> Import.semanticCacheDirectory </>
             "122000000000000000000000000000000000000000000000000000000011111111"
 
     cachedWrongHash <- Directory.doesFileExist wrongCacheFile
@@ -323,6 +334,13 @@ fillFromUnnormalizedImportTest = withTempCache $ \cacheDir -> do
 -- anonymous @∀(_ : A) → B@ types instead of the named binders from the
 -- normalized lambda.
 fillReturnsNormalizedTermTest :: IO ()
+semanticCacheRoundTripTest :: IO ()
+semanticCacheRoundTripTest = withTempCache $ \_cacheDir -> do
+    let expr = Core.NaturalLit 1 :: Core.Expr Void Void
+    Import.writeExpressionToSemanticCache expr
+    decoded <- Import.decodeSemanticCache (Import.hashExpression expr)
+    assertEqual "decoded cache entry" (Just expr) decoded
+
 fillReturnsNormalizedTermTest = withTempCache $ \_cacheDir -> do
     let source =
             "let f : Natural → Natural = λ(n : Natural) → n in f"

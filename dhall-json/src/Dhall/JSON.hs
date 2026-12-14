@@ -413,7 +413,8 @@ Right "{\"foo\":1,\"bar\":\"ABC\"}"
 dhallToJSON
     :: Expr s Void
     -> Either CompileError Value
-dhallToJSON e0 = loop (Core.alphaNormalize (Core.normalize e0))
+-- TODO: read the canonical graph instead of materializing an 'Expr'.
+dhallToJSON e0 = loop (Core.renote (Core.alphaNormalize (Core.normalizeToExprLegacy e0)))
   where
     loop e = case e of
         Core.BoolLit a -> return (toJSON a)
@@ -718,7 +719,7 @@ defaultConversion = Conversion
 -}
 convertToHomogeneousMaps :: Conversion -> Expr s Void -> Expr s Void
 convertToHomogeneousMaps NoConversion e0 = e0
-convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
+convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.renote (Core.normalizeToExprLegacy e0))
   where
     loop e = case e of
         Core.Const a ->
@@ -809,30 +810,6 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
         Core.NaturalLit a ->
             Core.NaturalLit a
 
-        Core.NaturalFold ->
-            Core.NaturalFold
-
-        Core.NaturalBuild ->
-            Core.NaturalBuild
-
-        Core.NaturalIsZero ->
-            Core.NaturalIsZero
-
-        Core.NaturalEven ->
-            Core.NaturalEven
-
-        Core.NaturalOdd ->
-            Core.NaturalOdd
-
-        Core.NaturalToInteger ->
-            Core.NaturalToInteger
-
-        Core.NaturalShow ->
-            Core.NaturalShow
-
-        Core.NaturalSubtract ->
-            Core.NaturalSubtract
-
         Core.NaturalPlus a b ->
             Core.NaturalPlus a' b'
           where
@@ -851,26 +828,11 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
         Core.IntegerLit a ->
             Core.IntegerLit a
 
-        Core.IntegerClamp ->
-            Core.IntegerClamp
-
-        Core.IntegerNegate ->
-            Core.IntegerNegate
-
-        Core.IntegerShow ->
-            Core.IntegerShow
-
-        Core.IntegerToDouble ->
-            Core.IntegerToDouble
-
         Core.Double ->
             Core.Double
 
         Core.DoubleLit a ->
             Core.DoubleLit a
-
-        Core.DoubleShow ->
-            Core.DoubleShow
 
         Core.Text ->
             Core.Text
@@ -886,20 +848,11 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
             a' = loop a
             b' = loop b
 
-        Core.TextReplace ->
-            Core.TextReplace
-
-        Core.TextShow ->
-            Core.TextShow
-
         Core.Date ->
             Core.Date
 
         Core.DateLiteral d ->
             Core.DateLiteral d
-
-        Core.DateShow ->
-            Core.DateShow
 
         Core.Time ->
             Core.Time
@@ -907,17 +860,11 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
         Core.TimeLiteral hh mm ss frac p ->
             Core.TimeLiteral hh mm ss frac p
 
-        Core.TimeShow ->
-            Core.TimeShow
-
         Core.TimeZone ->
             Core.TimeZone
 
         Core.TimeZoneLiteral z ->
             Core.TimeZoneLiteral z
-
-        Core.TimeZoneShow ->
-            Core.TimeZoneShow
 
         Core.List ->
             Core.List
@@ -977,27 +924,6 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
           where
             a' = loop a
             b' = loop b
-
-        Core.ListBuild ->
-            Core.ListBuild
-
-        Core.ListFold ->
-            Core.ListFold
-
-        Core.ListLength ->
-            Core.ListLength
-
-        Core.ListHead ->
-            Core.ListHead
-
-        Core.ListLast ->
-            Core.ListLast
-
-        Core.ListIndexed ->
-            Core.ListIndexed
-
-        Core.ListReverse ->
-            Core.ListReverse
 
         Core.Optional ->
             Core.Optional

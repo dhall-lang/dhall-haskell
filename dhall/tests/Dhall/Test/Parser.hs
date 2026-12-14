@@ -5,7 +5,14 @@ module Dhall.Test.Parser where
 import Control.Applicative ((<|>))
 import Data.Text       (Text)
 import Data.Void       (Void)
-import Dhall.Core      (Binding (..), Expr (..), Import, Var (..))
+import Dhall.Core
+    ( Binding (..)
+    , Expr (..)
+    , FieldSelection (..)
+    , FunctionBinding (..)
+    , Import
+    , Var (..)
+    )
 import System.FilePath ((</>))
 import Test.Tasty      (TestTree)
 
@@ -13,6 +20,7 @@ import qualified Control.Monad        as Monad
 import qualified Data.Bifunctor       as Bifunctor
 import qualified Data.ByteString      as ByteString
 import qualified Data.ByteString.Lazy as ByteString.Lazy
+import qualified Data.HashSet         as HashSet
 import qualified Data.List            as List
 import qualified Data.Text            as Text
 import qualified Data.Text.Encoding   as Text.Encoding
@@ -85,6 +93,8 @@ internalTests =
     Tasty.testGroup "internal"
         [ notesInLetInLet
         , errorLocationTests
+        , binderCategoryMatrix
+        , predefinedNamesParseAsVariables
         ]
 
 errorLocationTests :: TestTree
@@ -375,6 +385,102 @@ notesInLetInLet =
         let msg = "Unexpected parse result"
 
         Tasty.HUnit.assertEqual msg expected (simplifyNotes expression)
+
+predefinedNamesParseAsVariables :: TestTree
+predefinedNamesParseAsVariables =
+    Tasty.testGroup "predefinedNames"
+        [ Tasty.HUnit.testCase "Natural/fold is a variable" $
+            assertVar "Natural/fold" (V "Natural/fold" 0)
+        , Tasty.HUnit.testCase "an indexed predefined name is a variable" $
+            assertVar "Natural/isZero@1" (V "Natural/isZero" 1)
+        , Tasty.HUnit.testCase "Some field" $ do
+            expression <- Core.throws (Parser.exprFromText mempty "{ Some = 1 }.Some")
+            case Core.denote expression of
+                Field (RecordLit _) (FieldSelection _ "Some" _) -> pure ()
+                other -> Tasty.HUnit.assertFailure (Text.unpack (Core.pretty other))
+        , Tasty.HUnit.testCase "shadowed Natural/isZero" $ do
+            expression <-
+                Core.throws
+                    (Parser.exprFromText
+                        mempty
+                        "\\(Natural/isZero : Natural -> Bool) -> Natural/isZero 0"
+                    )
+            case Core.denote expression of
+                Lam _ (FunctionBinding _ "Natural/isZero" _ _ _) (App (Var (V "Natural/isZero" 0)) _) ->
+                    pure ()
+                other ->
+                    Tasty.HUnit.assertFailure (Text.unpack (Core.pretty other))
+        ]
+  where
+    assertVar code expected = do
+        expression <- Core.throws (Parser.exprFromText mempty code)
+        case Core.denote expression of
+            Var actual | actual == expected -> pure ()
+            other -> Tasty.HUnit.assertFailure (Text.unpack (Core.pretty other))
+
+binderCategoryMatrix :: TestTree
+binderCategoryMatrix =
+    Tasty.testGroup
+        "binder category matrix"
+        [ Tasty.testGroup "keywords"
+            [ Tasty.HUnit.testCase "quoted keyword binders parse" $
+                mapM_ assertParses quotedKeywordPrograms
+            , Tasty.HUnit.testCase "unquoted keyword binders fail" $
+                mapM_ assertFails unquotedKeywordPrograms
+            ]
+        , Tasty.testGroup "fixed symbols"
+            [ Tasty.HUnit.testCase "unquoted fixed symbols fail" $
+                mapM_ assertFails unquotedFixedSymbolPrograms
+            , Tasty.HUnit.testCase "quoted fixed symbols fail" $
+                mapM_ assertFails quotedFixedSymbolPrograms
+            ]
+        , Tasty.HUnit.testCase "function names bind quoted and unquoted" $
+            mapM_ assertParses
+                [ "let Natural/isZero = 1 in Natural/isZero"
+                , "let `Natural/isZero` = 1 in `Natural/isZero`"
+                ]
+        ]
+  where
+    keywords =
+        [ "if"
+        , "then"
+        , "else"
+        , "let"
+        , "in"
+        , "using"
+        , "missing"
+        , "as"
+        , "merge"
+        , "Some"
+        , "toMap"
+        , "assert"
+        , "forall"
+        , "with"
+        ]
+
+    fixedSymbols = HashSet.toList Core.fixedSymbolIdentifiers
+
+    quotedKeywordPrograms =
+        fmap (\k -> "let `" <> k <> "` = 1 in `" <> k <> "`") keywords
+
+    unquotedKeywordPrograms =
+        fmap (\k -> "let " <> k <> " = 1 in " <> k) keywords
+
+    quotedFixedSymbolPrograms =
+        fmap (\s -> "let `" <> s <> "` = 1 in `" <> s <> "`") fixedSymbols
+
+    unquotedFixedSymbolPrograms =
+        fmap (\s -> "let " <> s <> " = 1 in " <> s) fixedSymbols
+
+    assertParses code =
+        case Parser.exprFromText mempty code of
+            Left err -> Tasty.HUnit.assertFailure ("Unexpected parse failure: " <> show err)
+            Right _  -> pure ()
+
+    assertFails code =
+        case Parser.exprFromText mempty code of
+            Left _  -> pure ()
+            Right _ -> Tasty.HUnit.assertFailure "Unexpected successful parse"
 
 shouldParse :: Text -> TestTree
 shouldParse path = do

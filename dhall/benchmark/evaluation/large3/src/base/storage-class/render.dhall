@@ -1,6 +1,6 @@
 let Kubernetes/List = ../../util/kubernetes-list.dhall
 
-let Kubernetes/TypesUnion = ../../../../k8s/dhall-kubernetes/1.17/typesUnion.dhall
+let Kubernetes/TypesUnion = ../../../../k8s/frozen/1.17/typesUnion.dhall
 
 let Kubernetes/StorageClass =
       ../../../../k8s/dhall-kubernetes/1.17/schemas/io.k8s.api.storage.v1.StorageClass.dhall

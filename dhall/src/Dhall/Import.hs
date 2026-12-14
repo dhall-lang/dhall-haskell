@@ -113,11 +113,20 @@ module Dhall.Import (
     , loadWithShared
     , loadCollectingShared
     , normalizeLoaded
+    , normalizeLoadedToGraph
+    , normalizeLoadedForHash
+    , presentLoaded
+    , canonicalLoaded
+    , textOfLoaded
     , normalizeLoadedCapped
     , localToPath
     , hashExpression
+    , hashExpressionGraph
     , hashExpressionToCode
+    , hashCanonicalToCode
     , writeExpressionToSemanticCache
+    , writeGraphToSemanticCache
+    , semanticCacheDirectory
     , assertNoImports
     , Manager
     , defaultNewManager
@@ -255,15 +264,14 @@ import Dhall.Parser
     )
 import Dhall.Util        (LogPhase (..))
 import Lens.Micro        (Lens', set, toListOf)
+import qualified Dhall.Bounded                           as Bounded
+import qualified Prettyprinter                           as Pretty
 import Lens.Micro.Extras (view)
 
-import qualified Codec.CBOR.Write                            as Write
-import qualified Codec.Serialise
 import qualified Control.Exception                           as Exception
 import qualified Control.Monad.State.Strict                  as State
 import qualified Control.Monad.Trans.Maybe                   as Maybe
 import qualified Data.ByteString
-import qualified Data.ByteString.Lazy
 import qualified Data.IntMap.Lazy                            as LazyIntMap
 import qualified Data.List.NonEmpty                          as NonEmpty
 import qualified Data.Map                                     as Map
@@ -271,10 +279,12 @@ import qualified Data.Maybe                                  as Maybe
 import qualified Data.Text                                   as Text
 import qualified Data.Text.Encoding                          as Encoding
 import qualified Data.Text.IO
-import qualified Dhall.Binary
 import qualified Dhall.Context
 import qualified Dhall.Core                                  as Core
 import qualified Dhall.Crypto
+import qualified Dhall.Core.DAG                              as DAG
+import qualified Dhall.Core.DAG.CBOR                         as DAGCBOR
+import qualified Dhall.Core.NormalForm                      as NormalForm
 import qualified Dhall.Eval                                  as Eval
 import qualified Dhall.Map
 import qualified Dhall.Parser
@@ -287,7 +297,6 @@ import qualified System.Directory                            as Directory
 import qualified System.Environment
 import qualified System.FilePath                             as FilePath
 import qualified System.Info
-
 {- $setup
 
     >>> import Dhall.Syntax
@@ -531,10 +540,9 @@ decodeSemanticCache hash = do
         Nothing ->
             Nothing
         Just bytes ->
-            case Dhall.Binary.decodeExpression
-                    (Data.ByteString.Lazy.fromStrict bytes) of
+            case DAGCBOR.decodeGraph bytes of
                 Left _ -> Nothing
-                Right expr -> Just expr
+                Right decoded -> Just (DAG.toSharedExpr decoded)
 
 -- | Resolve imports relative to a directory, collecting every import error.
 --
@@ -758,7 +766,7 @@ rejectRemoteImport _ =
 
 -- | Load an import, resulting in a fully resolved, type-checked expression.
 --   Unhashed Code imports may still be unnormalized ('TypecheckedOnly');
---   hashed Code imports are beta-normal ('AlreadyNormalized').
+--   hashed Code imports are in the beta-normal form ('AlreadyNormalized').
 --   @loadImport@ handles the \"hot\" cache in @Status@ and defers to
 --   @loadImportWithSemanticCache@ for imports that aren't in the @Status@
 --   cache already.
@@ -913,8 +921,7 @@ replaceImportBody ref body = do
 retwin :: Expr s a -> Expr s ImportRef
 retwin = unsafeCoerce
 
--- | Force an import result to a normal form when a later path requires one
---   (for example, semantic integrity checks for Code imports).
+-- | Force an import result to a normal form; used in code paths when NF is required.
 ensureNormalized :: Chained -> ImportSemantics -> StateT Status IO ImportSemantics
 ensureNormalized _ importSemantics@ImportSemantics
     { importNormalizationStatus = AlreadyNormalized } =
@@ -965,11 +972,11 @@ loadImportWithSemanticCache
             if semanticHash == actualHash
                 then do
                     logWhen _logImport LogImport ("Semantic cache hit: " <> prettyChained import_)
-                    let bytesLazy = Data.ByteString.Lazy.fromStrict bytesStrict
-
-                    importSemantics <- case Dhall.Binary.decodeExpression bytesLazy of
-                        Left  err -> throwMissingImport (Imported _stack err)
-                        Right e   -> return e
+                    importSemantics <- case DAGCBOR.decodeGraph bytesStrict of
+                        Left err ->
+                            throwMissingImport (Imported _stack (Exception.ErrorCall err))
+                        Right g ->
+                            return (DAG.toSharedExpr g)
 
                     return
                         ( LoadOk ImportSemantics
@@ -1010,7 +1017,7 @@ loadImportWithSemanticCache
                         else return (LoadOk sem0')
         finishHashed importSemantics = do
             Status{ _reportWarning } <- State.get
-            let bytes = encodeExpression (Core.alphaNormalize importSemantics)
+            let bytes = encodedAlphaGraph importSemantics
 
             let actualHash = Dhall.Crypto.sha256Hash bytes
 
@@ -1047,19 +1054,25 @@ fetchFromSemanticCache
     => (Text -> IO ()) -> Dhall.Crypto.SHA256Digest
     -> m (Maybe Data.ByteString.ByteString)
 fetchFromSemanticCache report expectedHash = Maybe.runMaybeT $ do
-    cacheFile <- getCacheFile report "dhall" expectedHash
+    cacheFile <- getCacheFile report semanticCacheDirectory expectedHash
     True <- liftIO (Directory.doesFileExist cacheFile)
     liftIO (Data.ByteString.readFile cacheFile)
 
 -- | Ensure that the given expression is present in the semantic cache. The
 --   given expression should be alpha-beta-normal.
 writeExpressionToSemanticCache :: Expr Void Void -> IO ()
-writeExpressionToSemanticCache expression =
+writeExpressionToSemanticCache =
+    writeGraphToSemanticCache . NormalForm.CanonicalGraph . DAG.fromExpr
+
+-- | Write a canonical graph to the semantic cache. The file bytes are the
+--   DAG CBOR, and the file name is their SHA-256.
+writeGraphToSemanticCache :: NormalForm.CanonicalGraph Void -> IO ()
+writeGraphToSemanticCache (NormalForm.CanonicalGraph canonical) =
     -- Defaulting to not displaying the warning is for backwards compatibility
     -- with the old behavior
     State.evalStateT (writeToSemanticCache (\message -> Data.Text.IO.hPutStrLn stderr message) hash bytes) CacheWarned
   where
-    bytes = encodeExpression expression
+    bytes = DAGCBOR.encodeGraph canonical
 
     hash = Dhall.Crypto.sha256Hash bytes
 
@@ -1070,7 +1083,7 @@ writeToSemanticCache
     -> m ()
 writeToSemanticCache report hash bytes = do
     _ <- Maybe.runMaybeT $ do
-        cacheFile <- getCacheFile report "dhall" hash
+        cacheFile <- getCacheFile report semanticCacheDirectory hash
         liftIO (AtomicWrite.Binary.atomicWriteFile cacheFile bytes)
     return ()
 
@@ -1356,7 +1369,7 @@ writeCurrentImportType semisemanticHash = do
             case Dhall.Map.lookup (NonEmpty.head _stack) _importTypes of
                 Just typ ->
                     SemisemanticCachedType
-                        (encodeExpression (Core.denote typ :: Expr Void Void))
+                        (encodedGraph (Core.denote typ :: Expr Void Void))
                 Nothing ->
                     SemisemanticWellTyped
     zoom cacheWarning
@@ -1364,11 +1377,11 @@ writeCurrentImportType semisemanticHash = do
 
 decodeCachedType :: Data.ByteString.ByteString -> Maybe (Expr Src Void)
 decodeCachedType bytesStrict =
-    case Dhall.Binary.decodeExpression (Data.ByteString.Lazy.fromStrict bytesStrict) of
+    case DAGCBOR.decodeGraph bytesStrict of
         Left _ ->
             Nothing
-        Right expr ->
-            Just (Core.renote expr)
+        Right decoded ->
+            Just (Core.renote (DAG.toSharedExpr decoded))
 
 -- | Type-check this file from the types of its children and store the result.
 --
@@ -1416,9 +1429,8 @@ cachedImportType chained ImportSemantics { importSemantics = sem } = do
 -- 'TypecheckedOnly'. A tag-1 hit infers the type from the children and
 -- rewrites the entry as tag 3 when that type is available.
 --
--- Those entries live under @dhall-haskell-v2/@, not the older
--- @dhall-haskell/@ directory, because the keys and stored values are not
--- compatible with the previous cache format.
+-- Those entries live under @dhall-haskell-v3/@. The v2 directory stored
+-- tree CBOR and must not be read as a DAG payload.
 loadImportWithSemisemanticCache
   :: Chained -> StateT Status IO LoadResult
 loadImportWithSemisemanticCache
@@ -1585,6 +1597,7 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
 
 -- `as Location` imports aren't cached since they are well-typed and normal by
 -- construction
+-- todo: code duplication after "let edgeHash"
 loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importType) Location)) = do
     let locationType = Union $ Dhall.Map.fromList
             [ ("Environment", Just Text)
@@ -1606,7 +1619,7 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
                 App (Field locationType $ Core.makeFieldSelection "Environment")
                   (TextLit (Chunks [] (Core.pretty env)))
 
-    let edgeHash = Dhall.Crypto.sha256Hash (encodeExpression importSemantics)
+    let edgeHash = Dhall.Crypto.sha256Hash (encodedGraph importSemantics)
 
     zoom merkleHashCache (State.modify' (Dhall.Map.insert import_ edgeHash))
 
@@ -1621,7 +1634,7 @@ data SemisemanticPayload
     = SemisemanticWellTyped
     -- ^ Tag 1.  The file type-checks, and the type is not in the entry.
     | SemisemanticCachedType Data.ByteString.ByteString
-    -- ^ Tag 3.  CBOR of the denoted inferred type.  Tag 1 entries still decode.
+    -- ^ Tag 3.  DAG CBOR of the denoted inferred type.  Tag 1 entries still decode.
 
 semisemanticTypedTag :: Data.ByteString.ByteString
 semisemanticTypedTag = Data.ByteString.singleton 1
@@ -1651,12 +1664,11 @@ decodeSemisemanticPayload bytes =
 -- | Directory under @$XDG_CACHE_HOME@ (usually @~/.cache@) for Code imports
 -- without integrity checks.
 --
--- The older semisemantic cache used @dhall-haskell/@ and stored a full normal
--- form keyed by a hash of the fully resolved expression. This folder uses a
--- different key and a different payload, so the files must not be mixed. The
--- @-v2@ suffix is only a directory name to keep the two layouts apart.
+-- The older semisemantic cache used @dhall-haskell/@ and then
+-- @dhall-haskell-v2/@. v2 stored tree CBOR of the inferred type. This
+-- directory stores DAG CBOR, so the files must not be mixed.
 semisemanticCacheDirectory :: FilePath
-semisemanticCacheDirectory = "dhall-haskell-v2"
+semisemanticCacheDirectory = "dhall-haskell-v3"
 
 -- | Edge hash of a child import for building a parent's merkle key.
 --
@@ -1789,7 +1801,7 @@ writeToSemisemanticCache report semisemanticHash payload = do
             )
     return ()
 
--- | Fetch source code directly from disk/network
+-- | Fetch content directly from disk/network as Text.
 fetchFresh :: ImportType -> StateT Status IO Text
 fetchFresh (Local prefix file) = do
     Status { _stack, _getHomeDirectory } <- State.get
@@ -2398,7 +2410,7 @@ In any expression `p ? q` the opportunistic caching rule says:
                                             (Core.denote (unsafeCoerce inlined :: Expr Src Void)))
                                     )
 
-                            let bytes = encodeExpression (Core.alphaNormalize normalized)
+                            let bytes = encodedAlphaGraph normalized
 
                             let actualHash = Dhall.Crypto.sha256Hash bytes
 
@@ -2623,44 +2635,72 @@ rebuildShared template sharedChildren =
             [] ->
                 error "rebuildShared: shared expression shape does not match"
 
--- | Evaluate a twin from 'loadWithShared'.
+-- | Materialize the canonical graph of a loaded import as an expression.
 --
---   Each cached import is one thunk.  Forcing the result forces an import
---   only when the result uses it, and a later use shares that thunk.  This
---   does not consult 'Status''s custom normalizer: callers that set one
---   should normalize the inlined expression instead.  An ill-kinded starting
---   context is ignored; type-checking reports that error.
+--   Prefer 'canonicalLoaded' or 'presentLoaded' when the caller can keep
+--   the graph.
 normalizeLoaded :: Status -> Expr s ImportRef -> Expr t Void
 normalizeLoaded status expression =
-    Core.renote (dropImportRefs (quoteShared status expression))
+    Core.renote (NormalForm.exprFromCanonical (canonicalLoaded status expression))
 
--- | 'normalizeLoaded', or the same evaluation with quoting stopped after
---   @budget@ bytes.  'Nothing' quotes the whole normal form and the 'Bool' is
---   'False'.
+-- | Printed normal form of a shared import. Alpha-normalization, when
+-- requested, is applied to the canonical graph before common-subexpression
+-- elimination. The result is a compact expression, not the expanded normal
+-- form.
+presentLoaded :: Status -> Bool -> Expr s ImportRef -> Expr t Void
+presentLoaded status useAlpha expression =
+    Core.renote (NormalForm.presentationExpr canonical)
+  where
+    raw = canonicalLoaded status expression
+    canonical =
+        if useAlpha
+        then NormalForm.alphaCanonical raw
+        else raw
+
+-- | Canonical graph of a resolved import twin. The 'ImportRef' tag is gone.
+canonicalLoaded
+    :: Status -> Expr s ImportRef -> NormalForm.CanonicalGraph Void
+canonicalLoaded status expression =
+    unsafeCoerce (normalizeLoadedToGraph status expression)
+
+-- | Text at the root of the canonical graph. Presentation lets are not
+-- unwrapped: a text value is a text literal, not a let.
+textOfLoaded :: Status -> Expr s ImportRef -> Maybe Text
+textOfLoaded status expression =
+    case DAG.lookupNode canonical (DAG.rootId canonical) of
+        DAG.CTextLit [] text -> Just text
+        _                    -> Nothing
+  where
+    NormalForm.CanonicalGraph canonical = canonicalLoaded status expression
+
+-- | Canonical graph for a shared import twin. Does not rebuild an 'Expr'.
+normalizeLoadedToGraph
+    :: Status -> Expr s ImportRef -> NormalForm.CanonicalGraph ImportRef
+normalizeLoadedToGraph status expression =
+    NormalForm.CanonicalGraph
+        (Eval.quoteToGraph
+            (Eval.envNames env)
+            (Eval.eval env (Core.denote expression)))
+  where
+    env = sharedEnvironment status
+
+-- | Presentation of a shared import.  The 'Bool' is 'True' when the default
+--   rendering exceeds the budget.  'Nothing' does not apply a budget.
 normalizeLoadedCapped
     :: Maybe Int
     -> Status
     -> Expr s ImportRef
     -> (Expr t Void, Bool)
 normalizeLoadedCapped Nothing status expression =
-    (normalizeLoaded status expression, False)
+    (presentLoaded status False expression, False)
 normalizeLoadedCapped (Just nbytes) status expression =
-    (Core.renote (dropImportRefs quoted), cut)
+    (presented, exceeds)
   where
-    env = sharedEnvironment status
-    (quoted, cut) =
-        Eval.quoteBounded
-            nbytes
-            (Eval.envNames env)
-            (Eval.eval env (Core.denote expression))
-
-quoteShared :: Status -> Expr s ImportRef -> Expr Void ImportRef
-quoteShared status expression =
-    Eval.quote
-        (Eval.envNames env)
-        (Eval.eval env (Core.denote expression))
-  where
-    env = sharedEnvironment status
+    presented = presentLoaded status False expression
+    exceeds =
+        case Bounded.prettyBounded nbytes (Pretty.pretty presented) of
+            Bounded.Truncated _ -> True
+            Bounded.Complete _ -> False
 
 -- | Every 'ImportRef' resolves, so quoting leaves no 'Embed' to coerce away.
 dropImportRefs :: Expr s ImportRef -> Expr s Void
@@ -2676,11 +2716,11 @@ sharedEnvironment Status { _startingContext, _importBodies } = env
   where
     env = case startingTypingContext _startingContext of
         Left _ ->
-            Eval.Imports resolve
+            Eval.imports resolve
         Right _ ->
             foldl
-                (\base (name, _) -> Eval.Skip base name)
-                (Eval.Imports resolve)
+                (\base (name, _) -> Eval.skip base name)
+                (Eval.imports resolve)
                 (reverse (Dhall.Context.toList _startingContext))
 
     bodies =
@@ -2765,7 +2805,12 @@ loadRelativeToTypecheckAndNormalize parentDirectory mode expression = do
     inferred <-
         State.evalStateT (typecheckLoaded expression resolved) status'
     normalized <-
-        Exception.evaluate (normalizeLoaded status' shared :: Expr Src Void)
+        Exception.evaluate
+            ( Core.renote
+                ( NormalForm.exprFromCanonical
+                    ( canonicalLoaded status' shared )
+                ) :: Expr Src Void
+            )
     pure (normalized, inferred)
 
 -- | See 'loadRelativeTo'.
@@ -2779,25 +2824,31 @@ loadWithStatus status semanticCacheMode expression =
         (loadWith expression)
         status { _semanticCacheMode = semanticCacheMode }
 
-encodeExpression :: Expr Void Void -> Data.ByteString.ByteString
-encodeExpression expression = bytesStrict
-  where
-    intermediateExpression :: Expr Void Import
-    intermediateExpression = fmap absurd expression
+-- | Directory for DAG-CBOR semantic cache files. Distinct from the old
+--   tree-CBOR directory so the two encodings are never mixed.
+semanticCacheDirectory :: FilePath
+semanticCacheDirectory = "dhall-dag-v1"
 
-    encoding = Codec.Serialise.encode intermediateExpression
+-- | DAG CBOR of an expression that is already α-normal.
+encodedGraph :: Expr Void Void -> Data.ByteString.ByteString
+encodedGraph = DAGCBOR.encodeGraph . DAG.fromExpr
 
-    bytesStrict = Write.toStrictByteString encoding
+-- | DAG CBOR of the α-normal form. β-normalization is the caller's job.
+encodedAlphaGraph :: Expr Void Void -> Data.ByteString.ByteString
+encodedAlphaGraph =
+    DAGCBOR.encodeGraph . DAG.alphaNormalizeGraph . DAG.fromExpr
 
--- | Hash a fully resolved, αβ-normal expression
+-- | Hash a fully resolved, αβ-normal expression.
 --
--- The argument must already be β-normalized and α-normalized.  The semantic
--- integrity check is defined as the SHA-256 of the binary encoding of that
--- αβ-normal form.  Hashing a typechecked-but-unreduced tree (for example the
--- result of 'load' of an unhashed @Code@ import) produces a value that is
--- __not__ a valid integrity hash.
+-- The argument must already be β-normalized and α-normalized. The integrity
+-- check is the SHA-256 of the canonical DAG CBOR of that form. Hashing a
+-- typechecked-but-unreduced tree is not a valid integrity hash.
 hashExpression :: Expr Void Void -> Dhall.Crypto.SHA256Digest
-hashExpression = Dhall.Crypto.sha256Hash . encodeExpression
+hashExpression = Dhall.Crypto.sha256Hash . encodedGraph
+
+-- | Same integrity hash as 'hashExpression', from a canonical graph.
+hashExpressionGraph :: Core.CoreGraph Void -> Dhall.Crypto.SHA256Digest
+hashExpressionGraph = DAGCBOR.hashGraph
 
 {-| Convenience utility to hash a fully resolved, αβ-normal expression and
     return the base-16 encoded hash with the @sha256:@ prefix
@@ -2808,8 +2859,13 @@ hashExpression = Dhall.Crypto.sha256Hash . encodeExpression
     As with 'hashExpression', the argument must already be αβ-normal.
 -}
 hashExpressionToCode :: Expr Void Void -> Text
-hashExpressionToCode expr =
-    "sha256:" <> Text.pack (show (hashExpression expr))
+hashExpressionToCode =
+    hashCanonicalToCode . NormalForm.CanonicalGraph . DAG.fromExpr
+
+-- | 'hashExpressionToCode' for a canonical graph.
+hashCanonicalToCode :: NormalForm.CanonicalGraph Void -> Text
+hashCanonicalToCode (NormalForm.CanonicalGraph canonical) =
+    "sha256:" <> Text.pack (show (DAGCBOR.hashGraph canonical))
 
 -- | When an expression is only a code import, return that import.
 singleCodeImport :: Expr Src Import -> Maybe Import
@@ -2835,24 +2891,40 @@ alphaBetaNormalForIntegrityHash
     -> Maybe (Core.ReifiedNormalizer Void)
     -> Import
     -> ImportSemantics
-    -> IO (Expr Void Void)
+    -> IO (NormalForm.CanonicalGraph Void)
 alphaBetaNormalForIntegrityHash _ _ _ ImportSemantics
     { importSemantics
     , importNormalizationStatus = AlreadyNormalized
     } =
-        pure (Core.alphaNormalize importSemantics)
+        pure (NormalForm.CanonicalGraph (DAG.alphaNormalizeGraph (DAG.fromExpr importSemantics)))
 alphaBetaNormalForIntegrityHash status Nothing import_ ImportSemantics { importSemantics } = do
     body <- lookupSharedBody status import_
     case body of
         Just twin ->
-            Exception.evaluate
-                (Core.alphaNormalize (normalizeLoaded status twin))
+            Exception.evaluate (normalizeLoadedForHash status twin)
         Nothing ->
             Exception.evaluate
-                (Core.alphaNormalize (Core.normalize importSemantics))
+                (NormalForm.alphaCanonical (NormalForm.normalizeToGraph importSemantics))
 alphaBetaNormalForIntegrityHash _ customNormalizer _ ImportSemantics { importSemantics } =
     Exception.evaluate
-        (Core.alphaNormalize (Core.normalizeWith customNormalizer importSemantics))
+        ( NormalForm.CanonicalGraph
+            ( DAG.alphaNormalizeGraph
+                ( DAG.fromExpr
+                    ( Core.denote
+                        ( Core.normalizeWith customNormalizer importSemantics )
+                    )
+                )
+            )
+        )
+
+-- | αβ-normal canonical graph of a shared import twin.
+--
+-- The embed parameter is 'Void' because a resolved twin has no imports left.
+-- 'ImportRef' is only a type tag at that point.
+normalizeLoadedForHash
+    :: Status -> Expr s ImportRef -> NormalForm.CanonicalGraph Void
+normalizeLoadedForHash status expression =
+    NormalForm.alphaCanonical (unsafeCoerce (normalizeLoadedToGraph status expression))
 
 -- | The twin body of an import loaded with 'loadWithShared'.
 lookupSharedBody :: Status -> Import -> IO (Maybe (Expr Src ImportRef))

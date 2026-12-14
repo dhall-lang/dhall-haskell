@@ -294,12 +294,12 @@ typeOf src = do
       when (Dhall._logTypecheck (envLogFlags env)) $
         Util.printLog Util.LogTypecheck "Typechecking REPL input"
 
-      (exprType, quoteCut) <-
+      exprType <-
         case Dhall.typeWithContextBounded nbytes (envContext env) loaded of
           Left  e -> liftIO (wrap (throwIO e))
-          Right a -> return a
+          Right (a, _) -> return a
 
-      outputBounded nbytes quoteCut exprType
+      outputBounded nbytes exprType
 
 
 normalize
@@ -322,15 +322,11 @@ normalizeForOutput e = do
   when (Dhall._logNF (envLogFlags env)) $
       Util.printLog Util.LogNF "Normalizing REPL input"
 
-  case replMaxOutputSize (replLimits env) of
-    Nothing ->
-      return (Dhall.normalizeWithContext (envContext env) e)
-
-    Just nbytes -> do
-      let (normalized, _cut) =
-              Dhall.normalizeWithContextBounded nbytes (envContext env) e
-
-      return normalized
+  -- The printed form is the CSE presentation. A byte budget is applied
+  -- when the text is rendered, not by stopping the quote early.
+  let (presented, _) =
+          Dhall.normalizeWithContextBounded maxBound (envContext env) e
+  return presented
 
 
 typeCheck
@@ -801,12 +797,12 @@ outputWithoutSpacing expr = do
       renderExpr characterSet outputHandle expr
 
     Just nbytes ->
-      outputBounded nbytes False expr
+      outputBounded nbytes expr
 
 outputBounded
   :: (Pretty.Pretty a, MonadIO m, MonadState Env m)
-  => Int -> Bool -> Dhall.Expr Src a -> m ()
-outputBounded nbytes quoteCut expr = do
+  => Int -> Dhall.Expr Src a -> m ()
+outputBounded nbytes expr = do
   Env { characterSet, outputHandle } <- get
 
   let doc = Dhall.Pretty.prettyCharacterSet characterSet expr
@@ -817,12 +813,7 @@ outputBounded nbytes quoteCut expr = do
       writeOutputHandle "Error: output exceeded --max-output-size\n"
 
     Complete _ ->
-      if quoteCut
-        then do
-            renderExpr characterSet outputHandle expr
-            writeOutputHandle "Error: output exceeded --max-output-size\n"
-        else
-            renderExpr characterSet outputHandle expr
+      renderExpr characterSet outputHandle expr
 
 renderExpr
   :: (Pretty.Pretty a, MonadIO m)

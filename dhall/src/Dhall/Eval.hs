@@ -43,10 +43,20 @@
 module Dhall.Eval (
     judgmentallyEqual
   , normalize
+  , normalizeWithConfig
+  , normalizeWithStats
+  , normalizeGraph
+  , normalizeGraphWith
+  , normalizeGraphWithConfig
   , alphaNormalize
   , eval
   , quote
+  , quoteInRun
+  , quoteWith
+  , quoteToGraph
+  , quoteGraph
   , quoteBounded
+  , quoteExpr
   , envNames
   , countNames
   , conv
@@ -54,21 +64,60 @@ module Dhall.Eval (
   , Closure(..)
   , Names(..)
   , Environment(..)
-  , Val(..)
+  , skip
+  , extend
+  , imports
+  , Val
+  , pattern VConst, pattern VVar, pattern VPrimVar, pattern VApp
+  , pattern VLam, pattern VHLam, pattern VPi, pattern VHPi, pattern VPiND
+  , pattern VBool, pattern VBoolLit, pattern VBoolAnd, pattern VBoolOr
+  , pattern VBoolEQ, pattern VBoolNE, pattern VBoolIf
+  , pattern VBytes, pattern VBytesLit
+  , pattern VNatural, pattern VNaturalLit, pattern VNaturalFold
+  , pattern VNaturalBuild, pattern VNaturalIsZero, pattern VNaturalEven
+  , pattern VNaturalOdd, pattern VNaturalToInteger, pattern VNaturalShow
+  , pattern VNaturalSubtract, pattern VNaturalPlus, pattern VNaturalTimes
+  , pattern VInteger, pattern VIntegerLit, pattern VIntegerClamp
+  , pattern VIntegerNegate, pattern VIntegerShow, pattern VIntegerToDouble
+  , pattern VDouble, pattern VDoubleLit, pattern VDoubleShow
+  , pattern VText, pattern VTextLit, pattern VTextAppend, pattern VTextShow
+  , pattern VTextReplace
+  , pattern VDate, pattern VDateLiteral, pattern VDateShow
+  , pattern VTime, pattern VTimeLiteral, pattern VTimeShow
+  , pattern VTimeZone, pattern VTimeZoneLiteral, pattern VTimeZoneShow
+  , pattern VList, pattern VListLit, pattern VListAppend, pattern VListBuild
+  , pattern VListFold, pattern VListLength, pattern VListHead, pattern VListLast
+  , pattern VListIndexed, pattern VListReverse
+  , pattern VOptional, pattern VSome, pattern VNone
+  , pattern VRecord, pattern VRecordLit, pattern VUnion
+  , pattern VCombine, pattern VCombineTypes, pattern VPrefer, pattern VMerge
+  , pattern VToMap, pattern VShowConstructor, pattern VField, pattern VInject
+  , pattern VProject, pattern VAssert, pattern VEquivalent, pattern VWith
+  , pattern VEmbed, pattern VPrim
   , (~>)
+  , unboundBuiltinTypes
+  , EvalConfig(..), EvalStats(..)
+  , defaultEvalConfig
   , textShow
   , dateShow
   , timeShow
   , timezoneShow
   ) where
 
-import Data.Bifunctor     (first)
+import Control.Monad         (foldM)
+import Control.Monad.ST      (ST, runST)
+import Control.Monad.ST.Unsafe (unsafeIOToST)
+import Data.Hashable         (Hashable (..))
+import Data.STRef            (STRef, modifySTRef', newSTRef, readSTRef)
+import System.Mem.StableName (StableName, hashStableName, makeStableName)
+import GHC.Clock          (getMonotonicTimeNSec)
 import Data.ByteString    (ByteString)
 import Data.Foldable      (foldr', toList)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Sequence      (Seq, ViewL (..), ViewR (..))
 import Data.Text          (Text)
 import Data.Time          (Day, TimeZone)
+import Data.Traversable   (for)
 import Data.Void          (Void)
 import Data.Word          (Word8)
 import Dhall.Map          (Map)
@@ -91,11 +140,19 @@ import Dhall.Syntax
     )
 
 import qualified Data.Char
+import qualified Data.HashMap.Strict as HashMap
 import qualified Data.Sequence as Sequence
 import qualified Data.Set
 import qualified Data.Text     as Text
 import qualified Data.Time     as Time
 import qualified Dhall.Map     as Map
+import Dhall.Eval.Run
+    ( EvalConfig (..)
+    , EvalStats (..)
+    , defaultEvalConfig
+    )
+
+import qualified Dhall.Core.DAG as DAG
 import qualified Dhall.Set
 import qualified Dhall.Syntax  as Syntax
 import qualified Control.Monad.Trans.State.Strict as State
@@ -113,21 +170,31 @@ data Environment a
     | Extend !(Environment a) {-# UNPACK #-} !Text (Val a)
 
 instance (Show a, Show (Val a -> Val a)) => Show (Environment a) where
-    showsPrec _ Empty = showString "Empty"
+    showsPrec _ Empty =
+        showString "Empty"
     showsPrec d (Imports _) =
         showParen (d > 10) (showString "Imports _")
     showsPrec d (Skip env x) =
-        showParen (d > 10)
-            (showString "Skip " . showsPrec 11 env . showChar ' ' . showsPrec 11 x)
+        showParen (d > 10) $
+            showString "Skip " . showsPrec 11 env . showChar ' ' . showsPrec 11 x
     showsPrec d (Extend env x v) =
-        showParen (d > 10)
-            ( showString "Extend "
-                . showsPrec 11 env
-                . showChar ' '
-                . showsPrec 11 x
-                . showChar ' '
+        showParen (d > 10) $
+            showString "Extend "
+                . showsPrec 11 env . showChar ' '
+                . showsPrec 11 x . showChar ' '
                 . showsPrec 11 v
-            )
+
+-- | Skip a binder in the value environment.
+skip :: Environment a -> Text -> Environment a
+skip env x = Skip env x
+
+-- | Extend the value environment with a bound value.
+extend :: Environment a -> Text -> Val a -> Environment a
+extend env x v = Extend env x v
+
+-- | Bottom frame that resolves each 'Embed' to one shared thunk.
+imports :: (a -> Val a) -> Environment a
+imports = Imports
 
 errorMsg :: String
 errorMsg = unlines
@@ -145,9 +212,22 @@ errorMsg = unlines
     _ERROR = "\ESC[1;31mError\ESC[0m"
 
 
-data Closure a = Closure !Text !(Environment a) !(Expr Void a)
+data Closure a = Closure
+    { cloName :: !Text
+    , cloEnv  :: !(Environment a)
+    , cloBody :: !(Expr Void a)
+    }
 
-deriving instance (Show a, Show (Val a -> Val a)) => Show (Closure a)
+instance (Show a, Show (Val a -> Val a)) => Show (Closure a) where
+    showsPrec d (Closure x env t) =
+        showParen (d > 10) $
+            showString "Closure "
+                . showsPrec 11 x . showChar ' '
+                . showsPrec 11 env . showChar ' '
+                . showsPrec 11 t
+
+makeClosure :: Text -> Environment a -> Expr Void a -> Closure a
+makeClosure x env t = Closure x env t
 
 data VChunks a = VChunks ![(Text, Val a)] !Text
 
@@ -181,19 +261,6 @@ data HLamInfo a
 
 deriving instance (Show a, Show (Val a -> Val a)) => Show (HLamInfo a)
 
-pattern VPrim :: (Val a -> Val a) -> Val a
-pattern VPrim f = VHLam Prim f
-
--- | View a function type as a Haskell function on values. Dependent 'VPi'
--- closures go through 'instantiate', which is lazy in the argument: the
--- argument is forced only if the type body mentions it. Non-dependent types
--- are 'VHPi' and ignore the argument entirely (see 'boundVarOccurs').
-toVHPi :: Eq a => Val a -> Maybe (Text, Val a, Val a -> Val a)
-toVHPi (VPi a b@(Closure x _ _)) = Just (x, a, instantiate b)
-toVHPi (VHPi x a b             ) = Just (x, a, b)
-toVHPi  _                        = Nothing
-{-# INLINABLE toVHPi #-}
-
 -- | Whether @V x i@ occurs free in an expression (avoids importing
 -- `Dhall.Normalize.freeIn`, which would create an import cycle).
 --
@@ -219,105 +286,362 @@ boundVarOccurs x i = go i
         expression ->
             anyOf Syntax.subExpressions (go j) expression
     
+-- | Small closed primitives. These are compared and quoted structurally; they
+-- stay unboxed literals. Larger values are the 'Val' constructors below.
+data AtomicVal a
+    = AConst !Const
+    | ABool
+    | ABoolLit !Bool
+    | ABytes
+    | ANatural
+    | ANaturalLit !Natural
+    | AInteger
+    | AIntegerLit !Integer
+    | ADouble
+    | ADoubleLit DhallDouble
+    | AText
+    | ADate
+    | ADateLiteral Time.Day
+    | ATime
+    | ATimeLiteral !Word8 !Word8 !Word8 !Integer !Int
+    | ATimeZone
+    | ATimeZoneLiteral Time.TimeZone
+
+deriving instance Eq (AtomicVal a)
+deriving instance Show (AtomicVal a)
+
 data Val a
-    = VConst !Const
-    | VVar !Text !Int
-    | VPrimVar
-    | VApp !(Val a) !(Val a)
+    = Atomic !(AtomicVal a)
+    | VFVar !Text !Int
+    | VFPrimVar
+    | VFApp (Val a) (Val a)
+    | VFLam (Val a) {-# UNPACK #-} !(Closure a)
+    | VFHLam (HLamInfo a) !(Val a -> Val a)
+    | VFPi (Val a) {-# UNPACK #-} !(Closure a)
+    | VFHPi !Text (Val a) !(Val a -> Val a)
+    | VFPiND !Text (Val a) (Val a)
+    | VFBoolAnd (Val a) (Val a)
+    | VFBoolOr (Val a) (Val a)
+    | VFBoolEQ (Val a) (Val a)
+    | VFBoolNE (Val a) (Val a)
+    | VFBoolIf (Val a) (Val a) (Val a)
+    | VFBytesLit ByteString
+    | VFNaturalFold (Val a) (Val a) (Val a) (Val a)
+    | VFNaturalBuild (Val a)
+    | VFNaturalIsZero (Val a)
+    | VFNaturalEven (Val a)
+    | VFNaturalOdd (Val a)
+    | VFNaturalToInteger (Val a)
+    | VFNaturalShow (Val a)
+    | VFNaturalSubtract (Val a) (Val a)
+    | VFNaturalPlus (Val a) (Val a)
+    | VFNaturalTimes (Val a) (Val a)
+    | VFIntegerClamp (Val a)
+    | VFIntegerNegate (Val a)
+    | VFIntegerShow (Val a)
+    | VFIntegerToDouble (Val a)
+    | VFDoubleShow (Val a)
+    | VFTextLit (VChunks a)
+    | VFTextAppend (Val a) (Val a)
+    | VFTextShow (Val a)
+    | VFTextReplace (Val a) (Val a) (Val a)
+    | VFDateShow (Val a)
+    | VFTimeShow (Val a)
+    | VFTimeZoneShow (Val a)
+    | VFList (Val a)
+    | VFListLit (Maybe (Val a)) (Seq (Val a))
+    | VFListAppend (Val a) (Val a)
+    | VFListBuild (Val a) (Val a)
+    | VFListFold (Val a) (Val a) (Val a) (Val a) (Val a)
+    | VFListLength (Val a) (Val a)
+    | VFListHead (Val a) (Val a)
+    | VFListLast (Val a) (Val a)
+    | VFListIndexed (Val a) (Val a)
+    | VFListReverse (Val a) (Val a)
+    | VFOptional (Val a)
+    | VFSome (Val a)
+    | VFNone (Val a)
+    | VFRecord (Map Text (Val a))
+    | VFRecordLit (Map Text (Val a))
+    | VFUnion (Map Text (Maybe (Val a)))
+    | VFCombine (Maybe Text) (Val a) (Val a)
+    | VFCombineTypes (Val a) (Val a)
+    | VFPrefer (Val a) (Val a)
+    | VFMerge (Val a) (Val a) (Maybe (Val a))
+    | VFToMap (Val a) (Maybe (Val a))
+    | VFShowConstructor (Val a)
+    | VFField (Val a) !Text
+    | VFInject (Map Text (Maybe (Val a))) !Text (Maybe (Val a))
+    | VFProject (Val a) (Either (Set Text) (Val a))
+    | VFAssert (Val a)
+    | VFEquivalent (Val a) (Val a)
+    | VFWith (Val a) (NonEmpty WithComponent) (Val a)
+    | VFEmbed a
 
-    | VLam (Val a) {-# UNPACK #-} !(Closure a)
-    | VHLam !(HLamInfo a) !(Val a -> Val a)
-
-    | VPi (Val a) {-# UNPACK #-} !(Closure a)
-    | VHPi !Text (Val a) !(Val a -> Val a)
-
-    | VBool
-    | VBoolLit !Bool
-    | VBoolAnd !(Val a) !(Val a)
-    | VBoolOr !(Val a) !(Val a)
-    | VBoolEQ !(Val a) !(Val a)
-    | VBoolNE !(Val a) !(Val a)
-    | VBoolIf !(Val a) !(Val a) !(Val a)
-
-    | VBytes
-    | VBytesLit ByteString
-
-    | VNatural
-    | VNaturalLit !Natural
-    | VNaturalFold !(Val a) !(Val a) !(Val a) !(Val a)
-    | VNaturalBuild !(Val a)
-    | VNaturalIsZero !(Val a)
-    | VNaturalEven !(Val a)
-    | VNaturalOdd !(Val a)
-    | VNaturalToInteger !(Val a)
-    | VNaturalShow !(Val a)
-    | VNaturalSubtract !(Val a) !(Val a)
-    | VNaturalPlus !(Val a) !(Val a)
-    | VNaturalTimes !(Val a) !(Val a)
-
-    | VInteger
-    | VIntegerLit !Integer
-    | VIntegerClamp !(Val a)
-    | VIntegerNegate !(Val a)
-    | VIntegerShow !(Val a)
-    | VIntegerToDouble !(Val a)
-
-    | VDouble
-    | VDoubleLit !DhallDouble
-    | VDoubleShow !(Val a)
-
-    | VText
-    | VTextLit !(VChunks a)
-    | VTextAppend !(Val a) !(Val a)
-    | VTextShow !(Val a)
-    | VTextReplace !(Val a) !(Val a) !(Val a)
-
-    | VDate
-    | VDateLiteral Time.Day
-    | VDateShow !(Val a)
-    | VTime
-    | VTimeLiteral Word8 Word8 Word8 Integer Int
-    | VTimeShow !(Val a)
-    | VTimeZone
-    | VTimeZoneLiteral Time.TimeZone
-    | VTimeZoneShow !(Val a)
-
-    | VList !(Val a)
-    | VListLit !(Maybe (Val a)) !(Seq (Val a))
-    | VListAppend !(Val a) !(Val a)
-    | VListBuild   (Val a) !(Val a)
-    | VListFold    (Val a) !(Val a) !(Val a) !(Val a) !(Val a)
-    | VListLength  (Val a) !(Val a)
-    | VListHead    (Val a) !(Val a)
-    | VListLast    (Val a) !(Val a)
-    | VListIndexed (Val a) !(Val a)
-    | VListReverse (Val a) !(Val a)
-
-    | VOptional (Val a)
-    | VSome (Val a)
-    | VNone (Val a)
-    | VRecord !(Map Text (Val a))
-    | VRecordLit !(Map Text (Val a))
-    | VUnion !(Map Text (Maybe (Val a)))
-    | VCombine !(Maybe Text) !(Val a) !(Val a)
-    | VCombineTypes !(Val a) !(Val a)
-    | VPrefer !(Val a) !(Val a)
-    | VMerge !(Val a) !(Val a) !(Maybe (Val a))
-    | VToMap !(Val a) !(Maybe (Val a))
-    | VShowConstructor !(Val a)
-    | VField !(Val a) !Text
-    | VInject !(Map Text (Maybe (Val a))) !Text !(Maybe (Val a))
-    | VProject !(Val a) !(Either (Set Text) (Val a))
-    | VAssert !(Val a)
-    | VEquivalent !(Val a) !(Val a)
-    | VWith !(Val a) (NonEmpty WithComponent) !(Val a)
-    | VEmbed a
-
--- | For use with "Text.Show.Functions".
 deriving instance (Show a, Show (Val a -> Val a)) => Show (Val a)
 
+-- Pattern synonyms preserve the existing Val constructor API.
+pattern VConst :: Const -> Val a
+pattern VConst k = Atomic (AConst k)
+
+pattern VVar :: Text -> Int -> Val a
+pattern VVar x i = (VFVar x i)
+
+pattern VPrimVar :: Val a
+pattern VPrimVar = VFPrimVar
+
+pattern VApp :: (Val a) -> (Val a) -> Val a
+pattern VApp t u = (VFApp t u)
+
+pattern VLam :: (Val a) -> (Closure a) -> Val a
+pattern VLam ty c = (VFLam ty c)
+
+pattern VHLam :: (HLamInfo a) -> (Val a -> Val a) -> Val a
+pattern VHLam i f = (VFHLam i f)
+
+pattern VPi :: (Val a) -> (Closure a) -> Val a
+pattern VPi ty c = (VFPi ty c)
+
+pattern VHPi :: Text -> (Val a) -> (Val a -> Val a) -> Val a
+pattern VHPi x ty f = (VFHPi x ty f)
+
+pattern VPiND :: Text -> (Val a) -> (Val a) -> Val a
+pattern VPiND x ty b = (VFPiND x ty b)
+
+pattern VBool :: Val a
+pattern VBool = Atomic ABool
+
+pattern VBoolLit :: Bool -> Val a
+pattern VBoolLit b = Atomic (ABoolLit b)
+
+pattern VBoolAnd :: (Val a) -> (Val a) -> Val a
+pattern VBoolAnd t u = (VFBoolAnd t u)
+
+pattern VBoolOr :: (Val a) -> (Val a) -> Val a
+pattern VBoolOr t u = (VFBoolOr t u)
+
+pattern VBoolEQ :: (Val a) -> (Val a) -> Val a
+pattern VBoolEQ t u = (VFBoolEQ t u)
+
+pattern VBoolNE :: (Val a) -> (Val a) -> Val a
+pattern VBoolNE t u = (VFBoolNE t u)
+
+pattern VBoolIf :: (Val a) -> (Val a) -> (Val a) -> Val a
+pattern VBoolIf t u v = (VFBoolIf t u v)
+
+pattern VBytes :: Val a
+pattern VBytes = Atomic ABytes
+
+pattern VBytesLit :: ByteString -> Val a
+pattern VBytesLit b = (VFBytesLit b)
+
+pattern VNatural :: Val a
+pattern VNatural = Atomic ANatural
+
+pattern VNaturalLit :: Natural -> Val a
+pattern VNaturalLit n = Atomic (ANaturalLit n)
+
+pattern VNaturalFold :: (Val a) -> (Val a) -> (Val a) -> (Val a) -> Val a
+pattern VNaturalFold a t u v = (VFNaturalFold a t u v)
+
+pattern VNaturalBuild :: (Val a) -> Val a
+pattern VNaturalBuild t = (VFNaturalBuild t)
+
+pattern VNaturalIsZero :: (Val a) -> Val a
+pattern VNaturalIsZero t = (VFNaturalIsZero t)
+
+pattern VNaturalEven :: (Val a) -> Val a
+pattern VNaturalEven t = (VFNaturalEven t)
+
+pattern VNaturalOdd :: (Val a) -> Val a
+pattern VNaturalOdd t = (VFNaturalOdd t)
+
+pattern VNaturalToInteger :: (Val a) -> Val a
+pattern VNaturalToInteger t = (VFNaturalToInteger t)
+
+pattern VNaturalShow :: (Val a) -> Val a
+pattern VNaturalShow t = (VFNaturalShow t)
+
+pattern VNaturalSubtract :: (Val a) -> (Val a) -> Val a
+pattern VNaturalSubtract x y = (VFNaturalSubtract x y)
+
+pattern VNaturalPlus :: (Val a) -> (Val a) -> Val a
+pattern VNaturalPlus t u = (VFNaturalPlus t u)
+
+pattern VNaturalTimes :: (Val a) -> (Val a) -> Val a
+pattern VNaturalTimes t u = (VFNaturalTimes t u)
+
+pattern VInteger :: Val a
+pattern VInteger = Atomic AInteger
+
+pattern VIntegerLit :: Integer -> Val a
+pattern VIntegerLit n = Atomic (AIntegerLit n)
+
+pattern VIntegerClamp :: (Val a) -> Val a
+pattern VIntegerClamp t = (VFIntegerClamp t)
+
+pattern VIntegerNegate :: (Val a) -> Val a
+pattern VIntegerNegate t = (VFIntegerNegate t)
+
+pattern VIntegerShow :: (Val a) -> Val a
+pattern VIntegerShow t = (VFIntegerShow t)
+
+pattern VIntegerToDouble :: (Val a) -> Val a
+pattern VIntegerToDouble t = (VFIntegerToDouble t)
+
+pattern VDouble :: Val a
+pattern VDouble = Atomic ADouble
+
+pattern VDoubleLit :: DhallDouble -> Val a
+pattern VDoubleLit n = Atomic (ADoubleLit n)
+
+pattern VDoubleShow :: (Val a) -> Val a
+pattern VDoubleShow t = (VFDoubleShow t)
+
+pattern VText :: Val a
+pattern VText = Atomic AText
+
+pattern VTextLit :: (VChunks a) -> Val a
+pattern VTextLit cs = (VFTextLit cs)
+
+pattern VTextAppend :: (Val a) -> (Val a) -> Val a
+pattern VTextAppend t u = (VFTextAppend t u)
+
+pattern VTextShow :: (Val a) -> Val a
+pattern VTextShow t = (VFTextShow t)
+
+pattern VTextReplace :: (Val a) -> (Val a) -> (Val a) -> Val a
+pattern VTextReplace a b c = (VFTextReplace a b c)
+
+pattern VDate :: Val a
+pattern VDate = Atomic ADate
+
+pattern VDateLiteral :: Time.Day -> Val a
+pattern VDateLiteral d = Atomic (ADateLiteral d)
+
+pattern VDateShow :: (Val a) -> Val a
+pattern VDateShow t = (VFDateShow t)
+
+pattern VTime :: Val a
+pattern VTime = Atomic ATime
+
+pattern VTimeLiteral :: Word8 -> Word8 -> Word8 -> Integer -> Int -> Val a
+pattern VTimeLiteral hh mm ss frac p = Atomic (ATimeLiteral hh mm ss frac p)
+
+pattern VTimeShow :: (Val a) -> Val a
+pattern VTimeShow t = (VFTimeShow t)
+
+pattern VTimeZone :: Val a
+pattern VTimeZone = Atomic ATimeZone
+
+pattern VTimeZoneLiteral :: Time.TimeZone -> Val a
+pattern VTimeZoneLiteral z = Atomic (ATimeZoneLiteral z)
+
+pattern VTimeZoneShow :: (Val a) -> Val a
+pattern VTimeZoneShow t = (VFTimeZoneShow t)
+
+pattern VList :: (Val a) -> Val a
+pattern VList t = (VFList t)
+
+pattern VListLit :: (Maybe (Val a)) -> (Seq (Val a)) -> Val a
+pattern VListLit ma ts = (VFListLit ma ts)
+
+pattern VListAppend :: (Val a) -> (Val a) -> Val a
+pattern VListAppend t u = (VFListAppend t u)
+
+pattern VListBuild :: (Val a) -> (Val a) -> Val a
+pattern VListBuild a t = (VFListBuild a t)
+
+pattern VListFold :: (Val a) -> (Val a) -> (Val a) -> (Val a) -> (Val a) -> Val a
+pattern VListFold a l t u v = (VFListFold a l t u v)
+
+pattern VListLength :: (Val a) -> (Val a) -> Val a
+pattern VListLength a t = (VFListLength a t)
+
+pattern VListHead :: (Val a) -> (Val a) -> Val a
+pattern VListHead a t = (VFListHead a t)
+
+pattern VListLast :: (Val a) -> (Val a) -> Val a
+pattern VListLast a t = (VFListLast a t)
+
+pattern VListIndexed :: (Val a) -> (Val a) -> Val a
+pattern VListIndexed a t = (VFListIndexed a t)
+
+pattern VListReverse :: (Val a) -> (Val a) -> Val a
+pattern VListReverse a t = (VFListReverse a t)
+
+pattern VOptional :: (Val a) -> Val a
+pattern VOptional t = (VFOptional t)
+
+pattern VSome :: (Val a) -> Val a
+pattern VSome t = (VFSome t)
+
+pattern VNone :: (Val a) -> Val a
+pattern VNone t = (VFNone t)
+
+pattern VRecord :: (Map Text (Val a)) -> Val a
+pattern VRecord m = (VFRecord m)
+
+pattern VRecordLit :: (Map Text (Val a)) -> Val a
+pattern VRecordLit m = (VFRecordLit m)
+
+pattern VUnion :: (Map Text (Maybe (Val a))) -> Val a
+pattern VUnion m = (VFUnion m)
+
+pattern VCombine :: (Maybe Text) -> (Val a) -> (Val a) -> Val a
+pattern VCombine mk t u = (VFCombine mk t u)
+
+pattern VCombineTypes :: (Val a) -> (Val a) -> Val a
+pattern VCombineTypes t u = (VFCombineTypes t u)
+
+pattern VPrefer :: (Val a) -> (Val a) -> Val a
+pattern VPrefer t u = (VFPrefer t u)
+
+pattern VMerge :: (Val a) -> (Val a) -> (Maybe (Val a)) -> Val a
+pattern VMerge t u ma = (VFMerge t u ma)
+
+pattern VToMap :: (Val a) -> (Maybe (Val a)) -> Val a
+pattern VToMap t ma = (VFToMap t ma)
+
+pattern VShowConstructor :: (Val a) -> Val a
+pattern VShowConstructor t = (VFShowConstructor t)
+
+pattern VField :: (Val a) -> Text -> Val a
+pattern VField t k = (VFField t k)
+
+pattern VInject :: (Map Text (Maybe (Val a))) -> Text -> (Maybe (Val a)) -> Val a
+pattern VInject m k mt = (VFInject m k mt)
+
+pattern VProject :: (Val a) -> (Either (Set Text) (Val a)) -> Val a
+pattern VProject t p = (VFProject t p)
+
+pattern VAssert :: (Val a) -> Val a
+pattern VAssert t = (VFAssert t)
+
+pattern VEquivalent :: (Val a) -> (Val a) -> Val a
+pattern VEquivalent t u = (VFEquivalent t u)
+
+pattern VWith :: (Val a) -> (NonEmpty WithComponent) -> (Val a) -> Val a
+pattern VWith e ks v = (VFWith e ks v)
+
+pattern VEmbed :: a -> Val a
+pattern VEmbed x = (VFEmbed x)
+
+
+{-# COMPLETE VConst, VVar, VPrimVar, VApp, VLam, VHLam, VPi, VHPi, VPiND, VBool, VBoolLit, VBoolAnd, VBoolOr, VBoolEQ, VBoolNE, VBoolIf, VBytes, VBytesLit, VNatural, VNaturalLit, VNaturalFold, VNaturalBuild, VNaturalIsZero, VNaturalEven, VNaturalOdd, VNaturalToInteger, VNaturalShow, VNaturalSubtract, VNaturalPlus, VNaturalTimes, VInteger, VIntegerLit, VIntegerClamp, VIntegerNegate, VIntegerShow, VIntegerToDouble, VDouble, VDoubleLit, VDoubleShow, VText, VTextLit, VTextAppend, VTextShow, VTextReplace, VDate, VDateLiteral, VDateShow, VTime, VTimeLiteral, VTimeShow, VTimeZone, VTimeZoneLiteral, VTimeZoneShow, VList, VListLit, VListAppend, VListBuild, VListFold, VListLength, VListHead, VListLast, VListIndexed, VListReverse, VOptional, VSome, VNone, VRecord, VRecordLit, VUnion, VCombine, VCombineTypes, VPrefer, VMerge, VToMap, VShowConstructor, VField, VInject, VProject, VAssert, VEquivalent, VWith, VEmbed #-}
+
+pattern VPrim :: (Val a -> Val a) -> Val a
+pattern VPrim f = VHLam Prim f
+
+toVHPi :: Eq a => Val a -> Maybe (Text, Val a, Val a -> Val a)
+toVHPi (VPi a b@(Closure x _ _)) = Just (x, a, instantiate b)
+toVHPi (VPiND x a b)               = Just (x, a, \_ -> b)
+toVHPi (VHPi x a b)                = Just (x, a, b)
+toVHPi  _                          = Nothing
+{-# INLINABLE toVHPi #-}
+
 (~>) :: Val a -> Val a -> Val a
-(~>) a b = VHPi "_" a (\_ -> b)
+(~>) a b = VPiND "_" a b
 {-# INLINE (~>) #-}
 
 infixr 5 ~>
@@ -325,9 +649,9 @@ infixr 5 ~>
 countEnvironment :: Text -> Environment a -> Int
 countEnvironment x = go (0 :: Int)
   where
-    go !acc Empty             = acc
-    go  acc (Imports _      ) = acc
-    go  acc (Skip env x'    ) = go (if x == x' then acc + 1 else acc) env
+    go !acc Empty               = acc
+    go  acc (Imports _)       = acc
+    go  acc (Skip env x')     = go (if x == x' then acc + 1 else acc) env
     go  acc (Extend env x' _) = go (if x == x' then acc + 1 else acc) env
 
 -- | Instantiate a user-lambda closure.
@@ -344,11 +668,13 @@ countEnvironment x = go (0 :: Int)
 -- variable occurs in the body (that would be slow); non-dependent @Pi@ types
 -- are classified once as 'VHPi' via 'boundVarOccurs'.
 instantiate :: Eq a => Closure a -> Val a -> Val a
-instantiate (Closure x env t) u = eval (Extend env x u) t
+instantiate (Closure x env t) u = evalImpl (extend env x u) t
 {-# INLINE instantiate #-}
 
 -- Out-of-env variables have negative de Bruijn levels.
-vVar :: Environment a -> Var -> Val a
+-- A leftover index of 0 at Empty is a predefined function when the name is
+-- registered below (including after walking past a shadowing binder).
+vVar :: Eq a => Environment a -> Var -> Val a
 vVar env0 (V x i0) = go env0 i0
   where
     go (Extend env x' v) i
@@ -361,8 +687,15 @@ vVar env0 (V x i0) = go env0 i0
             if i == 0 then VVar x (countEnvironment x env) else go env (i - 1)
         | otherwise =
             go env i
-    go (Imports _) i =
-        VVar x (negate i - 1)
+    go (Imports _) i
+        | i == 0
+        , Just builtin <- HashMap.lookup x unboundBuiltinValues =
+            builtin
+        | otherwise =
+            VVar x (negate i - 1)
+    go Empty 0
+        | Just builtin <- HashMap.lookup x unboundBuiltinValues =
+            builtin
     go Empty i =
         VVar x (negate i - 1)
 
@@ -423,7 +756,7 @@ vPrefer env t u =
             t'
         (VRecordLit m, VRecordLit m') ->
             VRecordLit (Map.union m' m)
-        (t', u') | conv env t' u' ->
+        (t', u') | convImpl env t' u' ->
             t'
         (t', u') ->
             VPrefer t' u'
@@ -668,71 +1001,75 @@ skipListField = \case
 {-# INLINE skipListField #-}
 
 eval :: forall a. Eq a => Environment a -> Expr Void a -> Val a
-eval !env t0 =
+eval = evalImpl
+
+evalImpl :: forall a. Eq a => Environment a -> Expr Void a -> Val a
+evalImpl !env t0 =
     case t0 of
         Const k ->
             VConst k
         Var v ->
             vVar env v
         Lam _ (FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = a }) t ->
-            VLam (eval env a) (Closure x env t)
+            VLam (evalImpl env a) (makeClosure x env t)
         Pi _ x a b ->
-            -- Classify once: non-dependent Pis become lazy VHPi so applying
-            -- the type during type-checking does not force an unused argument
-            -- (e.g. @List a → List b@).  Dependent Pis stay as VPi closures.
-            let !a' = eval env a
+            -- Classify once: non-dependent Pis become first-order VPiND so
+            -- applying the type during type-checking does not force an unused
+            -- argument (e.g. @List a → List b@).  Dependent Pis stay as VPi
+            -- closures with interned bodies.
+            let !a' = evalImpl env a
             in  if boundVarOccurs x 0 b
-                then VPi a' (Closure x env b)
-                else VHPi x a' (\_ -> eval (Skip env x) b)
+                then VPi a' (makeClosure x env b)
+                else VPiND x a' (evalImpl (skip env x) b)
         App t u ->
-            vApp (eval env t) (eval env u)
+            vApp (evalImpl env t) (evalImpl env u)
         Let (Binding _ x _ _mA _ a) b ->
-            -- `Extend` is lazy in the bound `Val`, so an unused let is not
+            -- `extend` is lazy in the bound `Val`, so an unused let is not
             -- evaluated. `!env'` only forces the environment spine.
-            let !env' = Extend env x (eval env a)
-            in  eval env' b
+            let !env' = extend env x (evalImpl env a)
+            in  evalImpl env' b
         Annot t _ ->
-            eval env t
+            evalImpl env t
         Bool ->
             VBool
         BoolLit b ->
             VBoolLit b
         BoolAnd t u ->
-            case (eval env t, eval env u) of
+            case (evalImpl env t, evalImpl env u) of
                 (VBoolLit True, u')       -> u'
                 (VBoolLit False, _)       -> VBoolLit False
                 (t', VBoolLit True)       -> t'
                 (_ , VBoolLit False)      -> VBoolLit False
-                (t', u') | conv env t' u' -> t'
+                (t', u') | convImpl env t' u' -> t'
                 (t', u')                  -> VBoolAnd t' u'
         BoolOr t u ->
-            case (eval env t, eval env u) of
+            case (evalImpl env t, evalImpl env u) of
                 (VBoolLit False, u')      -> u'
                 (VBoolLit True, _)        -> VBoolLit True
                 (t', VBoolLit False)      -> t'
                 (_ , VBoolLit True)       -> VBoolLit True
-                (t', u') | conv env t' u' -> t'
+                (t', u') | convImpl env t' u' -> t'
                 (t', u')                  -> VBoolOr t' u'
         BoolEQ t u ->
-            case (eval env t, eval env u) of
+            case (evalImpl env t, evalImpl env u) of
                 (VBoolLit True, u')       -> u'
                 (t', VBoolLit True)       -> t'
                 (VBoolLit b, VBoolLit c)  -> VBoolLit (b == c)
-                (t', u') | conv env t' u' -> VBoolLit True
+                (t', u') | convImpl env t' u' -> VBoolLit True
                 (t', u')                  -> VBoolEQ t' u'
         BoolNE t u ->
-            case (eval env t, eval env u) of
+            case (evalImpl env t, evalImpl env u) of
                 (VBoolLit False, u')      -> u'
                 (t', VBoolLit False)      -> t'
                 (VBoolLit b, VBoolLit c)  -> VBoolLit (b /= c)
-                (t', u') | conv env t' u' -> VBoolLit False
+                (t', u') | convImpl env t' u' -> VBoolLit False
                 (t', u')                  -> VBoolNE t' u'
         BoolIf b t f ->
-            case (eval env b, eval env t, eval env f) of
+            case (evalImpl env b, evalImpl env t, evalImpl env f) of
                 (VBoolLit True,  t', _ )            -> t'
                 (VBoolLit False, _ , f')            -> f'
                 (b', VBoolLit True, VBoolLit False) -> b'
-                (_, t', f') | conv env t' f'        -> t'
+                (_, t', f') | convImpl env t' f'        -> t'
                 (b', t', f')                        -> VBoolIf b' t' f'
         Bytes ->
             VBytes
@@ -742,100 +1079,10 @@ eval !env t0 =
             VNatural
         NaturalLit n ->
             VNaturalLit n
-        NaturalFold ->
-            VPrim $ \n ->
-            VPrim $ \natural ->
-            VPrim $ \succ ->
-            VPrim $ \zero ->
-            let inert = VNaturalFold n natural succ zero
-            in  case zero of
-                VPrimVar -> inert
-                _ -> case succ of
-                    VPrimVar -> inert
-                    _ -> case natural of
-                        VPrimVar -> inert
-                        _ -> case n of
-                            VNaturalLit n' ->
-                                -- Use an `Integer` for the loop, due to the
-                                -- following issue:
-                                --
-                                -- https://github.com/ghcjs/ghcjs/issues/782
-                                --
-                                -- Bang `next` with `forceAccWHNF` at the fold
-                                -- type: list spines; non-list record fields
-                                -- (ListBench Naturals). List-typed record
-                                -- fields stay lazy (IterateAlt inner lists).
-                                -- Lazy `VHLam` cons / list-binder `VLam` keep
-                                -- Iterate *elements* unforced (#2831). The
-                                -- `succ acc ≡ acc` shortcut stays
-                                -- `boundedType`-only.
-                                let steps = fromIntegral n' :: Integer
-                                in  if boundedType natural
-                                    then shortcutFold steps
-                                    else strictFold steps
-                              where
-                                shortcutFold = go zero
-                                  where
-                                    go !acc 0 = acc
-                                    go !acc m =
-                                        let !next = forceAccWHNF natural (vApp succ acc)
-                                        in  if conv env next acc
-                                            then acc
-                                            else go next (m - 1)
-                                strictFold = go zero
-                                  where
-                                    go !acc 0 = acc
-                                    go !acc m =
-                                        let !next = forceAccWHNF natural (vApp succ acc)
-                                        in  go next (m - 1)
-                            _ -> inert
-        NaturalBuild ->
-            VPrim $ \case
-                VPrimVar ->
-                    VNaturalBuild VPrimVar
-                t ->       t
-                    `vApp` VNatural
-                    `vApp` VHLam (Typed "n" VNatural) (\n -> vNaturalPlus n (VNaturalLit 1))
-                    `vApp` VNaturalLit 0
-
-        NaturalIsZero -> VPrim $ \case
-            VNaturalLit n -> VBoolLit (n == 0)
-            n             -> VNaturalIsZero n
-        NaturalEven -> VPrim $ \case
-            VNaturalLit n -> VBoolLit (even n)
-            n             -> VNaturalEven n
-        NaturalOdd -> VPrim $ \case
-            VNaturalLit n -> VBoolLit (odd n)
-            n             -> VNaturalOdd n
-        NaturalToInteger -> VPrim $ \case
-            VNaturalLit n -> VIntegerLit (fromIntegral n)
-            n             -> VNaturalToInteger n
-        NaturalShow -> VPrim $ \case
-            VNaturalLit n -> VTextLit (VChunks [] (Text.pack (show n)))
-            n             -> VNaturalShow n
-        NaturalSubtract -> VPrim $ \case
-            VNaturalLit 0 ->
-                VHLam NaturalSubtractZero id
-            x@(VNaturalLit m) ->
-                VPrim $ \case
-                    VNaturalLit n
-                        | n >= m ->
-                            -- Use an `Integer` for the subtraction, due to the
-                            -- following issue:
-                            --
-                            -- https://github.com/ghcjs/ghcjs/issues/782
-                            VNaturalLit (fromIntegral (subtract (fromIntegral m :: Integer) (fromIntegral n :: Integer)))
-                        | otherwise -> VNaturalLit 0
-                    y -> VNaturalSubtract x y
-            x ->
-                VPrim $ \case
-                    VNaturalLit 0    -> VNaturalLit 0
-                    y | conv env x y -> VNaturalLit 0
-                    y                -> VNaturalSubtract x y
         NaturalPlus t u ->
-            vNaturalPlus (eval env t) (eval env u)
+            vNaturalPlus (evalImpl env t) (evalImpl env u)
         NaturalTimes t u ->
-            case (eval env t, eval env u) of
+            case (evalImpl env t, evalImpl env u) of
                 (VNaturalLit 1, u'           ) -> u'
                 (t'           , VNaturalLit 1) -> t'
                 (VNaturalLit 0, _            ) -> VNaturalLit 0
@@ -846,37 +1093,10 @@ eval !env t0 =
             VInteger
         IntegerLit n ->
             VIntegerLit n
-        IntegerClamp ->
-            VPrim $ \case
-                VIntegerLit n
-                    | 0 <= n    -> VNaturalLit (fromInteger n)
-                    | otherwise -> VNaturalLit 0
-                n -> VIntegerClamp n
-        IntegerNegate ->
-            VPrim $ \case
-                VIntegerLit n -> VIntegerLit (negate n)
-                n             -> VIntegerNegate n
-        IntegerShow ->
-            VPrim $ \case
-                VIntegerLit n
-                    | 0 <= n    -> VTextLit (VChunks [] (Text.pack ('+':show n)))
-                    | otherwise -> VTextLit (VChunks [] (Text.pack (show n)))
-                n -> VIntegerShow n
-        IntegerToDouble ->
-            VPrim $ \case
-                VIntegerLit n -> VDoubleLit (DhallDouble (read (show n)))
-                -- `(read . show)` is used instead of `fromInteger`
-                -- because `read` uses the correct rounding rule.
-                -- See https://gitlab.haskell.org/ghc/ghc/issues/17231.
-                n             -> VIntegerToDouble n
         Double ->
             VDouble
         DoubleLit n ->
             VDoubleLit n
-        DoubleShow ->
-            VPrim $ \case
-                VDoubleLit (DhallDouble n) -> VTextLit (VChunks [] (Text.pack (show n)))
-                n                          -> VDoubleShow n
         Text ->
             VText
         TextLit cs ->
@@ -884,193 +1104,50 @@ eval !env t0 =
                 VChunks [("", t)] "" -> t
                 vcs                  -> VTextLit vcs
         TextAppend t u ->
-            eval env (TextLit (Chunks [("", t), ("", u)] ""))
-        TextShow ->
-            VPrim $ \case
-                VTextLit (VChunks [] x) -> VTextLit (VChunks [] (textShow x))
-                t                       -> VTextShow t
-        TextReplace ->
-            VPrim $ \needle ->
-            let hLamInfo0 = case needle of
-                    VTextLit (VChunks [] "") -> TextReplaceEmpty
-                    _                        -> Prim
-
-            in  VHLam hLamInfo0 $ \replacement ->
-            let hLamInfo1 = case needle of
-                    VTextLit (VChunks [] "") ->
-                        TextReplaceEmptyArgument replacement
-                    _ ->
-                        Prim
-            in  VHLam hLamInfo1 $ \haystack ->
-                    case needle of
-                        VTextLit (VChunks [] "") ->
-                            haystack
-
-                        VTextLit (VChunks [] needleText) ->
-                            case haystack of
-                                VTextLit (VChunks [] haystackText) ->
-                                    case replacement of
-                                        VTextLit (VChunks [] replacementText) ->
-                                            VTextLit $ VChunks []
-                                                (Text.replace
-                                                    needleText
-                                                    replacementText
-                                                    haystackText
-                                                )
-                                        _ ->
-                                            VTextLit
-                                                (vTextReplace
-                                                    needleText
-                                                    replacement
-                                                    haystackText
-                                                )
-                                _ ->
-                                    VTextReplace needle replacement haystack
-                        _ ->
-                            VTextReplace needle replacement haystack
+            evalImpl env (TextLit (Chunks [("", t), ("", u)] ""))
         Date ->
             VDate
         DateLiteral d ->
             VDateLiteral d
-        DateShow ->
-            VPrim $ \case
-                VDateLiteral d -> VTextLit (VChunks [] (dateShow d))
-                t              -> VDateShow t
         Time ->
             VTime
         TimeLiteral hh mm ss frac p ->
             VTimeLiteral hh mm ss frac p
-        TimeShow ->
-            VPrim $ \case
-                VTimeLiteral hh mm ss frac p -> VTextLit (VChunks [] (timeShow hh mm ss frac p))
-                t                            -> VTimeShow t
         TimeZone ->
             VTimeZone
         TimeZoneLiteral z ->
             VTimeZoneLiteral z
-        TimeZoneShow ->
-            VPrim $ \case
-                VTimeZoneLiteral d -> VTextLit (VChunks [] (timezoneShow d))
-                t                  -> VTimeZoneShow t
         List ->
             VPrim VList
         ListLit ma ts ->
-            VListLit (fmap (eval env) ma) (fmap (eval env) ts)
+            VListLit (fmap (evalImpl env) ma) (fmap (evalImpl env) ts)
         ListAppend t u ->
-            vListAppend (eval env t) (eval env u)
-        ListBuild ->
-            VPrim $ \a ->
-            VPrim $ \case
-                VPrimVar ->
-                    VListBuild a VPrimVar
-                t ->       t
-                    `vApp` VList a
-                    -- Constructor: must not force `x`. Laziness is `vApp`'s
-                    -- `VHLam` branch (a `~x` pattern here cannot undo `vApp !u`).
-                    `vApp` VHLam (Typed "a" a) (\x ->
-                           VHLam (Typed "as" (VList a)) (\as ->
-                           vListAppend (VListLit Nothing (pure x)) as))
-                    `vApp` VListLit (Just (VList a)) mempty
-
-        ListFold ->
-            VPrim $ \a ->
-            VPrim $ \as ->
-            VPrim $ \list ->
-            VPrim $ \cons ->
-            VPrim $ \nil ->
-            let inert = VListFold a as list cons nil
-            in  case nil of
-                VPrimVar -> inert
-                _ -> case cons of
-                    VPrimVar -> inert
-                    _ -> case list of
-                        VPrimVar -> inert
-                        _ -> case a of
-                            VPrimVar -> inert
-                            _ -> case as of
-                                VListLit _ as' ->
-                                    foldr' (\x b -> cons `vApp` x `vApp` b) nil as'
-                                _ -> inert
-        ListLength ->
-            VPrim $ \ a ->
-            VPrim $ \case
-                VListLit _ as -> VNaturalLit (fromIntegral (Sequence.length as))
-                as            -> VListLength a as
-        ListHead ->
-            VPrim $ \ a ->
-            VPrim $ \case
-                VListLit _ as ->
-                    case Sequence.viewl as of
-                        y :< _ -> VSome y
-                        _      -> VNone a
-                as ->
-                    VListHead a as
-        ListLast ->
-            VPrim $ \ a ->
-            VPrim $ \case
-                VListLit _ as ->
-                    case Sequence.viewr as of
-                        _ :> t -> VSome t
-                        _      -> VNone a
-                as -> VListLast a as
-        ListIndexed ->
-            VPrim $ \ a ->
-            VPrim $ \case
-                VListLit _ as ->
-                    let a' =
-                            if null as
-                            then Just (VList (VRecord (Map.unorderedFromList [("index", VNatural), ("value", a)])))
-                            else Nothing
-
-                        as' =
-                            Sequence.mapWithIndex
-                                (\i t ->
-                                    VRecordLit
-                                        (Map.unorderedFromList
-                                            [ ("index", VNaturalLit (fromIntegral i))
-                                            , ("value", t)
-                                            ]
-                                        )
-                                )
-                                as
-
-                        in  VListLit a' as'
-                t ->
-                    VListIndexed a t
-        ListReverse ->
-            VPrim $ \ ~a ->
-            VPrim $ \case
-                VListLit t as | null as ->
-                    VListLit t as
-                VListLit _ as ->
-                    VListLit Nothing (Sequence.reverse as)
-                t ->
-                    VListReverse a t
+            vListAppend (evalImpl env t) (evalImpl env u)
         Optional ->
             VPrim VOptional
         Some t ->
-            VSome (eval env t)
+            VSome (evalImpl env t)
         None ->
             VPrim $ \ ~a -> VNone a
         Record kts ->
-            VRecord (Map.sort (eval env . recordFieldValue <$> kts))
+            VRecord (Map.sort (evalImpl env . recordFieldValue <$> kts))
         RecordLit kts ->
-            VRecordLit (Map.sort (eval env . recordFieldValue <$> kts))
+            VRecordLit (Map.sort (evalImpl env . recordFieldValue <$> kts))
         Union kts ->
-            VUnion (Map.sort (fmap (fmap (eval env)) kts))
+            VUnion (Map.sort (fmap (fmap (evalImpl env)) kts))
         Combine _ mk t u ->
-            vCombine mk (eval env t) (eval env u)
+            vCombine mk (evalImpl env t) (evalImpl env u)
         CombineTypes _ t u ->
-            vCombineTypes (eval env t) (eval env u)
+            vCombineTypes (evalImpl env t) (evalImpl env u)
         Prefer _ _ t u ->
-            vPrefer env (eval env t) (eval env u)
+            vPrefer env (evalImpl env t) (evalImpl env u)
         RecordCompletion t u ->
-            eval env (Annot (Prefer mempty PreferFromCompletion (Field t def) u) (Field t typ))
+            evalImpl env (Annot (Prefer mempty PreferFromCompletion (Field t def) u) (Field t typ))
           where
             def = Syntax.makeFieldSelection "default"
             typ = Syntax.makeFieldSelection "Type"
         Merge x y ma ->
-            case (eval env x, eval env y, fmap (eval env) ma) of
+            case (evalImpl env x, evalImpl env y, fmap (evalImpl env) ma) of
                 (VRecordLit m, VInject _ k mt, _)
                     | Just f <- Map.lookup k m -> maybe f (vApp f) mt
                     | otherwise                -> error errorMsg
@@ -1082,7 +1159,7 @@ eval !env t0 =
                     | otherwise                     -> error errorMsg
                 (x', y', ma') -> VMerge x' y' ma'
         ToMap x ma ->
-            case (eval env x, fmap (eval env) ma) of
+            case (evalImpl env x, fmap (evalImpl env) ma) of
                 (VRecordLit m, ma'@(Just _)) | null m ->
                     VListLit ma' Sequence.empty
                 (VRecordLit m, _) ->
@@ -1100,7 +1177,7 @@ eval !env t0 =
                 (x', ma') ->
                     VToMap x' ma'
         ShowConstructor x ->
-            case eval env x of
+            case evalImpl env x of
                 VInject m k _
                     | Just _ <- Map.lookup k m -> VTextLit (VChunks [] k)
                     | otherwise                -> error errorMsg
@@ -1108,25 +1185,25 @@ eval !env t0 =
                 VNone _ -> VTextLit (VChunks [] "None")
                 x' -> VShowConstructor x'
         Field t (Syntax.fieldSelectionLabel -> k) ->
-            vField (eval env t) k
+            vField (evalImpl env t) k
         Project t (Left ks) ->
-            vProjectByFields env (eval env t) (Dhall.Set.sort (Dhall.Set.fromList ks))
+            vProjectByFields env (evalImpl env t) (Dhall.Set.sort (Dhall.Set.fromList ks))
         Project t (Right e) ->
-            case eval env e of
+            case evalImpl env e of
                 VRecord kts ->
-                    vProjectByFields env (eval env t) (Dhall.Set.fromSet (Map.keysSet kts))
+                    vProjectByFields env (evalImpl env t) (Dhall.Set.fromSet (Map.keysSet kts))
                 e' ->
-                    VProject (eval env t) (Right e')
+                    VProject (evalImpl env t) (Right e')
         Assert t ->
-            VAssert (eval env t)
+            VAssert (evalImpl env t)
         Equivalent _ t u ->
-            VEquivalent (eval env t) (eval env u)
+            VEquivalent (evalImpl env t) (evalImpl env u)
         With e₀ ks v ->
-            vWith (eval env e₀) ks (eval env v)
+            vWith (evalImpl env e₀) ks (evalImpl env v)
         Note _ e ->
-            eval env e
+            evalImpl env e
         ImportAlt t _ ->
-            eval env t
+            evalImpl env t
         Embed a ->
             embedded env a
   where
@@ -1134,7 +1211,7 @@ eval !env t0 =
     evalChunks (Chunks xys z) = foldr' cons nil xys
       where
         cons (x, t) vcs =
-            case eval env t of
+            case evalImpl env t of
                 VTextLit vcs' -> VChunks [] x <> vcs' <> vcs
                 t'            -> VChunks [(x, t')] mempty <> vcs
 
@@ -1198,7 +1275,18 @@ timezoneShow :: TimeZone -> Text
 timezoneShow = Text.pack . Time.formatTime Time.defaultTimeLocale "%Ez"
 
 conv :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
-conv !env t0 t0' =
+conv = convImpl
+
+convImpl :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
+convImpl !env t0 t0' =
+    case (t0, t0') of
+        (Atomic a, Atomic b) ->
+            a == b
+        _ ->
+            convBody env t0 t0'
+
+convBody :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
+convBody !env t0 t0' =
     case (t0, t0') of
         (VConst k, VConst k') ->
             k == k'
@@ -1221,29 +1309,40 @@ conv !env t0 t0' =
         (t, VHLam _ t'  ) ->
             let (x, v) = fresh "x" in convSkip x (vApp t v) (t' v)
         (VApp t u, VApp t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VPi a b, VPi a' (freshClosure -> (x, v, b'))) ->
-            conv env a a' && convSkip x (instantiate b v) (instantiate b' v)
+            convImpl env a a' && convSkip x (instantiate b v) (instantiate b' v)
         (VPi a b, VHPi (fresh -> (x, v)) a' b') ->
-            conv env a a' && convSkip x (instantiate b v) (b' v)
+            convImpl env a a' && convSkip x (instantiate b v) (b' v)
         (VHPi _ a b, VPi a' (freshClosure -> (x, v, b'))) ->
-            conv env a a' && convSkip x (b v) (instantiate b' v)
+            convImpl env a a' && convSkip x (b v) (instantiate b' v)
+        (VPi a b, VPiND x a' b') ->
+            convImpl env a a' && convSkip x (instantiate b v) b'
+              where (v) = snd (fresh x)
+        (VPiND x a b, VPi a' (freshClosure -> (_, v, b'))) ->
+            convImpl env a a' && convSkip x b (instantiate b' v)
+        (VPiND _ a b, VPiND x a' b') ->
+            convImpl env a a' && convSkip x b b'
+        (VPiND x a b, VHPi (fresh -> (_, v)) a' b') ->
+            convImpl env a a' && convSkip x b (b' v)
+        (VHPi _ a b, VPiND x a' b') ->
+            convImpl env a a' && convSkip x (b (snd (fresh x))) b'
         (VHPi _ a b, VHPi (fresh -> (x, v)) a' b') ->
-            conv env a a' && convSkip x (b v) (b' v)
+            convImpl env a a' && convSkip x (b v) (b' v)
         (VBool, VBool) ->
             True
         (VBoolLit b, VBoolLit b') ->
             b == b'
         (VBoolAnd t u, VBoolAnd t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VBoolOr t u, VBoolOr t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VBoolEQ t u, VBoolEQ t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VBoolNE t u, VBoolNE t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VBoolIf t u v, VBoolIf t' u' v') ->
-            conv env t t' && conv env u u' && conv env v v'
+            convImpl env t t' && convImpl env u u' && convImpl env v v'
         (VBytes, VBytes) ->
             True
         (VBytesLit l, VBytesLit r) ->
@@ -1253,127 +1352,127 @@ conv !env t0 t0' =
         (VNaturalLit n, VNaturalLit n') ->
             n == n'
         (VNaturalFold t _ u v, VNaturalFold t' _ u' v') ->
-            conv env t t' && conv env u u' && conv env v v'
+            convImpl env t t' && convImpl env u u' && convImpl env v v'
         (VNaturalBuild t, VNaturalBuild t') ->
-            conv env t t'
+            convImpl env t t'
         (VNaturalIsZero t, VNaturalIsZero t') ->
-            conv env t t'
+            convImpl env t t'
         (VNaturalEven t, VNaturalEven t') ->
-            conv env t t'
+            convImpl env t t'
         (VNaturalOdd t, VNaturalOdd t') ->
-            conv env t t'
+            convImpl env t t'
         (VNaturalToInteger t, VNaturalToInteger t') ->
-            conv env t t'
+            convImpl env t t'
         (VNaturalShow t, VNaturalShow t') ->
-            conv env t t'
+            convImpl env t t'
         (VNaturalSubtract x y, VNaturalSubtract x' y') ->
-            conv env x x' && conv env y y'
+            convImpl env x x' && convImpl env y y'
         (VNaturalPlus t u, VNaturalPlus t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VNaturalTimes t u, VNaturalTimes t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VInteger, VInteger) ->
             True
         (VIntegerLit t, VIntegerLit t') ->
             t == t'
         (VIntegerClamp t, VIntegerClamp t') ->
-            conv env t t'
+            convImpl env t t'
         (VIntegerNegate t, VIntegerNegate t') ->
-            conv env t t'
+            convImpl env t t'
         (VIntegerShow t, VIntegerShow t') ->
-            conv env t t'
+            convImpl env t t'
         (VIntegerToDouble t, VIntegerToDouble t') ->
-            conv env t t'
+            convImpl env t t'
         (VDouble, VDouble) ->
             True
         (VDoubleLit n, VDoubleLit n') ->
             n == n'
         (VDoubleShow t, VDoubleShow t') ->
-            conv env t t'
+            convImpl env t t'
         (VText, VText) ->
             True
         (VTextLit cs, VTextLit cs') ->
             convChunks cs cs'
         (VTextAppend t u, VTextAppend t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VTextShow t, VTextShow t') ->
-            conv env t t'
+            convImpl env t t'
         (VTextReplace a b c, VTextReplace a' b' c') ->
-            conv env a a' && conv env b b' && conv env c c'
+            convImpl env a a' && convImpl env b b' && convImpl env c c'
         (VDate, VDate) ->
             True
         (VDateLiteral l, VDateLiteral r) ->
             l == r
         (VDateShow t, VDateShow t') ->
-            conv env t t'
+            convImpl env t t'
         (VTime, VTime) ->
             True
         (VTimeLiteral hhL mmL ssL fL pL, VTimeLiteral hhR mmR ssR fR pR) ->
             hhL == hhR && mmL == mmR && ssL == ssR && fL == fR && pL == pR
         (VTimeShow t, VTimeShow t') ->
-            conv env t t'
+            convImpl env t t'
         (VTimeZone, VTimeZone) ->
             True
         (VTimeZoneLiteral l, VTimeZoneLiteral r) ->
             l == r
         (VTimeZoneShow t, VTimeZoneShow t') ->
-            conv env t t'
+            convImpl env t t'
         (VList a, VList a') ->
-            conv env a a'
+            convImpl env a a'
         (VListLit _ xs, VListLit _ xs') ->
-            eqListBy (conv env) (toList xs) (toList xs')
+            eqListBy (convImpl env) (toList xs) (toList xs')
         (VListAppend t u, VListAppend t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VListBuild _ t, VListBuild _ t') ->
-            conv env t t'
+            convImpl env t t'
         (VListLength a t, VListLength a' t') ->
-            conv env a a' && conv env t t'
+            convImpl env a a' && convImpl env t t'
         (VListHead _ t, VListHead _ t') ->
-            conv env t t'
+            convImpl env t t'
         (VListLast _ t, VListLast _ t') ->
-            conv env t t'
+            convImpl env t t'
         (VListIndexed _ t, VListIndexed _ t') ->
-            conv env t t'
+            convImpl env t t'
         (VListReverse _ t, VListReverse _ t') ->
-            conv env t t'
+            convImpl env t t'
         (VListFold a l _ t u, VListFold a' l' _ t' u') ->
-            conv env a a' && conv env l l' && conv env t t' && conv env u u'
+            convImpl env a a' && convImpl env l l' && convImpl env t t' && convImpl env u u'
         (VOptional a, VOptional a') ->
-            conv env a a'
+            convImpl env a a'
         (VSome t, VSome t') ->
-            conv env t t'
+            convImpl env t t'
         (VNone _, VNone _) ->
             True
         (VRecord m, VRecord m') ->
-            eqMapsBy (conv env) m m'
+            eqMapsBy (convImpl env) m m'
         (VRecordLit m, VRecordLit m') ->
-            eqMapsBy (conv env) m m'
+            eqMapsBy (convImpl env) m m'
         (VUnion m, VUnion m') ->
-            eqMapsBy (eqMaybeBy (conv env)) m m'
+            eqMapsBy (eqMaybeBy (convImpl env)) m m'
         (VCombine _ t u, VCombine _ t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VCombineTypes t u, VCombineTypes t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VPrefer t u, VPrefer t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VMerge t u _, VMerge t' u' _) ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VToMap t _, VToMap t' _) ->
-            conv env t t'
+            convImpl env t t'
         (VShowConstructor t, VShowConstructor t') ->
-            conv env t t'
+            convImpl env t t'
         (VField t k, VField t' k') ->
-            conv env t t' && k == k'
+            convImpl env t t' && k == k'
         (VProject t (Left ks), VProject t' (Left ks')) ->
-            conv env t t' && ks == ks'
+            convImpl env t t' && ks == ks'
         (VProject t (Right e), VProject t' (Right e')) ->
-            conv env t t' && conv env e e'
+            convImpl env t t' && convImpl env e e'
         (VAssert t, VAssert t') ->
-            conv env t t'
+            convImpl env t t'
         (VEquivalent t u, VEquivalent t' u') ->
-            conv env t t' && conv env u u'
+            convImpl env t t' && convImpl env u u'
         (VInject m k mt, VInject m' k' mt') ->
-            eqMapsBy (eqMaybeBy (conv env)) m m' && k == k' && eqMaybeBy (conv env) mt mt'
+            eqMapsBy (eqMaybeBy (convImpl env)) m m' && k == k' && eqMaybeBy (convImpl env) mt mt'
         (VEmbed a, VEmbed a') ->
             a == a'
         (_, _) ->
@@ -1389,16 +1488,16 @@ conv !env t0 t0' =
 
     convChunks :: VChunks a -> VChunks a -> Bool
     convChunks (VChunks xys z) (VChunks xys' z') =
-      eqListBy (\(x, y) (x', y') -> x == x' && conv env y y') xys xys' && z == z'
+      eqListBy (\(x, y) (x', y') -> x == x' && convImpl env y y') xys xys' && z == z'
     {-# INLINE convChunks #-}
 
     convSkip :: Text -> Val a -> Val a -> Bool
-    convSkip x = conv (Skip env x)
+    convSkip x = convImpl (skip env x)
     {-# INLINE convSkip #-}
 
 judgmentallyEqual :: Eq a => Expr s a -> Expr t a -> Bool
 judgmentallyEqual (Syntax.denote -> t) (Syntax.denote -> u) =
-    conv Empty (eval Empty t) (eval Empty u)
+    convImpl Empty (evalImpl Empty t) (evalImpl Empty u)
 {-# INLINABLE judgmentallyEqual #-}
 
 data Names
@@ -1407,9 +1506,9 @@ data Names
   deriving Show
 
 envNames :: Environment a -> Names
-envNames Empty = EmptyNames
-envNames (Imports _) = EmptyNames
-envNames (Skip   env x  ) = Bind (envNames env) x
+envNames Empty              = EmptyNames
+envNames (Imports _)      = EmptyNames
+envNames (Skip   env x) = Bind (envNames env) x
 envNames (Extend env x _) = Bind (envNames env) x
 
 -- | Resolve an 'Embed' by walking to 'Imports'.  'Empty' leaves it embedded,
@@ -1426,212 +1525,778 @@ countNames x = go 0
     go !acc EmptyNames         = acc
     go  acc (Bind env x') = go (if x == x' then acc + 1 else acc) env
 
--- | Quote a value into beta-normal form.
-quote :: forall a. Eq a => Names -> Val a -> Expr Void a
-quote !env !t0 =
-    case t0 of
-        VConst k ->
-            Const k
-        VVar !x !i ->
-            Var (V x (countNames x env - i - 1))
-        VApp t u ->
-            quote env t `qApp` u
-        VLam a (freshClosure -> (x, v, t)) ->
-            Lam
-                mempty
-                (Syntax.makeFunctionBinding x (quote env a))
-                (quoteBind x (instantiate t v))
-        VHLam i t ->
-            case i of
-                Typed (fresh -> (x, v)) a ->
-                    Lam mempty
-                        (Syntax.makeFunctionBinding x (quote env a))
-                        (quoteBind x (t v))
-                Prim ->
-                    quote env (t VPrimVar)
-                NaturalSubtractZero ->
-                    App NaturalSubtract (NaturalLit 0)
-                TextReplaceEmpty ->
-                    App TextReplace (TextLit (Chunks [] ""))
-                TextReplaceEmptyArgument replacement ->
-                    App (App TextReplace (TextLit (Chunks [] "")))
-                        (quote env replacement)
+-- | Quote memo key: the value's heap identity plus the name-spine it is quoted
+-- under. The same thunk under two different binders is not the same node,
+-- because de Bruijn indices depend on that spine.
+data QuoteKey a = QuoteKey !(StableName (Val a)) !(StableName Names)
 
-        VPi a (freshClosure -> (x, v, b)) ->
-            Pi mempty x (quote env a) (quoteBind x (instantiate b v))
-        VHPi (fresh -> (x, v)) a b ->
-            Pi mempty x (quote env a) (quoteBind x (b v))
-        VBool ->
-            Bool
-        VBoolLit b ->
-            BoolLit b
-        VBoolAnd t u ->
-            BoolAnd (quote env t) (quote env u)
-        VBoolOr t u ->
-            BoolOr (quote env t) (quote env u)
-        VBoolEQ t u ->
-            BoolEQ (quote env t) (quote env u)
-        VBoolNE t u ->
-            BoolNE (quote env t) (quote env u)
-        VBoolIf t u v ->
-            BoolIf (quote env t) (quote env u) (quote env v)
-        VBytes ->
-            Bytes
-        VBytesLit b ->
-            BytesLit b
-        VNatural ->
-            Natural
-        VNaturalLit n ->
-            NaturalLit n
-        VNaturalFold a t u v ->
-            NaturalFold `qApp` a `qApp` t `qApp` u `qApp` v
-        VNaturalBuild t ->
-            NaturalBuild `qApp` t
-        VNaturalIsZero t ->
-            NaturalIsZero `qApp` t
-        VNaturalEven t ->
-            NaturalEven `qApp` t
-        VNaturalOdd t ->
-            NaturalOdd `qApp` t
-        VNaturalToInteger t ->
-            NaturalToInteger `qApp` t
-        VNaturalShow t ->
-            NaturalShow `qApp` t
-        VNaturalPlus t u ->
-            NaturalPlus (quote env t) (quote env u)
-        VNaturalTimes t u ->
-            NaturalTimes (quote env t) (quote env u)
-        VNaturalSubtract x y ->
-            NaturalSubtract `qApp` x `qApp` y
-        VInteger ->
-            Integer
-        VIntegerLit n ->
-            IntegerLit n
-        VIntegerClamp t ->
-            IntegerClamp `qApp` t
-        VIntegerNegate t ->
-            IntegerNegate `qApp` t
-        VIntegerShow t ->
-            IntegerShow `qApp` t
-        VIntegerToDouble t ->
-            IntegerToDouble `qApp` t
-        VDouble ->
-            Double
-        VDoubleLit n ->
-            DoubleLit n
-        VDoubleShow t ->
-            DoubleShow `qApp` t
-        VText ->
-            Text
-        VTextLit (VChunks xys z) ->
-            TextLit (Chunks (fmap (fmap (quote env)) xys) z)
-        VTextAppend t u ->
-            TextAppend (quote env t) (quote env u)
-        VTextShow t ->
-            TextShow `qApp` t
-        VTextReplace a b c ->
-            TextReplace `qApp` a `qApp` b `qApp` c
-        VDate ->
-            Date
-        VDateLiteral d ->
-            DateLiteral d
-        VDateShow t ->
-            DateShow `qApp` t
-        VTime ->
-            Time
-        VTimeLiteral hh mm ss frac p ->
-            TimeLiteral hh mm ss frac p
-        VTimeShow t ->
-            TimeShow `qApp` t
-        VTimeZone ->
-            TimeZone
-        VTimeZoneLiteral z ->
-            TimeZoneLiteral z
-        VTimeZoneShow t ->
-            TimeZoneShow `qApp` t
-        VList t ->
-            List `qApp` t
-        VListLit ma ts ->
-            ListLit (fmap (quote env) ma) (fmap (quote env) ts)
-        VListAppend t u ->
-            ListAppend (quote env t) (quote env u)
-        VListBuild a t ->
-            ListBuild `qApp` a `qApp` t
-        VListFold a l t u v ->
-            ListFold `qApp` a `qApp` l `qApp` t `qApp` u `qApp` v
-        VListLength a t ->
-            ListLength `qApp` a `qApp` t
-        VListHead a t ->
-            ListHead `qApp` a `qApp` t
-        VListLast a t ->
-            ListLast `qApp` a `qApp` t
-        VListIndexed a t ->
-            ListIndexed `qApp` a `qApp` t
-        VListReverse a t ->
-            ListReverse `qApp` a `qApp` t
-        VOptional a ->
-            Optional `qApp` a
-        VSome t ->
-            Some (quote env t)
-        VNone t ->
-            None `qApp` t
-        VRecord m ->
-            Record (fmap quoteRecordField m)
-        VRecordLit m ->
-            RecordLit (fmap quoteRecordField m)
-        VUnion m ->
-            Union (fmap (fmap (quote env)) m)
-        VCombine mk t u ->
-            Combine mempty mk (quote env t) (quote env u)
-        VCombineTypes t u ->
-            CombineTypes mempty (quote env t) (quote env u)
-        VPrefer t u ->
-            Prefer mempty PreferFromSource (quote env t) (quote env u)
-        VMerge t u ma ->
-            Merge (quote env t) (quote env u) (fmap (quote env) ma)
-        VToMap t ma ->
-            ToMap (quote env t) (fmap (quote env) ma)
-        VShowConstructor t ->
-            ShowConstructor (quote env t)
-        VField t k ->
-            Field (quote env t) $ Syntax.makeFieldSelection k
-        VProject t p ->
-            Project (quote env t) (first Dhall.Set.toList (fmap (quote env) p))
-        VAssert t ->
-            Assert (quote env t)
-        VEquivalent t u ->
-            Equivalent mempty (quote env t) (quote env u)
-        VWith e ks v ->
-            With (quote env e) ks (quote env v)
-        VInject m k Nothing ->
-            Field (Union (fmap (fmap (quote env)) m)) $ Syntax.makeFieldSelection k
-        VInject m k (Just t) ->
-            Field (Union (fmap (fmap (quote env)) m)) (Syntax.makeFieldSelection k) `qApp` t
-        VEmbed a ->
-            Embed a
-        VPrimVar ->
-            error errorMsg
+instance Eq (QuoteKey a) where
+    QuoteKey v n == QuoteKey v' n' = v == v' && n == n'
+
+instance Hashable (QuoteKey a) where
+    hashWithSalt salt (QuoteKey v n) =
+        hashWithSalt (hashWithSalt salt (hashStableName v)) (hashStableName n)
+
+-- | Quote a value to a physically shared 'Expr'.
+quote :: forall a. Eq a => Names -> Val a -> Expr Void a
+quote env t0 = DAG.toSharedExpr (quoteToGraph env t0)
+
+-- | Quote straight to a canonical graph. Does not rebuild an 'Expr'.
+quoteToGraph :: forall a. Eq a => Names -> Val a -> DAG.CoreGraph a
+quoteToGraph env t0 = runST $ do
+    b <- DAG.newBuilder DAG.SharingOn
+    nid <- quoteGraph b env t0
+    DAG.freeze b nid
+
+-- | Quote into an existing intern builder. Child nodes are interned before parents.
+quoteGraph :: forall s a. Eq a => DAG.Builder s a -> Names -> Val a -> ST s DAG.NodeId
+quoteGraph b env0 val0 = do
+    ref <- newSTRef (HashMap.empty :: HashMap.HashMap (QuoteKey a) DAG.NodeId)
+    go ref env0 val0
   where
-    fresh :: Text -> (Text, Val a)
-    fresh x = (x, VVar x (countNames x env))
+    internN = DAG.intern b
+
+    -- Local to this quote. A shared thunk is interned once; later occurrences
+    -- reuse its NodeId. The memo is local to this quote.
+    --
+    -- Only constructors that are large or commonly shared take a StableName.
+    -- Atoms, variables, and small operators are interned directly.
+    go
+        :: STRef s (HashMap.HashMap (QuoteKey a) DAG.NodeId)
+        -> Names
+        -> Val a
+        -> ST s DAG.NodeId
+    go ref !env !t0
+        | shareQuote t0 = do
+            sn <- unsafeIOToST (makeStableName t0)
+            nsn <- unsafeIOToST (makeStableName env)
+            let key = QuoteKey sn nsn
+            seen <- readSTRef ref
+            case HashMap.lookup key seen of
+                Just nid -> return nid
+                Nothing -> do
+                    nid <- goUncached ref env t0
+                    modifySTRef' ref (HashMap.insert key nid)
+                    return nid
+        | otherwise = goUncached ref env t0
+
+    shareQuote :: Val a -> Bool
+    shareQuote = \case
+        VApp _ _ -> True
+        VLam _ _ -> True
+        VHLam _ _ -> True
+        VPi _ _ -> True
+        VHPi _ _ _ -> True
+        VPiND _ _ _ -> True
+        VListLit _ _ -> True
+        VListAppend _ _ -> True
+        VRecord _ -> True
+        VRecordLit _ -> True
+        VUnion _ -> True
+        VTextLit _ -> True
+        VMerge _ _ _ -> True
+        VPrefer _ _ -> True
+        VCombine _ _ _ -> True
+        VCombineTypes _ _ -> True
+        _ -> False
+
+    goUncached
+        :: STRef s (HashMap.HashMap (QuoteKey a) DAG.NodeId)
+        -> Names
+        -> Val a
+        -> ST s DAG.NodeId
+    goUncached ref !env !t0 =
+        case t0 of
+            VConst k ->
+                internN (DAG.CConst k)
+            VVar !x !i ->
+                internN (DAG.CVar (V x (countNames x env - i - 1)))
+            VApp t u -> do
+                t' <- go ref env t
+                qApp ref env t' u
+            VLam a (freshClosure env -> (x, v, t)) -> do
+                a' <- go ref env a
+                body <- go ref (Bind env x) (instantiate t v)
+                internN (DAG.CLam x a' body)
+            VHLam i t ->
+                case i of
+                    Typed (fresh env -> (x, v)) a -> do
+                        a' <- go ref env a
+                        body <- go ref (Bind env x) (t v)
+                        internN (DAG.CLam x a' body)
+                    Prim ->
+                        go ref env (t VPrimVar)
+                    NaturalSubtractZero -> do
+                        f <- primitiveVar env "Natural/subtract"
+                        z <- internN (DAG.CNaturalLit 0)
+                        internN (DAG.CApp f z)
+                    TextReplaceEmpty -> do
+                        f <- primitiveVar env "Text/replace"
+                        z <- internN (DAG.CTextLit [] "")
+                        internN (DAG.CApp f z)
+                    TextReplaceEmptyArgument replacement -> do
+                        f <- primitiveVar env "Text/replace"
+                        z <- internN (DAG.CTextLit [] "")
+                        app <- internN (DAG.CApp f z)
+                        r <- go ref env replacement
+                        internN (DAG.CApp app r)
+            VPi a (freshClosure env -> (x, v, t)) -> do
+                a' <- go ref env a
+                body <- go ref (Bind env x) (instantiate t v)
+                internN (DAG.CPi x a' body)
+            VHPi (fresh env -> (x, v)) a t -> do
+                a' <- go ref env a
+                body <- go ref (Bind env x) (t v)
+                internN (DAG.CPi x a' body)
+            VPiND x a t -> do
+                a' <- go ref env a
+                body <- go ref (Bind env x) t
+                internN (DAG.CPi x a' body)
+            VBool ->
+                internN DAG.CBool
+            VBoolLit x ->
+                internN (DAG.CBoolLit x)
+            VBoolAnd t u ->
+                bin ref env DAG.CBoolAnd t u
+            VBoolOr t u ->
+                bin ref env DAG.CBoolOr t u
+            VBoolEQ t u ->
+                bin ref env DAG.CBoolEQ t u
+            VBoolNE t u ->
+                bin ref env DAG.CBoolNE t u
+            VBoolIf t u v -> do
+                t' <- go ref env t
+                u' <- go ref env u
+                v' <- go ref env v
+                internN (DAG.CBoolIf t' u' v')
+            VBytes ->
+                internN DAG.CBytes
+            VBytesLit x ->
+                internN (DAG.CBytesLit x)
+            VNatural ->
+                internN DAG.CNatural
+            VNaturalLit n ->
+                internN (DAG.CNaturalLit n)
+            VNaturalFold a t u v ->
+                primApps ref env "Natural/fold" [a, t, u, v]
+            VNaturalBuild t ->
+                primApps ref env "Natural/build" [t]
+            VNaturalIsZero t ->
+                primApps ref env "Natural/isZero" [t]
+            VNaturalEven t ->
+                primApps ref env "Natural/even" [t]
+            VNaturalOdd t ->
+                primApps ref env "Natural/odd" [t]
+            VNaturalToInteger t ->
+                primApps ref env "Natural/toInteger" [t]
+            VNaturalShow t ->
+                primApps ref env "Natural/show" [t]
+            VNaturalPlus t u ->
+                bin ref env DAG.CNaturalPlus t u
+            VNaturalTimes t u ->
+                bin ref env DAG.CNaturalTimes t u
+            VNaturalSubtract x y ->
+                primApps ref env "Natural/subtract" [x, y]
+            VInteger ->
+                internN DAG.CInteger
+            VIntegerLit n ->
+                internN (DAG.CIntegerLit n)
+            VIntegerClamp t ->
+                primApps ref env "Integer/clamp" [t]
+            VIntegerNegate t ->
+                primApps ref env "Integer/negate" [t]
+            VIntegerShow t ->
+                primApps ref env "Integer/show" [t]
+            VIntegerToDouble t ->
+                primApps ref env "Integer/toDouble" [t]
+            VDouble ->
+                internN DAG.CDouble
+            VDoubleLit n ->
+                internN (DAG.CDoubleLit n)
+            VDoubleShow t ->
+                primApps ref env "Double/show" [t]
+            VText ->
+                internN DAG.CText
+            VTextLit (VChunks xys z) -> do
+                chunks <- for xys $ \(t, e) -> (,) t <$> go ref env e
+                internN (DAG.CTextLit chunks z)
+            VTextAppend t u ->
+                bin ref env DAG.CTextAppend t u
+            VTextShow t ->
+                primApps ref env "Text/show" [t]
+            VTextReplace a c d ->
+                primApps ref env "Text/replace" [a, c, d]
+            VDate ->
+                internN DAG.CDate
+            VDateLiteral d ->
+                internN (DAG.CDateLiteral d)
+            VDateShow t ->
+                primApps ref env "Date/show" [t]
+            VTime ->
+                internN DAG.CTime
+            VTimeLiteral hh mm ss frac p ->
+                internN (DAG.CTimeLiteral hh mm ss frac p)
+            VTimeShow t ->
+                primApps ref env "Time/show" [t]
+            VTimeZone ->
+                internN DAG.CTimeZone
+            VTimeZoneLiteral z ->
+                internN (DAG.CTimeZoneLiteral z)
+            VTimeZoneShow t ->
+                primApps ref env "TimeZone/show" [t]
+            VList t -> do
+                list <- internN DAG.CList
+                qApp ref env list t
+            VListLit ma ts -> do
+                ma' <- traverse (go ref env) ma
+                ts' <- traverse (go ref env) (toList ts)
+                internN (DAG.CListLit ma' ts')
+            VListAppend t u ->
+                bin ref env DAG.CListAppend t u
+            VListBuild a t ->
+                primApps ref env "List/build" [a, t]
+            VListFold a l t u v ->
+                primApps ref env "List/fold" [a, l, t, u, v]
+            VListLength a t ->
+                primApps ref env "List/length" [a, t]
+            VListHead a t ->
+                primApps ref env "List/head" [a, t]
+            VListLast a t ->
+                primApps ref env "List/last" [a, t]
+            VListIndexed a t ->
+                primApps ref env "List/indexed" [a, t]
+            VListReverse a t ->
+                primApps ref env "List/reverse" [a, t]
+            VOptional a -> do
+                opt <- internN DAG.COptional
+                qApp ref env opt a
+            VSome t ->
+                go ref env t >>= internN . DAG.CSome
+            VNone t -> do
+                none <- internN DAG.CNone
+                qApp ref env none t
+            VRecord m -> do
+                kvs <- for (Map.toList m) $ \(k, v) -> (,) k <$> go ref env v
+                internN (DAG.CRecord kvs)
+            VRecordLit m -> do
+                kvs <- for (Map.toList m) $ \(k, v) -> (,) k <$> go ref env v
+                internN (DAG.CRecordLit kvs)
+            VUnion m -> do
+                kvs <- for (Map.toList m) $ \(k, mv) -> (,) k <$> traverse (go ref env) mv
+                internN (DAG.CUnion kvs)
+            VCombine mk t u -> do
+                t' <- go ref env t
+                u' <- go ref env u
+                internN (DAG.CCombine mk t' u')
+            VCombineTypes t u ->
+                bin ref env DAG.CCombineTypes t u
+            VPrefer t u -> do
+                t' <- go ref env t
+                u' <- go ref env u
+                internN (DAG.CPrefer PreferFromSource t' u')
+            VMerge t u ma -> do
+                t' <- go ref env t
+                u' <- go ref env u
+                ma' <- traverse (go ref env) ma
+                internN (DAG.CMerge t' u' ma')
+            VToMap t ma -> do
+                t' <- go ref env t
+                ma' <- traverse (go ref env) ma
+                internN (DAG.CToMap t' ma')
+            VShowConstructor t ->
+                go ref env t >>= internN . DAG.CShowConstructor
+            VField t k -> do
+                t' <- go ref env t
+                internN (DAG.CField t' k)
+            VProject t p -> do
+                t' <- go ref env t
+                p' <- case p of
+                    Left ks -> return (Left (Dhall.Set.toList ks))
+                    Right e -> Right <$> go ref env e
+                internN (DAG.CProject t' p')
+            VAssert t ->
+                go ref env t >>= internN . DAG.CAssert
+            VEquivalent t u ->
+                bin ref env DAG.CEquivalent t u
+            VWith e ks v -> do
+                e' <- go ref env e
+                v' <- go ref env v
+                internN (DAG.CWith e' ks v')
+            VInject m k Nothing -> do
+                kvs <- for (Map.toList m) $ \(l, mv) -> (,) l <$> traverse (go ref env) mv
+                union <- internN (DAG.CUnion kvs)
+                internN (DAG.CField union k)
+            VInject m k (Just t) -> do
+                kvs <- for (Map.toList m) $ \(l, mv) -> (,) l <$> traverse (go ref env) mv
+                union <- internN (DAG.CUnion kvs)
+                field <- internN (DAG.CField union k)
+                qApp ref env field t
+            VEmbed a ->
+                internN (DAG.CEmbed a)
+            VPrimVar ->
+                error errorMsg
+
+    fresh :: Names -> Text -> (Text, Val a)
+    fresh env x = (x, VVar x (countNames x env))
     {-# INLINE fresh #-}
 
-    freshClosure :: Closure a -> (Text, Val a, Closure a)
-    freshClosure closure@(Closure x _ _) = (x, snd (fresh x), closure)
+    freshClosure :: Names -> Closure a -> (Text, Val a, Closure a)
+    freshClosure env closure@(Closure x _ _) = (x, snd (fresh env x), closure)
     {-# INLINE freshClosure #-}
 
-    quoteBind :: Text -> Val a -> Expr Void a
-    quoteBind x = quote (Bind env x)
-    {-# INLINE quoteBind #-}
-
-    qApp :: Expr Void a -> Val a -> Expr Void a
-    qApp t VPrimVar = t
-    qApp t u        = App t (quote env u)
+    qApp
+        :: STRef s (HashMap.HashMap (QuoteKey a) DAG.NodeId)
+        -> Names
+        -> DAG.NodeId
+        -> Val a
+        -> ST s DAG.NodeId
+    qApp _ _ t VPrimVar = return t
+    qApp ref env t u = do
+        u' <- go ref env u
+        internN (DAG.CApp t u')
     {-# INLINE qApp #-}
 
-    quoteRecordField :: Val a -> RecordField Void a
-    quoteRecordField = Syntax.makeRecordField . quote env
-    {-# INLINE quoteRecordField #-}
+    bin
+        :: STRef s (HashMap.HashMap (QuoteKey a) DAG.NodeId)
+        -> Names
+        -> (DAG.NodeId -> DAG.NodeId -> DAG.CoreNode a)
+        -> Val a
+        -> Val a
+        -> ST s DAG.NodeId
+    bin ref env cons t u = do
+        t' <- go ref env t
+        u' <- go ref env u
+        internN (cons t' u')
+
+    primitiveVar :: Names -> Text -> ST s DAG.NodeId
+    primitiveVar env name =
+        internN (DAG.CVar (V name (countNames name env)))
+
+    primApps
+        :: STRef s (HashMap.HashMap (QuoteKey a) DAG.NodeId)
+        -> Names
+        -> Text
+        -> [Val a]
+        -> ST s DAG.NodeId
+    primApps ref env name args = do
+        f0 <- primitiveVar env name
+        foldM (\f arg -> qApp ref env f arg) f0 args
+
+
+-- | Predefined functions implemented as ordinary variables with known names.
+-- Parsing, pretty-printing, and CBOR treat them as plain variables.  Evaluation
+-- and type-checking recognize a free name (De Bruijn leftover 0) via these
+-- tables, including after a binder of the same name is peeled (@x@1).
+data BuiltinPrim a = BuiltinPrim
+    { primName :: Text
+    , primType :: Val a
+    , primVal  :: Val a
+    }
+
+unboundPrimitives :: Eq a => [BuiltinPrim a]
+unboundPrimitives =
+    [ BuiltinPrim "Natural/fold"      naturalFoldType      naturalFoldVal
+    , BuiltinPrim "Natural/build"     naturalBuildType     naturalBuildVal
+    , BuiltinPrim "Natural/isZero"    (VNatural ~> VBool)  naturalIsZeroVal
+    , BuiltinPrim "Natural/even"      (VNatural ~> VBool)  naturalEvenVal
+    , BuiltinPrim "Natural/odd"       (VNatural ~> VBool)  naturalOddVal
+    , BuiltinPrim "Natural/toInteger" (VNatural ~> VInteger) naturalToIntegerVal
+    , BuiltinPrim "Natural/show"      (VNatural ~> VText)  naturalShowVal
+    , BuiltinPrim "Natural/subtract"  (VNatural ~> VNatural ~> VNatural) naturalSubtractVal
+    , BuiltinPrim "Integer/clamp"     (VInteger ~> VNatural) integerClampVal
+    , BuiltinPrim "Integer/negate"    (VInteger ~> VInteger) integerNegateVal
+    , BuiltinPrim "Integer/show"      (VInteger ~> VText)  integerShowVal
+    , BuiltinPrim "Integer/toDouble"  (VInteger ~> VDouble) integerToDoubleVal
+    , BuiltinPrim "Double/show"       (VDouble ~> VText)   doubleShowVal
+    , BuiltinPrim "Text/replace"      textReplaceType      textReplaceVal
+    , BuiltinPrim "Text/show"         (VText ~> VText)     textShowVal
+    , BuiltinPrim "Date/show"         (VDate ~> VText)     dateShowVal
+    , BuiltinPrim "Time/show"         (VTime ~> VText)     timeShowVal
+    , BuiltinPrim "TimeZone/show"     (VTimeZone ~> VText) timeZoneShowVal
+    , BuiltinPrim "List/build"        listBuildType        listBuildVal
+    , BuiltinPrim "List/fold"         listFoldType         listFoldVal
+    , BuiltinPrim "List/length"       listLengthType       listLengthVal
+    , BuiltinPrim "List/head"         listHeadType         listHeadVal
+    , BuiltinPrim "List/last"         listLastType         listLastVal
+    , BuiltinPrim "List/indexed"      listIndexedType      listIndexedVal
+    , BuiltinPrim "List/reverse"      listReverseType      listReverseVal
+    ]
+  where
+    naturalFoldType =
+            VNatural
+        ~>  VHPi "natural" (VConst Type) (\natural ->
+                VHPi "succ" (natural ~> natural) (\_succ ->
+                    VHPi "zero" natural (\_zero ->
+                        natural
+                    )
+                )
+            )
+
+    naturalBuildType =
+            VHPi "natural" (VConst Type) (\natural ->
+                VHPi "succ" (natural ~> natural) (\_succ ->
+                    VHPi "zero" natural (\_zero ->
+                        natural
+                    )
+                )
+            )
+        ~>  VNatural
+
+    textReplaceType =
+        VHPi "needle" VText (\_needle ->
+            VHPi "replacement" VText (\_replacement ->
+                VHPi "haystack" VText (\_haystack ->
+                    VText
+                )
+            )
+        )
+
+    listBuildType =
+        VHPi "a" (VConst Type) (\a ->
+            VHPi "_"
+                (VHPi "list" (VConst Type) (\list ->
+                    VHPi "cons" (a ~> list ~> list) (\_ ->
+                        VHPi "nil" list (\_ -> list)
+                    )
+                ))
+                (\_ -> VList a)
+        )
+
+    listFoldType =
+        VHPi "a" (VConst Type) (\a ->
+            VHPi "_" (VList a) (\_as ->
+                VHPi "list" (VConst Type) (\list ->
+                    VHPi "cons" (a ~> list ~> list) (\_ ->
+                        VHPi "nil" list (\_ ->
+                            list
+                        )
+                    )
+                )
+            )
+        )
+
+    listLengthType =
+        VHPi "a" (VConst Type) (\a -> VList a ~> VNatural)
+
+    listHeadType =
+        VHPi "a" (VConst Type) (\a -> VList a ~> VOptional a)
+
+    listLastType =
+        VHPi "a" (VConst Type) (\a -> VList a ~> VOptional a)
+
+    listIndexedType =
+        VHPi "a" (VConst Type) (\a ->
+            VList a
+            ~> VList
+                (VRecord
+                    (Map.fromList
+                        [ ("index", VNatural)
+                        , ("value", a)
+                        ]
+                    )
+                )
+        )
+
+    listReverseType =
+        VHPi "a" (VConst Type) (\a -> VList a ~> VList a)
+
+    naturalFoldVal =
+        VPrim $ \n ->
+        VPrim $ \natural ->
+        VPrim $ \succ ->
+        VPrim $ \zero ->
+        let inert = VNaturalFold n natural succ zero
+        in  case zero of
+            VPrimVar -> inert
+            _ -> case succ of
+                VPrimVar -> inert
+                _ -> case natural of
+                    VPrimVar -> inert
+                    _ -> case n of
+                        VNaturalLit n' ->
+                            -- Use an `Integer` for the loop, due to the
+                            -- following issue:
+                            --
+                            -- https://github.com/ghcjs/ghcjs/issues/782
+                            --
+                            -- Bang `next` with `forceAccWHNF` at the fold
+                            -- type: list spines; non-list record fields
+                            -- (ListBench Naturals). List-typed record
+                            -- fields stay lazy (IterateAlt inner lists).
+                            -- Lazy `VHLam` cons / list-binder `VLam` keep
+                            -- Iterate *elements* unforced (#2831). The
+                            -- `succ acc ≡ acc` shortcut stays
+                            -- `boundedType`-only.
+                            let steps = fromIntegral n' :: Integer
+                            in  if boundedType natural
+                                then shortcutFold steps
+                                else strictFold steps
+                              where
+                                shortcutFold = go zero
+                                  where
+                                    go !acc 0 = acc
+                                    go !acc m =
+                                        let !next = forceAccWHNF natural (vApp succ acc)
+                                            -- Use structural conversion only.
+                                        in  if convBody Empty next acc
+                                            then acc
+                                            else go next (m - 1)
+                                strictFold = go zero
+                                  where
+                                    go !acc 0 = acc
+                                    go !acc m =
+                                        let !next = forceAccWHNF natural (vApp succ acc)
+                                        in  go next (m - 1)
+                        _ -> inert
+
+    naturalBuildVal =
+        VPrim $ \case
+            VPrimVar ->
+                VNaturalBuild VPrimVar
+            t ->       t
+                `vApp` VNatural
+                `vApp` VHLam (Typed "n" VNatural) (\n -> vNaturalPlus n (VNaturalLit 1))
+                `vApp` VNaturalLit 0
+
+    naturalIsZeroVal = VPrim $ \case
+        VNaturalLit n -> VBoolLit (n == 0)
+        n             -> VNaturalIsZero n
+
+    naturalEvenVal = VPrim $ \case
+        VNaturalLit n -> VBoolLit (even n)
+        n             -> VNaturalEven n
+
+    naturalOddVal = VPrim $ \case
+        VNaturalLit n -> VBoolLit (odd n)
+        n             -> VNaturalOdd n
+
+    naturalToIntegerVal = VPrim $ \case
+        VNaturalLit n -> VIntegerLit (fromIntegral n)
+        n             -> VNaturalToInteger n
+
+    naturalShowVal = VPrim $ \case
+        VNaturalLit n -> VTextLit (VChunks [] (Text.pack (show n)))
+        n             -> VNaturalShow n
+
+    naturalSubtractVal = VPrim $ \case
+        VNaturalLit 0 ->
+            VHLam NaturalSubtractZero id
+        x@(VNaturalLit m) ->
+            VPrim $ \case
+                VNaturalLit n
+                    | n >= m ->
+                        -- Use an `Integer` for the subtraction, due to:
+                        -- https://github.com/ghcjs/ghcjs/issues/782
+                        VNaturalLit (fromIntegral (subtract (fromIntegral m :: Integer) (fromIntegral n :: Integer)))
+                    | otherwise -> VNaturalLit 0
+                y -> VNaturalSubtract x y
+        x ->
+            VPrim $ \case
+                VNaturalLit 0    -> VNaturalLit 0
+                y | convImpl Empty x y -> VNaturalLit 0
+                y                  -> VNaturalSubtract x y
+
+    integerClampVal =
+        VPrim $ \case
+            VIntegerLit n
+                | 0 <= n    -> VNaturalLit (fromInteger n)
+                | otherwise -> VNaturalLit 0
+            n -> VIntegerClamp n
+
+    integerNegateVal =
+        VPrim $ \case
+            VIntegerLit n -> VIntegerLit (negate n)
+            n             -> VIntegerNegate n
+
+    integerShowVal =
+        VPrim $ \case
+            VIntegerLit n
+                | 0 <= n    -> VTextLit (VChunks [] (Text.pack ('+':show n)))
+                | otherwise -> VTextLit (VChunks [] (Text.pack (show n)))
+            n -> VIntegerShow n
+
+    integerToDoubleVal =
+        VPrim $ \case
+            VIntegerLit n -> VDoubleLit (DhallDouble (read (show n)))
+            -- `(read . show)` is used instead of `fromInteger`
+            -- because `read` uses the correct rounding rule.
+            -- See https://gitlab.haskell.org/ghc/ghc/issues/17231.
+            n             -> VIntegerToDouble n
+
+    doubleShowVal =
+        VPrim $ \case
+            VDoubleLit (DhallDouble n) -> VTextLit (VChunks [] (Text.pack (show n)))
+            n                          -> VDoubleShow n
+
+    textShowVal =
+        VPrim $ \case
+            VTextLit (VChunks [] x) -> VTextLit (VChunks [] (textShow x))
+            t                       -> VTextShow t
+
+    textReplaceVal =
+        VPrim $ \needle ->
+        let hLamInfo0 = case needle of
+                VTextLit (VChunks [] "") -> TextReplaceEmpty
+                _                        -> Prim
+
+        in  VHLam hLamInfo0 $ \replacement ->
+        let hLamInfo1 = case needle of
+                VTextLit (VChunks [] "") ->
+                    TextReplaceEmptyArgument replacement
+                _ ->
+                    Prim
+        in  VHLam hLamInfo1 $ \haystack ->
+                case needle of
+                    VTextLit (VChunks [] "") ->
+                        haystack
+
+                    VTextLit (VChunks [] needleText) ->
+                        case haystack of
+                            VTextLit (VChunks [] haystackText) ->
+                                case replacement of
+                                    VTextLit (VChunks [] replacementText) ->
+                                        VTextLit $ VChunks []
+                                            (Text.replace
+                                                needleText
+                                                replacementText
+                                                haystackText
+                                            )
+                                    _ ->
+                                        VTextLit
+                                            (vTextReplace
+                                                needleText
+                                                replacement
+                                                haystackText
+                                            )
+                            _ ->
+                                VTextReplace needle replacement haystack
+                    _ ->
+                        VTextReplace needle replacement haystack
+
+    dateShowVal =
+        VPrim $ \case
+            VDateLiteral d -> VTextLit (VChunks [] (dateShow d))
+            t              -> VDateShow t
+
+    timeShowVal =
+        VPrim $ \case
+            VTimeLiteral hh mm ss frac p -> VTextLit (VChunks [] (timeShow hh mm ss frac p))
+            t                            -> VTimeShow t
+
+    timeZoneShowVal =
+        VPrim $ \case
+            VTimeZoneLiteral d -> VTextLit (VChunks [] (timezoneShow d))
+            t                  -> VTimeZoneShow t
+
+    listBuildVal =
+        VPrim $ \a ->
+        VPrim $ \case
+            VPrimVar ->
+                VListBuild a VPrimVar
+            t ->       t
+                `vApp` VList a
+                -- Constructor: must not force `x`. Laziness is `vApp`'s
+                -- `VHLam` branch (a `~x` pattern here cannot undo `vApp !u`).
+                `vApp` VHLam (Typed "a" a) (\x ->
+                       VHLam (Typed "as" (VList a)) (\as ->
+                       vListAppend (VListLit Nothing (pure x)) as))
+                `vApp` VListLit (Just (VList a)) mempty
+
+    listFoldVal =
+        VPrim $ \a ->
+        VPrim $ \as ->
+        VPrim $ \list ->
+        VPrim $ \cons ->
+        VPrim $ \nil ->
+        let inert = VListFold a as list cons nil
+        in  case nil of
+            VPrimVar -> inert
+            _ -> case cons of
+                VPrimVar -> inert
+                _ -> case list of
+                    VPrimVar -> inert
+                    _ -> case a of
+                        VPrimVar -> inert
+                        _ -> case as of
+                            VListLit _ as' ->
+                                foldr' (\x b -> cons `vApp` x `vApp` b) nil as'
+                            _ -> inert
+
+    listLengthVal =
+        VPrim $ \ a ->
+        VPrim $ \case
+            VListLit _ as -> VNaturalLit (fromIntegral (Sequence.length as))
+            as            -> VListLength a as
+
+    listHeadVal =
+        VPrim $ \ a ->
+        VPrim $ \case
+            VListLit _ as ->
+                case Sequence.viewl as of
+                    y :< _ -> VSome y
+                    _      -> VNone a
+            as ->
+                VListHead a as
+
+    listLastVal =
+        VPrim $ \ a ->
+        VPrim $ \case
+            VListLit _ as ->
+                case Sequence.viewr as of
+                    _ :> t -> VSome t
+                    _      -> VNone a
+            as -> VListLast a as
+
+    listIndexedVal =
+        VPrim $ \ a ->
+        VPrim $ \case
+            VListLit _ as ->
+                let a' =
+                        if null as
+                        then Just (VList (VRecord (Map.unorderedFromList [("index", VNatural), ("value", a)])))
+                        else Nothing
+
+                    as' =
+                        Sequence.mapWithIndex
+                            (\i t ->
+                                VRecordLit
+                                    (Map.unorderedFromList
+                                        [ ("index", VNaturalLit (fromIntegral i))
+                                        , ("value", t)
+                                        ]
+                                    )
+                            )
+                            as
+
+                    in  VListLit a' as'
+            t ->
+                VListIndexed a t
+
+    listReverseVal =
+        VPrim $ \ ~a ->
+        VPrim $ \case
+            VListLit t as | null as ->
+                VListLit t as
+            VListLit _ as ->
+                VListLit Nothing (Sequence.reverse as)
+            t ->
+                VListReverse a t
+
+-- | Types of predefined functions when the name is free (empty type context).
+unboundBuiltinTypes :: Eq a => HashMap.HashMap Text (Val a)
+unboundBuiltinTypes =
+    HashMap.fromList
+        [ (primName prim, primType prim)
+        | prim <- unboundPrimitives
+        ]
+
+-- | Values of predefined functions when the name is free (empty environment).
+unboundBuiltinValues :: Eq a => HashMap.HashMap Text (Val a)
+unboundBuiltinValues =
+    HashMap.fromList
+        [ (primName prim, primVal prim)
+        | prim <- unboundPrimitives
+        ]
 
 -- | Quote a value, stopping after about @budget@ bytes of rendered text.
 --
@@ -1653,6 +2318,29 @@ quote !env !t0 =
 quoteBounded
     :: forall a. Eq a => Int -> Names -> Val a -> (Expr Void a, Bool)
 quoteBounded budget env0 val0 =
+    quoteLimited budget env0 val0
+
+-- | Structural quote with no intern table and no 'StableName' memo.
+--
+--   This is for typechecker-internal types: the lambda rule, context
+--   recovery, and error messages. 'normalize' and the type returned to
+--   callers stay on 'quote', which keeps sharing.
+--
+--   A quote whose rendered estimate exceeds 'quoteExprBudget' bytes is
+--   abandoned and quoted through the graph instead, so a large shared type
+--   is not copied.
+quoteExpr :: Eq a => Names -> Val a -> Expr Void a
+quoteExpr env val =
+    let (expr, cut) = quoteLimited quoteExprBudget env val
+    in  if cut then quoteInRun env val else expr
+
+-- | Estimated syntax bytes before 'quoteExpr' falls back to the graph quote.
+quoteExprBudget :: Int
+quoteExprBudget = 2048
+
+quoteLimited
+    :: forall a. Eq a => Int -> Names -> Val a -> (Expr Void a, Bool)
+quoteLimited budget env0 val0 =
     State.evalState (go env0 val0) budget
   where
     -- Punctuation, spaces, and a typical bit of indentation.  Payload length
@@ -1737,6 +2425,12 @@ quoteBounded budget env0 val0 =
     freshName :: Names -> Text -> (Text, Val a)
     freshName env x = (x, VVar x (countNames x env))
 
+    primitiveExpr :: Names -> Text -> Expr Void a
+    primitiveExpr env name = Var (V name (countNames name env))
+
+    primAppsE :: Names -> Text -> [Val a] -> State.State Int (Expr Void a, Bool)
+    primAppsE env name args = apps env (primitiveExpr env name) args
+
     step :: Names -> Val a -> State.State Int (Expr Void a, Bool)
     step env val = case val of
         VConst k -> return (Const k, False)
@@ -1768,11 +2462,11 @@ quoteBounded budget env0 val0 =
                         return (Lam mempty (Syntax.makeFunctionBinding x a') b', cut')
             Prim -> child env (t VPrimVar)
             NaturalSubtractZero ->
-                return (App NaturalSubtract (NaturalLit 0), False)
+                return (App (primitiveExpr env "Natural/subtract") (NaturalLit 0), False)
             TextReplaceEmpty ->
-                return (App TextReplace (TextLit (Chunks [] "")), False)
+                return (App (primitiveExpr env "Text/replace") (TextLit (Chunks [] "")), False)
             TextReplaceEmptyArgument replacement ->
-                qAppE env (App TextReplace (TextLit (Chunks [] ""))) replacement
+                qAppE env (App (primitiveExpr env "Text/replace") (TextLit (Chunks [] ""))) replacement
         VPi a closure@(Closure x _ _) -> do
             (a', cut) <- child env a
             if cut
@@ -1788,6 +2482,15 @@ quoteBounded budget env0 val0 =
                 else do
                     let v = snd (freshName env x)
                     (b', cut') <- child (Bind env x) (b v)
+                    return (Pi mempty x a' b', cut')
+        -- The body was evaluated with this binder skipped. Quoting it under
+        -- Bind restores the index shift the syntax binder introduces.
+        VPiND x a t -> do
+            (a', cut) <- child env a
+            if cut
+                then return (Pi mempty x a' marker, True)
+                else do
+                    (b', cut') <- child (Bind env x) t
                     return (Pi mempty x a' b', cut')
         VBool -> return (Bool, False)
         VBoolLit b -> return (BoolLit b, False)
@@ -1808,14 +2511,14 @@ quoteBounded budget env0 val0 =
             if paid
                 then return (NaturalLit n, False)
                 else return (marker, True)
-        VNaturalFold a t u v -> apps env NaturalFold [a, t, u, v]
-        VNaturalBuild t -> apps env NaturalBuild [t]
-        VNaturalIsZero t -> apps env NaturalIsZero [t]
-        VNaturalEven t -> apps env NaturalEven [t]
-        VNaturalOdd t -> apps env NaturalOdd [t]
-        VNaturalToInteger t -> apps env NaturalToInteger [t]
-        VNaturalShow t -> apps env NaturalShow [t]
-        VNaturalSubtract x y -> apps env NaturalSubtract [x, y]
+        VNaturalFold a t u v -> primAppsE env "Natural/fold" [a, t, u, v]
+        VNaturalBuild t -> primAppsE env "Natural/build" [t]
+        VNaturalIsZero t -> primAppsE env "Natural/isZero" [t]
+        VNaturalEven t -> primAppsE env "Natural/even" [t]
+        VNaturalOdd t -> primAppsE env "Natural/odd" [t]
+        VNaturalToInteger t -> primAppsE env "Natural/toInteger" [t]
+        VNaturalShow t -> primAppsE env "Natural/show" [t]
+        VNaturalSubtract x y -> primAppsE env "Natural/subtract" [x, y]
         VNaturalPlus t u -> both env t u NaturalPlus
         VNaturalTimes t u -> both env t u NaturalTimes
         VInteger -> return (Integer, False)
@@ -1824,13 +2527,13 @@ quoteBounded budget env0 val0 =
             if paid
                 then return (IntegerLit n, False)
                 else return (marker, True)
-        VIntegerClamp t -> apps env IntegerClamp [t]
-        VIntegerNegate t -> apps env IntegerNegate [t]
-        VIntegerShow t -> apps env IntegerShow [t]
-        VIntegerToDouble t -> apps env IntegerToDouble [t]
+        VIntegerClamp t -> primAppsE env "Integer/clamp" [t]
+        VIntegerNegate t -> primAppsE env "Integer/negate" [t]
+        VIntegerShow t -> primAppsE env "Integer/show" [t]
+        VIntegerToDouble t -> primAppsE env "Integer/toDouble" [t]
         VDouble -> return (Double, False)
         VDoubleLit n -> return (DoubleLit n, False)
-        VDoubleShow t -> apps env DoubleShow [t]
+        VDoubleShow t -> primAppsE env "Double/show" [t]
         VText -> return (Text, False)
         VTextLit (VChunks xys z) -> do
             let payload =
@@ -1842,17 +2545,17 @@ quoteBounded budget env0 val0 =
                     (pieces, cut) <- quoteChunks env xys
                     return (TextLit (Chunks pieces z), cut)
         VTextAppend t u -> both env t u TextAppend
-        VTextShow t -> apps env TextShow [t]
-        VTextReplace a b c -> apps env TextReplace [a, b, c]
+        VTextShow t -> primAppsE env "Text/show" [t]
+        VTextReplace a b c -> primAppsE env "Text/replace" [a, b, c]
         VDate -> return (Date, False)
         VDateLiteral d -> return (DateLiteral d, False)
-        VDateShow t -> apps env DateShow [t]
+        VDateShow t -> primAppsE env "Date/show" [t]
         VTime -> return (Time, False)
         VTimeLiteral hh mm ss frac p -> return (TimeLiteral hh mm ss frac p, False)
-        VTimeShow t -> apps env TimeShow [t]
+        VTimeShow t -> primAppsE env "Time/show" [t]
         VTimeZone -> return (TimeZone, False)
         VTimeZoneLiteral z -> return (TimeZoneLiteral z, False)
-        VTimeZoneShow t -> apps env TimeZoneShow [t]
+        VTimeZoneShow t -> primAppsE env "TimeZone/show" [t]
         VList t -> apps env List [t]
         VListLit ma ts -> do
             (ma', cutA) <- case ma of
@@ -1863,13 +2566,13 @@ quoteBounded budget env0 val0 =
             (ts', cutS) <- quoteSeq env ts
             return (ListLit ma' ts', cutA || cutS)
         VListAppend t u -> both env t u ListAppend
-        VListBuild a t -> apps env ListBuild [a, t]
-        VListFold a l t u v -> apps env ListFold [a, l, t, u, v]
-        VListLength a t -> apps env ListLength [a, t]
-        VListHead a t -> apps env ListHead [a, t]
-        VListLast a t -> apps env ListLast [a, t]
-        VListIndexed a t -> apps env ListIndexed [a, t]
-        VListReverse a t -> apps env ListReverse [a, t]
+        VListBuild a t -> primAppsE env "List/build" [a, t]
+        VListFold a l t u v -> primAppsE env "List/fold" [a, l, t, u, v]
+        VListLength a t -> primAppsE env "List/length" [a, t]
+        VListHead a t -> primAppsE env "List/head" [a, t]
+        VListLast a t -> primAppsE env "List/last" [a, t]
+        VListIndexed a t -> primAppsE env "List/indexed" [a, t]
+        VListReverse a t -> primAppsE env "List/reverse" [a, t]
         VOptional a -> apps env Optional [a]
         VSome t -> one env t Some
         VNone t -> apps env None [t]
@@ -1990,7 +2693,72 @@ decimalDigits n
 -- | Normalize an expression in an environment of values. Any variable pointing out of
 --   the environment is treated as opaque free variable.
 nf :: Eq a => Environment a -> Expr s a -> Expr t a
-nf !env = Syntax.renote . quote (envNames env) . eval env . Syntax.denote
+nf !env e = nfWithConfig defaultEvalConfig env e
+
+nfWithConfig :: Eq a => EvalConfig -> Environment a -> Expr s a -> Expr t a
+nfWithConfig cfg !env e =
+    Syntax.renote
+        (quoteWith (internSharing cfg) (envNames env) (evalImpl env (Syntax.denote e)))
+
+-- | Like 'normalize' with an explicit 'EvalConfig'.
+normalizeWithConfig :: Eq a => EvalConfig -> Expr s a -> Expr t a
+normalizeWithConfig cfg = nfWithConfig cfg Empty
+
+-- | Normalize, reporting eval and quote wall time. Intended for
+-- micro-profiling, not Criterion loops. 'evalNanos' is only the time to
+-- return a thunk; forcing happens during quote.
+normalizeWithStats
+    :: Eq a
+    => EvalConfig
+    -> Expr s a
+    -> IO (Expr Void a, EvalStats)
+normalizeWithStats cfg e = do
+    let denoted = Syntax.denote e
+    t0 <- getMonotonicTimeNSec
+    let !v = evalImpl Empty denoted
+    t1 <- getMonotonicTimeNSec
+    let !nfExpr = quoteWith (internSharing cfg) EmptyNames v
+    t2 <- getMonotonicTimeNSec
+    return
+        ( nfExpr
+        , EvalStats
+            { evalNanos  = t1 - t0
+            , quoteNanos = t2 - t1
+            }
+        )
+
+quoteInRun :: forall a. Eq a => Names -> Val a -> Expr Void a
+quoteInRun = quoteImpl
+
+quoteImpl :: forall a. Eq a => Names -> Val a -> Expr Void a
+quoteImpl = quoteWith DAG.SharingOn
+
+quoteWith :: forall a. Eq a => DAG.SharingMode -> Names -> Val a -> Expr Void a
+quoteWith mode env t0 = runST $ do
+    b <- DAG.newBuilder mode
+    nid <- quoteGraph b env t0
+    g <- DAG.freeze b nid
+    return (DAG.toSharedExpr g)
+
+-- | Normalize into a frozen hash-consed graph (sharing on). Compatibility
+-- 'normalize' rebuilds a physically shared 'Expr' from this graph.
+normalizeGraph :: Eq a => Expr s a -> DAG.CoreGraph a
+normalizeGraph = normalizeGraphWith DAG.SharingOn
+
+-- | Same as 'normalizeGraph' with an explicit intern-sharing mode (oracle).
+normalizeGraphWith :: Eq a => DAG.SharingMode -> Expr s a -> DAG.CoreGraph a
+normalizeGraphWith mode e = runST $ do
+    b <- DAG.newBuilder mode
+    nid <- quoteGraph b EmptyNames (evalImpl Empty (Syntax.denote e))
+    DAG.freeze b nid
+
+-- | 'normalizeWithConfig', without rebuilding an 'Expr'.
+normalizeGraphWithConfig
+    :: Eq a => EvalConfig -> Expr s a -> DAG.CoreGraph a
+normalizeGraphWithConfig cfg e = runST $ do
+    b <- DAG.newBuilder (internSharing cfg)
+    nid <- quoteGraph b EmptyNames (evalImpl Empty (Syntax.denote e))
+    DAG.freeze b nid
 
 normalize :: Eq a => Expr s a -> Expr t a
 normalize = nf Empty
@@ -2046,22 +2814,6 @@ alphaNormalize = goEnv EmptyNames
                 Natural
             NaturalLit n ->
                 NaturalLit n
-            NaturalFold ->
-                NaturalFold
-            NaturalBuild ->
-                NaturalBuild
-            NaturalIsZero ->
-                NaturalIsZero
-            NaturalEven ->
-                NaturalEven
-            NaturalOdd ->
-                NaturalOdd
-            NaturalToInteger ->
-                NaturalToInteger
-            NaturalShow ->
-                NaturalShow
-            NaturalSubtract ->
-                NaturalSubtract
             NaturalPlus t u ->
                 NaturalPlus (go t) (go u)
             NaturalTimes t u ->
@@ -2070,68 +2822,34 @@ alphaNormalize = goEnv EmptyNames
                 Integer
             IntegerLit n ->
                 IntegerLit n
-            IntegerClamp ->
-                IntegerClamp
-            IntegerNegate ->
-                IntegerNegate
-            IntegerShow ->
-                IntegerShow
-            IntegerToDouble ->
-                IntegerToDouble
             Double ->
                 Double
             DoubleLit n ->
                 DoubleLit n
-            DoubleShow ->
-                DoubleShow
             Text ->
                 Text
             TextLit cs ->
                 TextLit (goChunks cs)
             TextAppend t u ->
                 TextAppend (go t) (go u)
-            TextShow ->
-                TextShow
-            TextReplace ->
-                TextReplace
             Date ->
                 Date
             DateLiteral d ->
                 DateLiteral d
-            DateShow ->
-                DateShow
             Time ->
                 Time
             TimeLiteral hh mm ss frac p ->
                 TimeLiteral hh mm ss frac p
-            TimeShow ->
-                TimeShow
             TimeZone ->
                 TimeZone
             TimeZoneLiteral z ->
                 TimeZoneLiteral z
-            TimeZoneShow ->
-                TimeZoneShow
             List ->
                 List
             ListLit ma ts ->
                 ListLit (fmap go ma) (fmap go ts)
             ListAppend t u ->
                 ListAppend (go t) (go u)
-            ListBuild ->
-                ListBuild
-            ListFold ->
-                ListFold
-            ListLength ->
-                ListLength
-            ListHead ->
-                ListHead
-            ListLast ->
-                ListLast
-            ListIndexed ->
-                ListIndexed
-            ListReverse ->
-                ListReverse
             Optional ->
                 Optional
             Some t ->

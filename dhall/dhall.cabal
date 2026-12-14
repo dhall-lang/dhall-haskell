@@ -359,6 +359,8 @@ Library
         Dhall.Bounded
         Dhall.Context
         Dhall.Core
+        Dhall.Core.DAG
+        Dhall.Core.DAG.CBOR
         Dhall.Crypto
         Dhall.Diff
         Dhall.DirectoryTree
@@ -393,8 +395,12 @@ Library
         Exposed-Modules:
           Dhall.Deriving
     Other-Modules:
+        Dhall.Core.DAG.Node
+        Dhall.Core.CSE
+        Dhall.Core.NormalForm
         Dhall.DirectoryTree.Types
         Dhall.Eval
+        Dhall.Eval.Run
         Dhall.Import.Types
         Dhall.Import.Headers
         Dhall.Marshal.Internal
@@ -463,8 +469,11 @@ Test-Suite tasty
     Other-Modules:
         Dhall.Test.Bounded
         Dhall.Test.CacheFill
+        Dhall.Test.Concurrency
+        Dhall.Test.CSE
         Dhall.Test.DelayedNormalization
         Dhall.Test.Dhall
+        Dhall.Test.DAG
         Dhall.Test.Diff
         Dhall.Test.DirectoryTree
         Dhall.Test.Tags
@@ -565,7 +574,10 @@ Benchmark evaluation
     Main-Is: Main.hs
     Other-Modules:
         Bench.Common
+        Bench.EvalAB
+        Bench.GraphMetrics
         Bench.ImportOverhead
+        Bench.Micro
         Bench.ImportTrees
         Bench.Substitutions
     Build-Depends:

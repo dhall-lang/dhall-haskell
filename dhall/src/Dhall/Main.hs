@@ -68,7 +68,6 @@ import Dhall.Schemas       (Schemas (..))
 import Dhall.TypeCheck     (Censored (..), DetailedTypeError (..), TypeError)
 import Dhall.Version       (dhallVersionString)
 import Lens.Micro          (set)
-import Lens.Micro.Extras   (view)
 import Options.Applicative (Parser, ParserInfo)
 import Prettyprinter       (Doc, Pretty)
 import GHC.Show            (showLitChar)
@@ -107,7 +106,6 @@ import qualified Data.Map
 import qualified Data.Text
 import qualified Data.Text.IO
 import qualified Dhall
-import qualified Dhall.Binary
 import qualified Dhall.Core
 import qualified Dhall.Diff
 import qualified Dhall.DirectoryTree                as DirectoryTree
@@ -937,7 +935,7 @@ command (Options {..}) = do
                 -- 'normalizeLimited'.  A time limit has to cover them: on a
                 -- large normal form they are the slow part, and normalization
                 -- itself can finish inside the budget.
-                produce inferredType evaluated quoteCut = do
+                produce inferredType evaluated = do
                     normalizedExpression <-
                         case maxOutputSize of
                             Nothing ->
@@ -953,24 +951,13 @@ command (Options {..}) = do
                                         System.IO.hPutStrLn System.IO.stderr
                                             "Error: normal form exceeded --max-output-size"
                                         Exit.exitFailure
-                                    Complete text
-                                        | quoteCut -> do
-                                            Data.Text.IO.hPutStrLn System.IO.stdout text
-                                            System.IO.hPutStrLn System.IO.stderr
-                                                "Error: normal form exceeded --max-output-size"
-                                            Exit.exitFailure
-                                        | otherwise ->
-                                            return evaluated
-
-                    let alphaNormalizedExpression =
-                            if alpha
-                            then Dhall.Core.alphaNormalize normalizedExpression
-                            else normalizedExpression
+                                    Complete _ ->
+                                        return evaluated
 
                     let annotatedExpression =
                             if annotate
-                            then Annot alphaNormalizedExpression inferredType
-                            else alphaNormalizedExpression
+                            then Annot normalizedExpression inferredType
+                            else normalizedExpression
 
                     case output of
                         StandardOutput ->
@@ -981,13 +968,13 @@ command (Options {..}) = do
                                 (Dhall.Pretty.prettyCharacterSet characterSet annotatedExpression)
 
             let evalShared = do
-                    let (normalForm, quoteCut) =
-                            Dhall.Import.normalizeLoadedCapped
-                                maxOutputSize
+                    let presented =
+                            Dhall.Import.presentLoaded
                                 status
+                                alpha
                                 sharedExpression
-                    forced <- Control.Exception.evaluate (force normalForm)
-                    return (forced, quoteCut)
+                    forced <- Control.Exception.evaluate (force presented)
+                    return forced
 
             case maxEvaluationTime of
                 Nothing -> do
@@ -1005,10 +992,10 @@ command (Options {..}) = do
                         (Nothing, Nothing) ->
                             return
                                 ( Right
-                                    ( Dhall.Import.normalizeLoaded
+                                    ( Dhall.Import.presentLoaded
                                         status
+                                        alpha
                                         sharedExpression
-                                    , False
                                     )
                                 )
                         _ ->
@@ -1016,8 +1003,8 @@ command (Options {..}) = do
                     case outcome of
                         Left AllocationExceeded -> reportAllocation
                         Left TimeExceeded -> reportTime
-                        Right (evaluated, quoteCut) ->
-                            produce inferredType evaluated quoteCut
+                        Right evaluated ->
+                            produce inferredType evaluated
                 Just seconds -> do
                     outcome <-
                         runLimited Nothing (Just (secondsToMicros seconds)) $ do
@@ -1031,9 +1018,9 @@ command (Options {..}) = do
                                         status
                             when (Dhall.Import.Types._logNF logFlags) $
                                 Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
-                            (evaluated, quoteCut) <-
+                            evaluated <-
                                 withAllocationLimit maxAllocation evalShared
-                            produce inferredType evaluated quoteCut
+                            produce inferredType evaluated
                     case outcome of
                         Left AllocationExceeded -> reportAllocation
                         Left TimeExceeded -> reportTime
@@ -1118,14 +1105,17 @@ command (Options {..}) = do
             when (Dhall.Import.Types._logNF logFlags) $
                 Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
 
-            let normalizedExpression = Dhall.Core.normalize resolvedExpression
+            let canonical = Dhall.Core.normalizeToGraph resolvedExpression
+                presented =
+                    Dhall.Core.renote
+                        ( Dhall.Core.presentationExpr
+                            ( if alpha
+                              then Dhall.Core.alphaCanonical canonical
+                              else canonical
+                            )
+                        )
 
-            let alphaNormalizedExpression =
-                    if alpha
-                    then Dhall.Core.alphaNormalize normalizedExpression
-                    else normalizedExpression
-
-            render System.IO.stdout characterSet alphaNormalizedExpression
+            render System.IO.stdout characterSet presented
 
         Type {..} -> do
             -- Inference sees the resolved (possibly unreduced) tree, so
@@ -1146,38 +1136,26 @@ command (Options {..}) = do
                         "Error: evaluation exceeded --max-evaluation-time"
                     Exit.exitFailure
 
-                inferType = case maxOutputSize of
-                    Nothing -> do
-                        inferredType <-
-                            Dhall.Core.throws
-                                =<< State.evalStateT
-                                    (Dhall.Import.typecheckLoaded
-                                        expression
-                                        resolvedExpression
-                                    )
-                                    status
-                        return (inferredType, False)
-                    Just nbytes -> do
-                        when (Dhall.Import.Types._logTypecheck logFlags) $
-                            Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
-                        checked <-
-                            State.evalStateT
-                                (Dhall.Import.typecheckWithAlreadyCheckedImports
-                                    (view Dhall.Import.startingContext status)
+                inferType = do
+                    inferredType <-
+                        Dhall.Core.throws
+                            =<< State.evalStateT
+                                (Dhall.Import.typecheckLoaded
                                     expression
+                                    resolvedExpression
                                 )
                                 status
-                        case checked of
-                            Just (Right inferredType) ->
-                                return (inferredType, False)
-                            _ ->
-                                Dhall.Core.throws
-                                    (Dhall.TypeCheck.typeWithContextBounded
-                                        nbytes
-                                        Dhall.TypeCheck.emptyTypingContext
-                                        resolvedExpression)
+                    return (presentInferred inferredType)
 
-                printType (inferredType, quoteCut) = case maxOutputSize of
+                presentInferred inferredType =
+                    Dhall.Core.renote
+                        ( Dhall.Core.presentationExpr
+                            ( Dhall.Core.CanonicalGraph
+                                ( Dhall.Core.fromExpr inferredType )
+                            )
+                        )
+
+                printType inferredType = case maxOutputSize of
                     Nothing ->
                         render System.IO.stdout characterSet inferredType
                     Just nbytes -> do
@@ -1191,20 +1169,11 @@ command (Options {..}) = do
                                 System.IO.hPutStrLn System.IO.stderr
                                     "Error: type exceeded --max-output-size"
                                 Exit.exitFailure
-                            Complete _
-                                | quoteCut -> do
-                                    render
-                                        System.IO.stdout
-                                        characterSet
-                                        inferredType
-                                    System.IO.hPutStrLn System.IO.stderr
-                                        "Error: type exceeded --max-output-size"
-                                    Exit.exitFailure
-                                | otherwise ->
-                                    render
-                                        System.IO.stdout
-                                        characterSet
-                                        inferredType
+                            Complete _ ->
+                                render
+                                    System.IO.stdout
+                                    characterSet
+                                    inferredType
 
                 produce = do
                     inferred <- inferType
@@ -1328,12 +1297,9 @@ command (Options {..}) = do
                                 when (Dhall.Import.Types._logNF logFlags) $
                                     Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
                                 return
-                                    ( Dhall.Core.alphaNormalize
-                                        ( Dhall.Import.normalizeLoaded
-                                            status
-                                            sharedExpression
-                                        )
-                                    )
+                                    (Dhall.Import.normalizeLoadedForHash
+                                        status
+                                        sharedExpression)
                     Nothing -> do
                         _ <-
                             Dhall.Core.throws
@@ -1346,18 +1312,15 @@ command (Options {..}) = do
                         when (Dhall.Import.Types._logNF logFlags) $
                             Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
                         return
-                            ( Dhall.Core.alphaNormalize
-                                ( Dhall.Import.normalizeLoaded
-                                    status
-                                    sharedExpression
-                                )
-                            )
+                            (Dhall.Import.normalizeLoadedForHash
+                                status
+                                sharedExpression)
 
             if cache
-                then Dhall.Import.writeExpressionToSemanticCache normalizedExpression
+                then Dhall.Import.writeGraphToSemanticCache normalizedExpression
                 else return ()
 
-            Data.Text.IO.putStrLn (Dhall.Import.hashExpressionToCode normalizedExpression)
+            Data.Text.IO.putStrLn (Dhall.Import.hashCanonicalToCode normalizedExpression)
 
         Lint { transitivity = transitivity0, ..} -> do
             when deprecatedInPlace $
@@ -1429,7 +1392,9 @@ command (Options {..}) = do
         Encode {..} -> do
             expression <- getExpression file
 
-            let bytes = Dhall.Binary.encodeExpression (Dhall.Core.denote expression)
+            let bytes =
+                    Data.ByteString.Lazy.fromStrict
+                        (Dhall.Core.encodeGraph (Dhall.Core.fromExpr expression))
 
             if json
                 then do
@@ -1450,6 +1415,12 @@ command (Options {..}) = do
                     InputFile f   -> Data.ByteString.Lazy.readFile f
                     StandardInput -> Data.ByteString.Lazy.getContents
 
+            let decodeDag raw = case Dhall.Core.decodeGraph
+                    (Data.ByteString.Lazy.toStrict raw) of
+                    Left err -> fail err
+                    Right graph ->
+                        return (Dhall.Core.toSharedExpr graph :: Expr Void Import)
+
             expression <-
                 if json
                     then do
@@ -1461,9 +1432,9 @@ command (Options {..}) = do
 
                         let cborgBytes = Codec.CBOR.Write.toLazyByteString encoding
 
-                        Dhall.Core.throws (Dhall.Binary.decodeExpression cborgBytes)
+                        decodeDag cborgBytes
                     else
-                        Dhall.Core.throws (Dhall.Binary.decodeExpression bytes)
+                        decodeDag bytes
 
 
             if quiet
@@ -1494,21 +1465,20 @@ command (Options {..}) = do
             when (Dhall.Import.Types._logNF logFlags) $
                 Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
 
-            let normalizedExpression =
-                    Dhall.Import.normalizeLoaded status sharedExpression
-
-            case normalizedExpression of
-                Dhall.Core.TextLit (Dhall.Core.Chunks [] text) ->
+            case Dhall.Import.textOfLoaded status sharedExpression of
+                Just text ->
                     let write = case output of
                           StandardOutput -> Data.Text.IO.putStr
                           OutputFile file_ -> Data.Text.IO.writeFile file_
                     in write text
-                _ -> do
+                Nothing -> do
                     let invalidDecoderExpected :: Expr Void Void
                         invalidDecoderExpected = Dhall.Core.Text
 
                     let invalidDecoderExpression :: Expr Void Void
-                        invalidDecoderExpression = normalizedExpression
+                        invalidDecoderExpression =
+                            Dhall.Core.exprFromCanonical
+                                (Dhall.Import.canonicalLoaded status sharedExpression)
 
                     Control.Exception.throwIO (Dhall.InvalidDecoder {..})
 
@@ -1536,8 +1506,13 @@ command (Options {..}) = do
             when (Dhall.Import.Types._logNF logFlags) $
                 Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
 
+            -- Legacy: the directory-tree decoder matches on an 'Expr'.
+            -- The value is the canonical graph, not the presentation form.
             let normalizedExpression =
-                    Dhall.Import.normalizeLoaded status sharedExpression
+                    Dhall.Core.renote
+                        ( Dhall.Core.exprFromCanonical
+                            ( Dhall.Import.canonicalLoaded status sharedExpression )
+                        )
 
             DirectoryTree.toDirectoryTree directoryTreeOptions path normalizedExpression
 
