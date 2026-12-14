@@ -787,3 +787,35 @@ Normalized `large1` (5,499 unique nodes, 5,959,927 tree bytes, 140,182 graph byt
 
 Evaluation against the quote-memo tip: `ChurchEval` 439 ms (was 437 ms), `large1.evaluation` 137 ms (unchanged), `large7.nf_inlined` 10.3 ms (was 10.1 ms). `large5.typecheck` was 150 ms. None of these moved outside the noise.
 
+### Removed global run
+
+The process-global `IORef` run, the four memo tables, `withEvalRun`, and the id allocators are gone. They stayed off in production and still cost a lock or an extra heap object on every node. `Val` is a single constructor: the `Identified` wrapper, `ValId`, the closedness flag, `EnvId`, and the closure body id were only written. The per-quote `StableName` memo stays, and it is local to that quote's `ST`. Mutable builder state stays inside one `runST`. `freeze` is the last write to the arena.
+
+The intern table is a growable vector plus an open-addressing table, not a finger-tree sequence and a persistent `HashMap`. Equality still decides node identity. Semantic hashes are unchanged: a depth-20 `x + x` tree is still 21 unique nodes and 117 graph bytes.
+
+Typechecker-internal quotes (the lambda rule, context recovery, and error messages) use a structural walk. A quote whose rendered estimate exceeds 2048 bytes falls back to the graph quote. `normalize` and the type returned to callers stay on the graph quote. The `StableName` memo records applications, lambdas, function types, lists, records, unions, and text chunks. Atoms, variables, and small operators are interned directly.
+
+Numbers below are from this tip. `main` is still `f4fefff7` from the table above.
+
+| Case | This tip | `main` |
+| --- | --- | --- |
+| `ChurchEval.evaluation` | 373 ms ± 14 ms, 1.0 GB | 368 ms, 653 MB |
+| `large1.evaluation` | 95.2 ms ± 5.2 ms, 140 MB | 114 ms, 253 MB |
+| `large5.typecheck` | 80.5 ms ± 7.7 ms, 271 MB | 50.4 ms |
+| `slow_walk.evaluation` | 12.0 ms ± 499 μs, 21 MB | — |
+| `micro.quote.graph` | 8.69 ms ± 544 μs, 20 MB | — |
+| `micro.beta` | 3.23 ms ± 314 μs, 10 MB | — |
+
+Measured on the structural-quote commit, before the arena and the memo filter: `ChurchEval.typecheck` 24.6 μs ± 2.3 μs, 108 KB (main was 22 μs); `large4.typecheck` 647 ms ± 30 ms, 2.0 GB; `large7.nf_inlined` 9.04 ms ± 686 μs, 17 MB (main 2.7 ms, 10 MB); `k8s.file3.typecheck` 420 ms ± 36 ms, 1.6 GB.
+
+`k8s.file3.typecheck` and `large3.typecheck` were not re-run on `main`. The branch fixtures are a frozen copy of the aggregator files, and `main` still points at the old tree hashes. `large7.type_inlined` was not re-run: typecheck did not improve twofold.
+
+Not kept, after measurement:
+
+- An unlimited structural quote regressed `large1.typecheck` (91.8 ms, 287 MB). 4096 bytes raised that allocation to 289 MB. 1024 bytes left `large5.typecheck` inside the spread.
+- Rebuilding sorted records with `fromAscList` did not move `large5.typecheck` or `large1.evaluation`.
+- Storing `whnfCheapType` on the lambda: `ChurchEval.evaluation` 343 ms ± 14 ms, then 348 ms ± 30 ms. The rerun overlaps 373 ms ± 14 ms.
+- `shiftGraph`, `alphaNormalizeGraph`, and CSE memos are not keyed by node id alone. A dense array would reuse the first binder context for a shared subgraph.
+
+`infer.loop1` was 1% of profiled `large5.typecheck`, so the lambda rule still re-infers the body type. The default import hash path normalizes the shared twin once and then α-canonicalizes that graph.
+
