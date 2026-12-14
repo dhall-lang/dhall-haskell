@@ -21,7 +21,7 @@ module Dhall.Core.CSE
 import Control.Monad    (when)
 import Control.Monad.ST (runST)
 import Data.Hashable    (Hashable)
-import Data.List        (sortOn)
+import Data.List        (foldl', sortOn)
 import Data.Maybe       (fromMaybe, mapMaybe)
 import Data.STRef       (modifySTRef', newSTRef, readSTRef, writeSTRef)
 import Data.Text        (Text)
@@ -38,20 +38,20 @@ import Dhall.Core.DAG
     , lookupNode
     , newBuilder
     , nodeCount
-    , prettyCanonical
     , rootId
-    , subgraph
     , traverseIds
     )
 import Dhall.Syntax
-    ( Expr
+    ( Const (..)
+    , Expr
     , Var (..)
     , denote
     , reservedIdentifiers
     )
+import Dhall.Syntax.Types (DhallDouble (..))
 import GHC.Generics     (Generic)
-import Prettyprinter    (Pretty)
 
+import qualified Data.ByteString as ByteString
 import qualified Data.HashMap.Strict as HashMap
 import qualified Data.HashSet        as HashSet
 import qualified Data.Map.Strict     as Map
@@ -73,16 +73,16 @@ defaultCseOptions = CseOptions
     }
 
 -- | Factor repeated denoted subexpressions into @let@ bindings.
-cse :: (Eq a, Pretty a) => Expr s a -> Expr Void a
+cse :: Eq a => Expr s a -> Expr Void a
 cse = cseWith defaultCseOptions
 
-cseWith :: (Eq a, Pretty a) => CseOptions -> Expr s a -> Expr Void a
+cseWith :: Eq a => CseOptions -> Expr s a -> Expr Void a
 cseWith opts = DAG.toSharedExpr . cseGraphWith opts . DAG.fromExpr . denote
 
-cseGraph :: (Eq a, Pretty a) => CoreGraph a -> CoreGraph a
+cseGraph :: Eq a => CoreGraph a -> CoreGraph a
 cseGraph = cseGraphWith defaultCseOptions
 
-cseGraphWith :: (Eq a, Pretty a) => CseOptions -> CoreGraph a -> CoreGraph a
+cseGraphWith :: Eq a => CseOptions -> CoreGraph a -> CoreGraph a
 cseGraphWith opts g0 = loop (nodeCount g0 + 1) (usedNames g0) g0
   where
     loop n used g
@@ -203,8 +203,7 @@ isClosedCap :: Cap -> Bool
 isClosedCap = all (\case RFree _ _ -> True; RBound _ -> False)
 
 pickCandidate
-    :: (Eq a, Pretty a)
-    => CseOptions
+    :: CseOptions
     -> CoreGraph a
     -> HashSet.HashSet Text
     -> Maybe (Text, NodeId, Cap)
@@ -213,6 +212,8 @@ pickCandidate CseOptions{..} g used =
         [] -> Nothing
         (nid, cap) : _ -> Just (freshName used, nid, cap)
   where
+    sizes = expandedSizes g
+
     ranked =
         map snd
         . sortOn fst
@@ -222,7 +223,7 @@ pickCandidate CseOptions{..} g used =
         , count >= cseMinCount
         , not (isTrivial (lookupNode g nid))
         , nid /= rootId g
-        , let size = prettySize g nid
+        , let size = HashMap.findWithDefault 0 (unNodeId nid) sizes
               name = freshName used
               overhead = Text.length ("let " <> name <> " =  in ")
               saving = (count - 1) * size - overhead - count * Text.length name
@@ -230,8 +231,168 @@ pickCandidate CseOptions{..} g used =
         , let key = (Ord.Down size, Ord.Down saving, unNodeId nid, cap)
         ]
 
-prettySize :: (Eq a, Pretty a) => CoreGraph a -> NodeId -> Int
-prettySize g nid = Text.length (prettyCanonical (subgraph g nid))
+-- | Expanded print size of every node, in one walk.
+--
+-- Each node's size is the size of printing it once, with children expanded.
+-- Shared children add their full size at every use, which is what a let saves,
+-- and the walk still visits each node once. The number is capped so a deep
+-- shared sum cannot overflow.
+expandedSizes :: CoreGraph a -> HashMap.HashMap Word32 Int
+expandedSizes g = runST $ do
+    memo <- newSTRef (HashMap.empty :: HashMap.HashMap Word32 Int)
+    let go nid@(NodeId i) = do
+            known <- readSTRef memo
+            case HashMap.lookup i known of
+                Just s -> return s
+                Nothing -> do
+                    s <- nodeSize (lookupNode g nid)
+                    modifySTRef' memo (HashMap.insert i s)
+                    return s
+        nodeSize = \case
+            CConst c -> return (constSize c)
+            CVar (V x n) ->
+                return (Text.length x + if n == 0 then 0 else 1 + integerDigits (toInteger n))
+            CLam x t b -> do
+                t' <- go t
+                b' <- go b
+                return (addSizes [4, Text.length x, t', 4, b'])
+            CPi x a b -> do
+                a' <- go a
+                b' <- go b
+                return (addSizes [2, Text.length x, 3, a', 4, b'])
+            CApp f x -> do
+                f' <- go f
+                x' <- go x
+                return (addSizes [f', 1, x'])
+            CLet x mA v b -> do
+                ann <- case mA of
+                    Nothing -> return 0
+                    Just t -> addSize 2 <$> go t
+                v' <- go v
+                b' <- go b
+                return (addSizes [4, Text.length x, ann, 3, v', 4, b'])
+            CAnnot x t -> bin " : " x t
+            CBool -> return 4
+            CBoolLit True -> return 4
+            CBoolLit False -> return 5
+            CBoolAnd x y -> bin " && " x y
+            CBoolOr x y -> bin " || " x y
+            CBoolEQ x y -> bin " == " x y
+            CBoolNE x y -> bin " != " x y
+            CBoolIf x y z -> do
+                x' <- go x
+                y' <- go y
+                z' <- go z
+                return (addSizes [3, x', 6, y', 6, z'])
+            CBytes -> return 5
+            CBytesLit bs -> return (addSize 4 (2 * ByteString.length bs))
+            CNatural -> return 7
+            CNaturalLit n -> return (integerDigits (fromIntegral n))
+            CNaturalPlus x y -> bin " + " x y
+            CNaturalTimes x y -> bin " * " x y
+            CInteger -> return 7
+            CIntegerLit n -> return (integerDigits n)
+            CDouble -> return 6
+            CDoubleLit (DhallDouble n) -> return (length (show n))
+            CText -> return 4
+            CTextLit chunks z -> do
+                parts <- traverse chunkSize chunks
+                return (addSizes (2 : Text.length z : parts))
+            CTextAppend x y -> bin " ++ " x y
+            CDate -> return 4
+            CDateLiteral _ -> return 10
+            CTime -> return 4
+            CTimeLiteral {} -> return 15
+            CTimeZone -> return 8
+            CTimeZoneLiteral _ -> return 6
+            CList -> return 4
+            CListLit m xs -> do
+                m' <- case m of
+                    Nothing -> return 0
+                    Just t -> go t
+                xs' <- traverse go xs
+                return (addSizes (2 : m' : map (addSize 2) xs'))
+            CListAppend x y -> bin " # " x y
+            COptional -> return 8
+            CSome x -> fmap (addSize 5) (go x)
+            CNone -> return 4
+            CRecord kvs -> fieldSize " : " 2 kvs
+            CRecordLit kvs -> fieldSize " = " 2 kvs
+            CUnion kts -> do
+                sizes <- traverse unionAlt kts
+                return (addSizes (2 : sizes))
+            CCombine _ x y -> bin " ∧ " x y
+            CCombineTypes x y -> bin " ⩓ " x y
+            CPrefer _ x y -> bin " ⫽ " x y
+            CRecordCompletion x y -> bin "::" x y
+            CMerge x y m -> do
+                x' <- go x
+                y' <- go y
+                m' <- case m of
+                    Nothing -> return 0
+                    Just t -> addSize 2 <$> go t
+                return (addSizes [6, x', 1, y', m'])
+            CToMap x m -> do
+                x' <- go x
+                m' <- case m of
+                    Nothing -> return 0
+                    Just t -> addSize 2 <$> go t
+                return (addSizes [6, x', m'])
+            CShowConstructor x -> fmap (addSize 16) (go x)
+            CField x l -> do
+                x' <- go x
+                return (addSizes [x', 1, Text.length l])
+            CProject x e -> do
+                x' <- go x
+                extra <- case e of
+                    Left labels ->
+                        return (addSizes (2 : map ((+ 2) . Text.length) labels))
+                    Right nid ->
+                        addSize 2 <$> go nid
+                return (addSize x' extra)
+            CAssert x -> fmap (addSize 9) (go x)
+            CEquivalent x y -> bin " ≡ " x y
+            CWith x _ y -> bin " with " x y
+            CImportAlt x y -> bin " ? " x y
+            CEmbed _ -> return 1
+        bin sep x y = do
+            x' <- go x
+            y' <- go y
+            return (addSizes [x', Text.length sep, y'])
+        chunkSize (lit, nid) = addSize (Text.length lit + 3) <$> go nid
+        fieldSize sep brace kvs = do
+            sizes <- traverse (field sep) kvs
+            return (addSizes (brace : sizes))
+        field sep (k, nid) = addSize (Text.length k + Text.length sep + 2) <$> go nid
+        unionAlt (k, Nothing) = return (Text.length k + 3)
+        unionAlt (k, Just nid) = addSize (Text.length k + 3) <$> go nid
+    mapM_ go [NodeId (fromIntegral i) | i <- [0 .. nodeCount g - 1]]
+    readSTRef memo
+
+sizeCap :: Int
+sizeCap = 10000000
+
+addSize :: Int -> Int -> Int
+addSize x y
+    | x >= sizeCap || y >= sizeCap = sizeCap
+    | otherwise =
+        let s = x + y
+        in if s > sizeCap || s < 0 then sizeCap else s
+
+addSizes :: [Int] -> Int
+addSizes = foldl' addSize 0
+
+integerDigits :: Integer -> Int
+integerDigits n
+    | n < 0 = 1 + integerDigits (negate n)
+    | n < 10 = 1
+    | otherwise = 1 + integerDigits (n `quot` 10)
+
+constSize :: Const -> Int
+constSize = \case
+    Type -> 4
+    Kind -> 4
+    Sort -> 4
 
 occurrenceCounts :: CoreGraph a -> Map.Map (NodeId, Cap) Int
 occurrenceCounts g = runST $ do

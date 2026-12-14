@@ -1151,7 +1151,7 @@ command (Options {..}) = do
                     Dhall.Core.renote
                         ( Dhall.Core.presentationExpr
                             ( Dhall.Core.CanonicalGraph
-                                ( Dhall.Core.fromExpr (Dhall.Core.denote inferredType) )
+                                ( Dhall.Core.fromExpr inferredType )
                             )
                         )
 
