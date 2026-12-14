@@ -94,7 +94,7 @@ module Dhall.Core (
     , DAGCBOR.decodeGraph
     , DAGCBOR.hashGraph
     , DAGCBOR.hashGraphLegacy
-    -- * Identified evaluation
+    -- * Evaluation
     , Eval.EvalConfig(..)
     , Eval.EvalStats(..)
     , Eval.defaultEvalConfig
@@ -103,7 +103,6 @@ module Dhall.Core (
     , Eval.evalInRun
     , Eval.quoteInRun
     , Eval.quoteGraph
-    , Eval.valId
     , Eval.Environment(Empty)
     , Eval.Names(EmptyNames)
 

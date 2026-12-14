@@ -57,7 +57,6 @@ import Data.Text                         (Text)
 import Data.Typeable                     (Typeable)
 import Data.Void                         (Void, absurd)
 import Dhall.Context                     (Context)
--- Val constructor API is pattern synonyms (ValId/closed wrapper).
 import Dhall.Eval hiding
     ( Names
     , eval
@@ -78,9 +77,6 @@ import Dhall.Eval
 import Dhall.Core.NormalForm (CanonicalGraph (..))
 import qualified Dhall.Core.NormalForm as NormalForm
 import qualified Dhall.Bounded as Bounded
-import Dhall.Eval.Run
-    ( EnvId (..)
-    )
 import Dhall.Pretty                      (Ann, UnescapedLabel (..))
 import Dhall.Src                         (Src)
 import Lens.Micro                        (anyOf, over)
@@ -200,13 +196,13 @@ typeWithImports typer semantics context expression =
     env = install baseValues
 
     install Empty =
-        Imports resolve
+        imports resolve
     install (Skip rest name) =
-        Skip (install rest) name
+        skip (install rest) name
     install (Extend rest name value) =
-        Extend (install rest) name value
+        extend (install rest) name value
     install (Imports _) =
-        Imports resolve
+        imports resolve
 
     ctx = Ctx env types
 
@@ -385,14 +381,14 @@ contextToCtx context = loop (Dhall.Context.toList context)
         Ctx Empty TypesEmpty
 
     loop ((x, t):rest) =
-        Ctx (skip vs x) (TypesBind (EnvId 0) ts x (Eval.evalInRun vs (Dhall.Core.denote t)))
+        Ctx (skip vs x) (TypesBind ts x (Eval.evalInRun vs (Dhall.Core.denote t)))
       where
         Ctx vs ts = loop rest
 
 ctxToContext :: Eq a => Ctx a -> Context (Expr s a)
 ctxToContext (Ctx {..}) = loop types
   where
-    loop (TypesBind _ ts x t) = Dhall.Context.insert x t' (loop ts)
+    loop (TypesBind ts x t) = Dhall.Context.insert x t' (loop ts)
       where
         ns = typesToNames ts
 
@@ -400,22 +396,22 @@ ctxToContext (Ctx {..}) = loop types
     loop TypesEmpty = Dhall.Context.empty
 
 typesToNames :: Types a -> Names
-typesToNames (TypesBind _ ts x _) = Bind ns x
+typesToNames (TypesBind ts x _) = Bind ns x
   where
     ns = typesToNames ts
 typesToNames TypesEmpty = EmptyNames
 
 data Types a
     = TypesEmpty
-    | TypesBind {-# UNPACK #-} !EnvId !(Types a) {-# UNPACK #-} !Text (Val a)
+    | TypesBind !(Types a) {-# UNPACK #-} !Text (Val a)
 
 data Ctx a = Ctx { values :: !(Environment a), types :: !(Types a) }
 
 addType :: Text -> Val a -> Ctx a -> Ctx a
-addType x t (Ctx vs ts) = Ctx (skip vs x) (TypesBind (EnvId 0) ts x t)
+addType x t (Ctx vs ts) = Ctx (skip vs x) (TypesBind ts x t)
 
 addTypeValue :: Text -> Val a -> Val a -> Ctx a -> Ctx a
-addTypeValue x t v (Ctx vs ts) = Ctx (extend vs x v) (TypesBind (EnvId 0) ts x t)
+addTypeValue x t v (Ctx vs ts) = Ctx (extend vs x v) (TypesBind ts x t)
 
 fresh :: Ctx a -> Text -> Val a
 fresh Ctx{..} x = VVar x (Eval.countNames x (Eval.envNames values))
@@ -464,7 +460,7 @@ infer typer = loop
                         Nothing -> die (UnboundVariable x0)
                 go TypesEmpty _ =
                     die (UnboundVariable x0)
-                go (TypesBind _ ts x t) n
+                go (TypesBind ts x t) n
                     | x == x0   = if n == 0 then return t else go ts (n - 1)
                     | otherwise = go ts n
 

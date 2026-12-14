@@ -174,12 +174,6 @@ tests =
                     return (x, y)
             n1 @?= n2
 
-        , HUnit.testCase "primitive literals have no ValId" $ do
-            let n = Core.evalInRun Core.Empty (NaturalLit 7 :: Expr Void Void)
-                b = Core.evalInRun Core.Empty (BoolLit True :: Expr Void Void)
-            Core.valId n @?= Nothing
-            Core.valId b @?= Nothing
-
         , HUnit.testCase "Natural/fold does not stop on the first successor" $ do
             let e = App (App (App (App (Var (V "Natural/fold" 0)) (NaturalLit 10)) Natural)
                         (Lam AutoInferCharSet (makeFunctionBinding "x" Natural)
