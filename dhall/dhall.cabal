@@ -469,6 +469,7 @@ Test-Suite tasty
     Other-Modules:
         Dhall.Test.Bounded
         Dhall.Test.CacheFill
+        Dhall.Test.Concurrency
         Dhall.Test.CSE
         Dhall.Test.DelayedNormalization
         Dhall.Test.Dhall
