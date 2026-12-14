@@ -250,7 +250,6 @@ import Dhall.Import.Types
 
 import Dhall.Parser
     ( ParseError (..)
-    , Parser (..)
     , SourcedException (..)
     , Src (..)
     )

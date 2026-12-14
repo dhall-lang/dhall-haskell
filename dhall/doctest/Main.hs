@@ -36,12 +36,14 @@ main = do
           ]
 
         -- Alex and Happy write Lexer.hs and Grammar.hs into the build
-        -- directory.  Doctest compiles the sources under @src@ as home
-        -- modules, so those generated files have to be on the include path.
-        -- Otherwise GHC resolves them to hidden modules of the installed
-        -- library and every later example fails to load.
+        -- directory, next to the library's .hi files.  Doctest compiles the
+        -- sources under @src@ as home modules, so the generated files have to
+        -- be on the include path.  The include path must not be the build
+        -- directory itself: GHC 8.10 then loads those .hi files and the
+        -- examples can no longer see unexported names.
         exe <- System.Environment.getExecutablePath
         generated <- generatedInclude (takeDirectory exe)
+        parserSrc <- isolatedParserSources generated
 
         Test.DocTest.doctest $
             [ "-DWITH_HTTP"
@@ -59,7 +61,7 @@ main = do
 
             -- , src
             , "-i" <> src
-            , "-i" <> generated
+            , "-i" <> parserSrc
 #if __GLASGOW_HASKELL__ >= 806
             , src </> "Dhall/Deriving.hs"
 #endif
@@ -90,3 +92,17 @@ generatedInclude = go
         exists <- System.Directory.doesFileExist
             (dir </> "Dhall" </> "Parser" </> "Grammar.hs")
         if exists then return (Just dir) else firstExisting rest
+
+-- | Copy the generated parser modules into a directory that contains nothing
+-- else, and return that directory.
+isolatedParserSources :: FilePath -> IO FilePath
+isolatedParserSources buildDir = do
+    let dest = "dhall-parser-src" </> "Dhall" </> "Parser"
+    System.Directory.createDirectoryIfMissing True dest
+    System.Directory.copyFile
+        (buildDir </> "Dhall" </> "Parser" </> "Grammar.hs")
+        (dest </> "Grammar.hs")
+    System.Directory.copyFile
+        (buildDir </> "Dhall" </> "Parser" </> "Lexer.hs")
+        (dest </> "Lexer.hs")
+    System.Directory.makeAbsolute "dhall-parser-src"

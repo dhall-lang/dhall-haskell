@@ -31,6 +31,7 @@ module Dhall.Parser.Lexer
 import Data.Bits       ((.&.))
 import Data.Text       (Text)
 import Data.Word       (Word8)
+import Dhall.Parser.Combinators (columnIncrement)
 import Dhall.Parser.TokenType
 import Dhall.Src       (Src)
 import Dhall.Syntax
@@ -337,8 +338,12 @@ advance arr from line0 col0 to = go from line0 col0
                     then go (i + 1) (line + 1) 1
                 else if u == 9
                     then go (i + 1) line (col + 8 - ((col - 1) `rem` 8))
-                else if isCharStart u
+                else if u < 128
                     then go (i + 1) line (col + 1)
+                else if isCharStart u
+                    then
+                        let U.Iter c d = charAt arr i
+                        in  go (i + d) line (col + columnIncrement c)
                     else go (i + 1) line col
 
 ------------------------------------------------------------------------------
