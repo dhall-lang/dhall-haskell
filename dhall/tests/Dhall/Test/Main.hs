@@ -95,10 +95,10 @@ getAllTests = do
                 , Dhall.Test.Tutorial.tests
                 , Dhall.Test.QuickCheck.tests
                 , Dhall.Test.Dhall.tests
-                , Dhall.Test.Bounded.tests
                 , Dhall.Test.DAG.tests
                 , Dhall.Test.CSE.tests
                 , Dhall.Test.Concurrency.tests
+                , Dhall.Test.Bounded.tests
 #ifndef CROSS
                 , Dhall.Test.TH.tests
 #endif

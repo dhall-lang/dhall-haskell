@@ -5,7 +5,14 @@ module Dhall.Test.Parser where
 import Control.Applicative ((<|>))
 import Data.Text       (Text)
 import Data.Void       (Void)
-import Dhall.Core      (Binding (..), Expr (..), Import, Var (..))
+import Dhall.Core
+    ( Binding (..)
+    , Expr (..)
+    , FieldSelection (..)
+    , FunctionBinding (..)
+    , Import
+    , Var (..)
+    )
 import System.FilePath ((</>))
 import Test.Tasty      (TestTree)
 
@@ -87,6 +94,7 @@ internalTests =
         [ notesInLetInLet
         , errorLocationTests
         , binderCategoryMatrix
+        , predefinedNamesParseAsVariables
         ]
 
 errorLocationTests :: TestTree
@@ -377,6 +385,38 @@ notesInLetInLet =
         let msg = "Unexpected parse result"
 
         Tasty.HUnit.assertEqual msg expected (simplifyNotes expression)
+
+predefinedNamesParseAsVariables :: TestTree
+predefinedNamesParseAsVariables =
+    Tasty.testGroup "predefinedNames"
+        [ Tasty.HUnit.testCase "Natural/fold is a variable" $
+            assertVar "Natural/fold" (V "Natural/fold" 0)
+        , Tasty.HUnit.testCase "an indexed predefined name is a variable" $
+            assertVar "Natural/isZero@1" (V "Natural/isZero" 1)
+        , Tasty.HUnit.testCase "Some field" $ do
+            expression <- Core.throws (Parser.exprFromText mempty "{ Some = 1 }.Some")
+            case Core.denote expression of
+                Field (RecordLit _) (FieldSelection _ "Some" _) -> pure ()
+                other -> Tasty.HUnit.assertFailure (Text.unpack (Core.pretty other))
+        , Tasty.HUnit.testCase "shadowed Natural/isZero" $ do
+            expression <-
+                Core.throws
+                    (Parser.exprFromText
+                        mempty
+                        "\\(Natural/isZero : Natural -> Bool) -> Natural/isZero 0"
+                    )
+            case Core.denote expression of
+                Lam _ (FunctionBinding _ "Natural/isZero" _ _ _) (App (Var (V "Natural/isZero" 0)) _) ->
+                    pure ()
+                other ->
+                    Tasty.HUnit.assertFailure (Text.unpack (Core.pretty other))
+        ]
+  where
+    assertVar code expected = do
+        expression <- Core.throws (Parser.exprFromText mempty code)
+        case Core.denote expression of
+            Var actual | actual == expected -> pure ()
+            other -> Tasty.HUnit.assertFailure (Text.unpack (Core.pretty other))
 
 binderCategoryMatrix :: TestTree
 binderCategoryMatrix =

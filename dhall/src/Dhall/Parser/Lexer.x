@@ -126,31 +126,6 @@ tokens :-
 "-Infinity"         { AFixed TkMinusInfinity }
 "NaN"               { AFixed TkNaN }
 
-"Natural/fold"      { ABuiltin NaturalFold "Natural/fold" }
-"Natural/build"     { ABuiltin NaturalBuild "Natural/build" }
-"Natural/isZero"    { ABuiltin NaturalIsZero "Natural/isZero" }
-"Natural/even"      { ABuiltin NaturalEven "Natural/even" }
-"Natural/odd"       { ABuiltin NaturalOdd "Natural/odd" }
-"Natural/toInteger" { ABuiltin NaturalToInteger "Natural/toInteger" }
-"Natural/show"      { ABuiltin NaturalShow "Natural/show" }
-"Natural/subtract"  { ABuiltin NaturalSubtract "Natural/subtract" }
-"Integer/toDouble"  { ABuiltin IntegerToDouble "Integer/toDouble" }
-"Integer/show"      { ABuiltin IntegerShow "Integer/show" }
-"Integer/negate"    { ABuiltin IntegerNegate "Integer/negate" }
-"Integer/clamp"     { ABuiltin IntegerClamp "Integer/clamp" }
-"Double/show"       { ABuiltin DoubleShow "Double/show" }
-"List/build"        { ABuiltin ListBuild "List/build" }
-"List/fold"         { ABuiltin ListFold "List/fold" }
-"List/length"       { ABuiltin ListLength "List/length" }
-"List/head"         { ABuiltin ListHead "List/head" }
-"List/last"         { ABuiltin ListLast "List/last" }
-"List/indexed"      { ABuiltin ListIndexed "List/indexed" }
-"List/reverse"      { ABuiltin ListReverse "List/reverse" }
-"Text/show"         { ABuiltin TextShow "Text/show" }
-"Text/replace"      { ABuiltin TextReplace "Text/replace" }
-"Date/show"         { ABuiltin DateShow "Date/show" }
-"Time/show"         { ABuiltin TimeShow "Time/show" }
-"TimeZone/show"     { ABuiltin TimeZoneShow "TimeZone/show" }
 "Bool"              { ABuiltin Bool "Bool" }
 "True"              { ABuiltin (BoolLit True) "True" }
 "False"             { ABuiltin (BoolLit False) "False" }

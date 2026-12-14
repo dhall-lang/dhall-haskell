@@ -344,7 +344,7 @@ formattingIdempotentWithCommentWhitespace =
     Test.Tasty.testGroup "Formatting comments with phantom width is idempotent"
         [ commentFormatIdempotent "trailing space on a comment line"
             (RecordCompletion
-                (ListAppend TextReplace (Var (V "aaaaaaaaaaaaaa " 0)))
+                (ListAppend (Var (V "Text/replace" 0)) (Var (V "aaaaaaaaaaaaaa " 0)))
                 (Record (Dhall.Map.fromList
                     [ ( ""
                       , RecordField
@@ -358,7 +358,7 @@ formattingIdempotentWithCommentWhitespace =
                     ])))
         , commentFormatIdempotent "CRLF between comment lines"
             (RecordCompletion
-                (ListAppend TextReplace (Var (V "aaaaaaaaaaaaaa " 0)))
+                (ListAppend (Var (V "Text/replace" 0)) (Var (V "aaaaaaaaaaaaaa " 0)))
                 (Record (Dhall.Map.fromList
                     [ ( ""
                       , RecordField
@@ -383,7 +383,7 @@ formattingIdempotentWithCommentWhitespace =
                 ]))
         , commentFormatIdempotent "bare CR in a record-type field comment"
             (Record (Dhall.Map.fromList
-                [("", field "--;~mUt!,s\rkZ5J\r\n\n--vV\r\n\n" NaturalSubtract)]
+                [("", field "--;~mUt!,s\rkZ5J\r\n\n--vV\r\n\n" (Var (V "Natural/subtract" 0)))]
             ))
         ]
   where
