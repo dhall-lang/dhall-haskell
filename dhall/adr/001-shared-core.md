@@ -36,9 +36,9 @@ semantics:
 
 - Quote/normalize can produce a compact DAG (Phase 2) without changing the
   public `Expr` constructors.
-- CSE (Phase 3) must key candidates by `(NodeId, capture environment)`, not
-  `NodeId` alone.
-- Default CBOR/hash stay on the legacy tree encoding until the coordinated
-  format migration (Phases 7–8).
+- CSE keys candidates by `(NodeId, capture environment)`, not `NodeId`
+  alone. It is the only printed normal form.
+- The semantic hash, semantic cache, and `dhall encode` / `dhall decode`
+  use canonical DAG CBOR. See ADR 003 and ADR 004.
 - `toSharedExpr` reconstructs a physically shared Haskell `Expr` in `O(U)`
   unique nodes. Naive `Foldable` walks remain occurrence-sensitive.

@@ -10,8 +10,8 @@ green (or replace them only when a phase *intentionally* changes CBOR).
 | Tree engine | Current `normalize` / `alphaNormalize` / `shift` / `subst` / `denote` on `Expr` | Phases 1–8 for semantics |
 | Sharing-off | Same `CoreGraph` builder with intern lookup disabled | Phases 1–6 output parity |
 
-Sharing on/off and tree/graph conversions compare **denoted** `Expr` values
-(and, until Phase 8, legacy tree CBOR bytes).
+Sharing on/off and tree/graph conversions compare **denoted** `Expr` values.
+Integrity hashes compare canonical DAG CBOR, not the old tree encoding.
 
 ## Phase 1 — graph representation
 
@@ -34,9 +34,9 @@ Sharing on/off and tree/graph conversions compare **denoted** `Expr` values
 | Phase | Extra invariants |
 |-------|------------------|
 | 2 | `normalize` via graph equals tree `normalize`; quote does not expand unique nodes |
-| 3 | CSE is opt-in; `judgmentallyEqual e (cse e)`; shadowed binders not merged |
+| 3 | Printed normal forms are the CSE presentation; `judgmentallyEqual e (cse e)`; shadowed binders not merged |
 | 4 | Val/Env ids unobservable in `Show`; cache-off inserts nothing; sharing on/off byte-identical; same `ValId` quotes to the same node |
 | 5 | Typecheck verdicts match; diagnostics keep occurrence `Src`; infer memo keys `(NodeId, EnvId, typesId)` |
-| 6 | Public `CoreGraph` normalize/hash/pretty/CSE; `hashExpressionGraph` is legacy tree bytes of `toSharedExpr` |
-| 7 | Experimental DAG CBOR is deterministic and independent of intern order; default stays tree CBOR |
-| 8 | Default tree CBOR/hashes unchanged; cache namespace and refreeze documented for a future switch |
+| 6 | Public `CoreGraph` normalize/hash/pretty/CSE; `hashExpressionGraph` is SHA-256 of canonical DAG CBOR |
+| 7 | DAG CBOR is deterministic and independent of intern order; record fields are sorted before numbering |
+| 8 | Semantic cache is `dhall-dag-v1`; semisemantic cache is `dhall-haskell-v3`; frozen imports need a refreeze |

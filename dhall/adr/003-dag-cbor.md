@@ -1,13 +1,14 @@
-# ADR 003: Experimental DAG CBOR
+# ADR 003: DAG CBOR
 
-Status: accepted as an *experimental* codec. Not the default semantic hash.
+Status: accepted. This is the semantic hash, the semantic-cache encoding, and
+the `dhall encode` / `dhall decode` envelope.
 
 ## Context
 
-Today the semantic integrity hash is SHA-256 of the **legacy tree** CBOR of an
-αβ-normal expression. A hash-consed `CoreGraph` can encode each unique node
-once and refer to children by index, shrinking large shared normal forms, but
-changing the normative bytes changes every `sha256:…` hash.
+The semantic integrity hash is SHA-256 of the canonical DAG CBOR of an
+αβ-normal expression. A hash-consed `CoreGraph` encodes each unique node once
+and refers to children by index. That replaced the legacy tree encoding, so
+existing `sha256:…` imports do not match until they are refrozen.
 
 ## Decision
 
@@ -20,14 +21,15 @@ changing the normative bytes changes every `sha256:…` hash.
 - Child-before-parent is required: a reference `n` in node `i` must satisfy
   `n < i`. The decoder rejects empty tables, trailing data, unknown versions,
   out-of-range roots, forward/self references, and node counts above a bound.
-- Default `hashExpression` / freeze / CLI hash paths keep **legacy tree CBOR**.
-  `encodeGraph` / `decodeGraph` are opt-in (`Dhall.Core.DAG.CBOR`).
-  `hashExpressionGraph` hashes the legacy encoding of `toSharedExpr`.
+- `hashExpression`, `dhall hash`, `dhall freeze`, and `dhall encode` /
+  `dhall decode` use this envelope. `hashExpressionGraph` is SHA-256 of the
+  same bytes. Node records still use the existing expression CBOR tags.
+- Record, record-literal, and union fields are sorted before postorder
+  numbering, so source order does not change the bytes.
 
 ## Consequences
 
-- Independent of the dhall-lang pin: this is a Haskell prototype plus this
-  ADR. A standard `binary.md` / `imports.md` change lands only with the
-  coordinated Phase 8 switch.
+- This repository's integrity hashes are the DAG envelope. A dhall-lang
+  `binary.md` / `imports.md` change is still a separate standard update.
 - Encode/decode tests compare sharing on/off bytes, round-trip denoted trees,
-  and re-interned graphs. They are not a second-language oracle.
+  stable record order, and re-interned graphs.

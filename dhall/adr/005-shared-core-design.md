@@ -1,16 +1,16 @@
 # Shared Dhall Core: a code-centered guide
 
 Status: this document explains the design on `feature/shared-dhall-core`.
-It describes what the code does today, including the parts that are
-experimental or disabled by default.
+Canonical DAG CBOR is the hash, cache, and encode format. The CSE
+presentation is the only printed normal form.
 
 The shorter decision records are:
 
 - [001-shared-core.md](001-shared-core.md): why the shared representation was chosen
 - [002-test-matrix.md](002-test-matrix.md): behavior that the tests compare
-- [003-dag-cbor.md](003-dag-cbor.md): the experimental binary format
-- [004-format-migration.md](004-format-migration.md): steps required before that
-  binary format can become the default
+- [003-dag-cbor.md](003-dag-cbor.md): the shipped binary format
+- [004-format-migration.md](004-format-migration.md): the integrity-hash break
+  and the new cache directories
 
 ## 1. The problem, shown in code
 
@@ -480,9 +480,9 @@ The implementation handles this separately at each stage:
 
 ## 11. Compact Dhall text with `cse`
 
-`Dhall.Core.CSE` is an optional transformation for readable output. “CSE”
-means *common-subexpression elimination*: repeated text is named once with a
-`let`.
+`Dhall.Core.CSE` is how every normal form is printed. “CSE” means
+*common-subexpression elimination*: repeated text is named once with a
+`let`. There is no separate `dhall cse` command.
 
 For example, an expression shaped like:
 
@@ -538,22 +538,12 @@ built. During decoding, a child may refer only to an earlier node. This rule
 prevents cycles. The decoder also rejects an empty node list, an unsupported
 version, trailing bytes, an invalid root, and more than one million nodes.
 
-### This format is not the default
+### This format is the semantic hash
 
-The public semantic hash remains:
-
-```haskell
-hashGraphLegacy =
-    sha256Hash
-        . Lazy.toStrict
-        . Dhall.Binary.encodeExpression
-        . toSharedExpr
-```
-
-In other words, it still hashes the standard tree encoding. Changing the
-default binary form would change every frozen `sha256:` import. ADR 004 lists
-the coordinated standard update, new cache directory, refreezing, and
-cross-implementation testing required before such a change.
+`hashExpression` and `hashExpressionGraph` are SHA-256 of this envelope.
+`dhall encode` and `dhall decode` use it too. The old tree encoding is not
+a file or hash format. ADR 004 records the cache directories and the
+refreeze this requires. A dhall-lang standard text update is still separate.
 
 ## 13. Template Haskell
 
@@ -597,11 +587,15 @@ fromExpr            :: Eq a => Expr s a -> CoreGraph a
 toSharedExpr        :: CoreGraph a -> Expr Void a
 graphMetrics        :: CoreGraph a -> GraphMetrics
 alphaNormalizeGraph :: Eq a => CoreGraph a -> CoreGraph a
-prettyGraph         :: Pretty a => CoreGraph a -> Text
+prettyCanonical     :: Pretty a => CoreGraph a -> Text
+prettyPresentation  :: (Eq a, Pretty a) => CoreGraph a -> Text
 hashExpressionGraph :: CoreGraph Void -> SHA256Digest
 ```
 
-The experimental binary functions are:
+`prettyCanonical` prints the shared expression. `prettyPresentation` prints
+the CSE presentation, which is what the CLI, REPL, diffs, and LSP hover show.
+
+The binary functions are:
 
 ```haskell
 encodeGraph :: CoreGraph Void -> ByteString
@@ -617,8 +611,8 @@ Read these files in this order:
 3. `Dhall/Eval.hs` — evaluated values and direct graph output from `quoteGraph`.
 4. `Dhall/Eval/Run.hs` — identifiers, optional caches, and statistics.
 5. `Dhall/TypeCheck.hs` — context identifiers and type inference.
-6. `Dhall/Core/CSE.hs` — optional `let` extraction for compact text.
-7. `Dhall/Core/DAG/CBOR.hs` — the experimental binary encoder and decoder.
+6. `Dhall/Core/CSE.hs` — the `let` extraction used for every printed normal form.
+7. `Dhall/Core/DAG/CBOR.hs` — the semantic-hash encoder and decoder.
 8. `Dhall/Test/DAG.hs` — small executable examples of the required behavior.
 
 ## 16. Behaviors checked by tests
@@ -634,10 +628,10 @@ The tests check, among other things:
 - `ValId` and `EnvId` do not appear in output;
 - disabling caches performs no cache insertions;
 - typechecking repeated expressions returns the expected type;
-- experimental binary bytes do not depend on sharing mode or construction
-  order;
-- decoding experimental bytes reconstructs the same expression;
-- the legacy graph hash equals the existing expression hash.
+- DAG CBOR bytes do not depend on sharing mode, construction order, or
+  source order of record fields;
+- decoding those bytes reconstructs the same expression;
+- the semantic hash is SHA-256 of that encoding.
 
 These comparisons let the implementation change its storage without silently
 changing Dhall semantics, text, or standard hashes.
@@ -663,9 +657,9 @@ only when it needs the value.
 functions as ordinary variables (`Natural/fold`, `List/head`, and the
 rest), matching `quoteGraph`.
 
-Default semantic hashes stay on legacy tree CBOR. `encodeGraph` is
-experimental and is not what `hashExpression` writes. Speed caches stay
-off unless a caller passes `cacheOnConfig`.
+Semantic hashes and `hashExpression` are canonical DAG CBOR. Semantic-cache
+files live in `dhall-dag-v1/`. Printed normal forms are the CSE presentation.
+Speed caches stay off unless a caller passes `cacheOnConfig`.
 
 ## 18. Performance recovery
 
@@ -733,13 +727,13 @@ Targets were `normalize` and typecheck at most 1.10× `main`, and `k8s` and `lar
 
 ### Hash and CBOR
 
-The measurements in this section kept DAG CBOR experimental. The normal-form
-migration after them makes canonical DAG CBOR the semantic hash and the
-semantic-cache format anyway. `hashGraphLegacy` remains only so a test can
-show that the new hash is not the old tree hash. The tables below are the
-old comparison, not the current default.
+The measurements in this section predate the switch. Canonical DAG CBOR is
+now the semantic hash and the semantic-cache format, and `hashGraphLegacy`
+is gone. The tables below are that old comparison.
 
-`fromExpr` has no pointer memo, and `hashGraphLegacy` encodes `toSharedExpr`, so it walks the expanded tree. A smaller encoding with a slower hash was not, by itself, a reason to switch. The migration switches because the expanded normal form is the thing being removed.
+Those runs had no pointer memo on `fromExpr`, and the legacy hash encoded
+`toSharedExpr`, so both walked the expanded tree. The migration switches
+because the expanded normal form is the thing being removed.
 
 Repeated `x + x` tree, depth 20 (21 unique nodes, 6,291,453 tree bytes, 117 graph bytes):
 

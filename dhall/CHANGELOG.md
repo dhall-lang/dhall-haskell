@@ -28,6 +28,15 @@
   also no longer depends on `mmorph` or `microlens-mtl`.
 * `Dhall.Scope` resolves `let`, lambda, `forall` and record-field names,
   including `x@n`. `dhall-docs` uses it for jump-to-definition for those items.
+* BREAKING CHANGE: The semantic integrity hash is SHA-256 of canonical DAG
+  CBOR (`["Dhall-DAG", 1, nodes, root]`). Frozen `sha256:` imports from the
+  old expression-tree encoding no longer match; refreeze them with
+  `dhall freeze --all`. Semantic-cache files live in `dhall-dag-v1/`.
+  `dhall encode` and `dhall decode` use the same envelope. Each node inside
+  it still uses the existing expression CBOR tags.
+* The default `dhall` command, `dhall normalize`, `dhall type`, the REPL,
+  diffs, LSP hover, and type errors print the CSE presentation of a normal
+  form. There is no `dhall cse` subcommand.
 * `dhall --max-output-size BYTES` truncates the CSE presentation of a
   normal form and requires a byte count. The limit cuts that rendered text
   and ends it with `…`. It does not switch to an expanded quote.

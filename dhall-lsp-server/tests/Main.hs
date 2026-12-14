@@ -140,15 +140,29 @@ hoveringSpec dir =
         liftIO $ do
           hoverText limitHover `shouldBe` "Natural"
           hoverText importedHover `shouldBe` "Natural"
-    -- defaultOutputBytes is 16KiB.  LargeType.dhall's type prints at about 63KB.
-    it "truncates a type longer than the output cap"
+    -- LargeType.dhall's expanded type is tens of kilobytes. CSE prints it
+    -- as a short let-block, so hover must not hit the 16KiB cap.
+    it "compacts a repeated record type on hover"
       $ runSession "dhall-lsp-server" fullLatestClientCaps dir
       $ do
         docId <- openDoc "LargeType.dhall" "dhall"
         hover <- getHover docId (Position 49 6)
         liftIO $ do
           let text = hoverContents hover
-          T.isPrefixOf "{ l :" text `shouldBe` True
+          T.isInfixOf "let" text `shouldBe` True
+          T.isInfixOf "{ l :" text `shouldBe` True
+          (T.length text < 2000) `shouldBe` True
+          T.isSuffixOf "…" text `shouldBe` False
+    -- defaultOutputBytes is 16KiB. WideType.dhall is a record of distinct
+    -- fields, so CSE does not shrink it under the cap.
+    it "truncates a type that stays large after common-subexpression elimination"
+      $ runSession "dhall-lsp-server" fullLatestClientCaps dir
+      $ do
+        docId <- openDoc "WideType.dhall" "dhall"
+        hover <- getHover docId (Position 0 5)
+        liftIO $ do
+          let text = hoverContents hover
+          T.isPrefixOf "{ f0 :" text `shouldBe` True
           T.isSuffixOf "…" text `shouldBe` True
           (T.length text <= 16 * 1024 + 1) `shouldBe` True
           (T.length text >= 16 * 1024 - 64) `shouldBe` True
