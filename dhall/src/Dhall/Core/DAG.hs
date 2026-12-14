@@ -48,7 +48,9 @@ module Dhall.Core.DAG
     ) where
 
 import Control.Monad.ST (ST, runST)
+import Data.Bits        ( (.&.) )
 import Data.Foldable    (toList)
+import Data.Hashable    (hash)
 import Data.STRef       (STRef, modifySTRef', newSTRef, readSTRef, writeSTRef)
 import Data.Text        (Text)
 import Data.Void        (Void)
@@ -75,9 +77,11 @@ import Dhall.Syntax
     )
 import Prettyprinter (Pretty)
 
-import qualified Data.HashMap.Strict as HashMap
-import qualified Data.Sequence       as Seq
-import qualified Data.Vector         as V
+import qualified Data.HashMap.Strict         as HashMap
+import qualified Data.Sequence               as Seq
+import qualified Data.Vector                 as V
+import qualified Data.Vector.Mutable         as MV
+import qualified Data.Vector.Unboxed.Mutable as UMV
 import qualified Dhall.Map
 import qualified Dhall.Syntax        as Syntax
 import qualified Lens.Micro          as Lens
@@ -86,16 +90,36 @@ import qualified Lens.Micro          as Lens
 data SharingMode = SharingOn | SharingOff
     deriving (Eq, Show)
 
-data BuilderState a = BuilderState
-    { bsNodes   :: !(Seq.Seq (CoreNode a))
-    , bsTable   :: !(HashMap.HashMap (CoreNode a) Word32)
-    , bsSharing :: !Bool
-    , bsHits    :: !Word64
-    , bsMisses  :: !Word64
+-- | Arena and open-addressing table. Replaced only when either one grows.
+data Store s a = Store
+    { sArena  :: !(MV.MVector s (CoreNode a))
+    , sHashes :: !(UMV.MVector s Int)
+    , sSlots  :: !(UMV.MVector s Word32)
     }
 
 -- | Mutable intern table + arena, scoped to one 'ST' run.
-newtype Builder s a = Builder (STRef s (BuilderState a))
+--
+--   'freeze' is the last write. It freezes the filled prefix of the arena in
+--   place, so a later 'intern' on the same builder would mutate that graph.
+data Builder s a = Builder
+    { bStore     :: !(STRef s (Store s a))
+    , bCount     :: !(STRef s Int)
+    , bLive      :: !(STRef s Int)
+    , bSharing   :: !Bool
+    , bCounters  :: !(UMV.MVector s Word64)
+    }
+
+-- | Slot with no node. A node index never takes this value.
+emptySlot :: Word32
+emptySlot = maxBound
+
+initialArena, initialTable :: Int
+initialArena = 16
+initialTable = 32
+
+hitsIx, missesIx :: Int
+hitsIx = 0
+missesIx = 1
 
 -- | Frozen DAG: root plus node vector. Intern table is dropped.
 data CoreGraph a = CoreGraph
@@ -128,45 +152,192 @@ lookupNode g (NodeId i) = graphNodes g V.! fromIntegral i
 
 newBuilder :: SharingMode -> ST s (Builder s a)
 newBuilder mode = do
-    ref <- newSTRef BuilderState
-        { bsNodes   = Seq.empty
-        , bsTable   = HashMap.empty
-        , bsSharing = mode == SharingOn
-        , bsHits    = 0
-        , bsMisses  = 0
+    arena <- MV.unsafeNew initialArena
+    hashes <- UMV.replicate initialTable (0 :: Int)
+    slots <- UMV.replicate initialTable emptySlot
+    store <- newSTRef Store
+        { sArena  = arena
+        , sHashes = hashes
+        , sSlots  = slots
         }
-    return (Builder ref)
+    count <- newSTRef 0
+    live <- newSTRef 0
+    counters <- UMV.replicate 2 (0 :: Word64)
+    return Builder
+        { bStore    = store
+        , bCount    = count
+        , bLive     = live
+        , bSharing  = mode == SharingOn
+        , bCounters = counters
+        }
 
+-- | Hash is only the bucket. 'Eq' decides whether two nodes are the same.
+--   A hit returns the existing index and allocates nothing.
 intern :: (Eq a) => Builder s a -> CoreNode a -> ST s NodeId
-intern (Builder ref) !node = do
-    st@BuilderState{..} <- readSTRef ref
-    if bsSharing then
-        case HashMap.lookup node bsTable of
-            Just i -> do
-                writeSTRef ref st { bsHits = bsHits + 1 }
-                return (NodeId i)
-            Nothing -> append st
-    else
-        append st
-  where
-    append st@BuilderState{..} = do
-        let i = fromIntegral (Seq.length bsNodes)
-        writeSTRef ref st
-            { bsNodes  = bsNodes Seq.|> node
-            , bsTable  = if bsSharing then HashMap.insert node i bsTable else bsTable
-            , bsMisses = bsMisses + 1
-            }
+intern b !node
+    | not (bSharing b) = do
+        i <- appendNode b node
+        bump b missesIx
         return (NodeId i)
+    | otherwise = do
+        let !h = hash node
+        found <- findNode b h node
+        if found == emptySlot
+            then do
+                i <- appendNode b node
+                insertNode b h i
+                bump b missesIx
+                return (NodeId i)
+            else do
+                bump b hitsIx
+                return (NodeId found)
+{-# INLINE intern #-}
+
+appendNode :: Builder s a -> CoreNode a -> ST s Word32
+appendNode b node = do
+    count <- readSTRef (bCount b)
+    let !i = fromIntegral count :: Word32
+    if i == emptySlot
+        then error "Dhall.Core.DAG.intern: node arena is full"
+        else do
+            store <- readSTRef (bStore b)
+            store' <-
+                if count == MV.length (sArena store)
+                    then do
+                        grown <- growArena store
+                        writeSTRef (bStore b) grown
+                        return grown
+                    else return store
+            MV.unsafeWrite (sArena store') count node
+            writeSTRef (bCount b) (count + 1)
+            return i
+
+growArena :: Store s a -> ST s (Store s a)
+growArena store = do
+    let n = MV.length (sArena store)
+    arena <- MV.unsafeNew (n * 2)
+    MV.unsafeCopy (MV.slice 0 n arena) (sArena store)
+    return store { sArena = arena }
+
+-- | 'emptySlot' means the node is not in the table.
+findNode :: Eq a => Builder s a -> Int -> CoreNode a -> ST s Word32
+findNode b h node = do
+    store <- readSTRef (bStore b)
+    let slots = sSlots store
+        cap   = UMV.length slots
+    probeNode slots (sHashes store) (sArena store) h node (h .&. (cap - 1)) 0 cap
+{-# INLINE findNode #-}
+
+probeNode
+    :: Eq a
+    => UMV.MVector s Word32
+    -> UMV.MVector s Int
+    -> MV.MVector s (CoreNode a)
+    -> Int
+    -> CoreNode a
+    -> Int
+    -> Int
+    -> Int
+    -> ST s Word32
+probeNode slots hashes arena h node j seen cap
+    | seen >= cap = return emptySlot
+    | otherwise = do
+        slot <- UMV.unsafeRead slots j
+        if slot == emptySlot
+            then return emptySlot
+            else do
+                h' <- UMV.unsafeRead hashes j
+                if h' /= h
+                    then probeNode slots hashes arena h node ((j + 1) .&. (cap - 1)) (seen + 1) cap
+                    else do
+                        stored <- MV.unsafeRead arena (fromIntegral slot)
+                        if stored == node
+                            then return slot
+                            else probeNode slots hashes arena h node ((j + 1) .&. (cap - 1)) (seen + 1) cap
+{-# INLINE probeNode #-}
+
+insertNode :: Builder s a -> Int -> Word32 -> ST s ()
+insertNode b h i = do
+    live <- readSTRef (bLive b)
+    store0 <- readSTRef (bStore b)
+    let cap0 = UMV.length (sSlots store0)
+    store <-
+        if (live + 1) * 2 > cap0
+            then do
+                grown <- growTable store0
+                writeSTRef (bStore b) grown
+                return grown
+            else return store0
+    writeSlot (sSlots store) (sHashes store) h i (h .&. (UMV.length (sSlots store) - 1))
+    writeSTRef (bLive b) (live + 1)
+{-# INLINE insertNode #-}
+
+growTable :: Store s a -> ST s (Store s a)
+growTable store = do
+    let oldSlots  = sSlots store
+        oldHashes = sHashes store
+        oldCap    = UMV.length oldSlots
+        newCap    = oldCap * 2
+    slots <- UMV.replicate newCap emptySlot
+    hashes <- UMV.replicate newCap (0 :: Int)
+    let copy i
+            | i >= oldCap = return ()
+            | otherwise = do
+                slot <- UMV.unsafeRead oldSlots i
+                if slot == emptySlot
+                    then copy (i + 1)
+                    else do
+                        h <- UMV.unsafeRead oldHashes i
+                        place slots hashes newCap h slot
+                        copy (i + 1)
+    copy 0
+    return store { sHashes = hashes, sSlots = slots }
+
+place
+    :: UMV.MVector s Word32
+    -> UMV.MVector s Int
+    -> Int
+    -> Int
+    -> Word32
+    -> ST s ()
+place slots hashes cap h i =
+    writeSlot slots hashes h i (h .&. (cap - 1))
+
+writeSlot
+    :: UMV.MVector s Word32
+    -> UMV.MVector s Int
+    -> Int
+    -> Word32
+    -> Int
+    -> ST s ()
+writeSlot slots hashes h i j = do
+    slot <- UMV.unsafeRead slots j
+    if slot == emptySlot
+        then do
+            UMV.unsafeWrite slots j i
+            UMV.unsafeWrite hashes j h
+        else writeSlot slots hashes h i ((j + 1) .&. (UMV.length slots - 1))
+{-# INLINE writeSlot #-}
+
+bump :: Builder s a -> Int -> ST s ()
+bump b ix = do
+    n <- UMV.unsafeRead (bCounters b) ix
+    UMV.unsafeWrite (bCounters b) ix (n + 1)
+{-# INLINE bump #-}
 
 freeze :: Builder s a -> NodeId -> ST s (CoreGraph a)
-freeze (Builder ref) root = do
-    BuilderState{..} <- readSTRef ref
-    let nodes = V.fromList (toList bsNodes)
+freeze b root = do
+    store <- readSTRef (bStore b)
+    count <- readSTRef (bCount b)
+    -- Last write. The unused capacity stays allocated behind the vector.
+    nodes <- V.unsafeFreeze (MV.slice 0 count (sArena store))
+    hits <- UMV.unsafeRead (bCounters b) hitsIx
+    misses <- UMV.unsafeRead (bCounters b) missesIx
     return CoreGraph
-        { graphRoot  = root
-        , graphNodes = nodes
-        , graphHits  = bsHits
-        , graphMisses = bsMisses
+        { graphRoot    = root
+        , graphNodes   = nodes
+        , graphHits    = hits
+        , graphMisses  = misses
         }
 
 -- | Reintern every reachable node of an existing graph into this builder.
