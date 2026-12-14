@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797267483412,
+  "lastUpdate": 1797270022865,
   "repoUrl": "https://github.com/dhall-lang/dhall-haskell",
   "entries": {
     "dhall": [
@@ -67197,6 +67197,2626 @@ window.BENCHMARK_DATA = {
           {
             "name": "happy.CPkg.Text.copied",
             "value": 121575615,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.CPkg.Text.peak",
+            "value": 325058560,
+            "unit": "bytes"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0a64ae7744b1d7408b61603f26c59ad7f0b307b8",
+          "message": "Bump renovatebot/github-action from 48.0.1 to 48.0.2 (#2898)\n\nBumps [renovatebot/github-action](https://github.com/renovatebot/github-action) from 48.0.1 to 48.0.2.\n- [Release notes](https://github.com/renovatebot/github-action/releases)\n- [Changelog](https://github.com/renovatebot/github-action/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/renovatebot/github-action/compare/v48.0.1...v48.0.2)\n\n---\nupdated-dependencies:\n- dependency-name: renovatebot/github-action\n  dependency-version: 48.0.2\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-14T17:33:03Z",
+          "tree_id": "fe3ad9c16a05ff62ebf5aad56c0e42a392313cfc",
+          "url": "https://github.com/dhall-lang/dhall-haskell/commit/0a64ae7744b1d7408b61603f26c59ad7f0b307b8"
+        },
+        "date": 1797270021626,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Prelude.issue 412",
+            "value": 0.030726517,
+            "range": "0.00264339",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00264339 ms"
+          },
+          {
+            "name": "Prelude.issue 412.allocated",
+            "value": 199497,
+            "unit": "bytes"
+          },
+          {
+            "name": "Prelude.issue 412.copied",
+            "value": 898,
+            "unit": "bytes"
+          },
+          {
+            "name": "Prelude.issue 412.peak",
+            "value": 6291456,
+            "unit": "bytes"
+          },
+          {
+            "name": "Prelude.union performance",
+            "value": 0.031656768,
+            "range": "0.00134877",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00134877 ms"
+          },
+          {
+            "name": "Prelude.union performance.allocated",
+            "value": 199540,
+            "unit": "bytes"
+          },
+          {
+            "name": "Prelude.union performance.copied",
+            "value": 894,
+            "unit": "bytes"
+          },
+          {
+            "name": "Prelude.union performance.peak",
+            "value": 6291456,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ChurchEval.typecheck",
+            "value": 0.02138838,
+            "range": "0.00168943",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00168943 ms"
+          },
+          {
+            "name": "normalize.ChurchEval.typecheck.allocated",
+            "value": 100323,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ChurchEval.typecheck.copied",
+            "value": 150,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ChurchEval.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ChurchEval.evaluation",
+            "value": 200.8264878,
+            "range": "5.0555",
+            "unit": "ms",
+            "extra": "2*Stdev = 5.0555 ms"
+          },
+          {
+            "name": "normalize.ChurchEval.evaluation.allocated",
+            "value": 652627025,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ChurchEval.evaluation.copied",
+            "value": 341036,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ChurchEval.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.FunCompose.typecheck",
+            "value": 0.00868411,
+            "range": "0.00082671",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00082671 ms"
+          },
+          {
+            "name": "normalize.FunCompose.typecheck.allocated",
+            "value": 49588,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.FunCompose.typecheck.copied",
+            "value": 36,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.FunCompose.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.FunCompose.evaluation",
+            "value": 281.81841315,
+            "range": "12.9373",
+            "unit": "ms",
+            "extra": "2*Stdev = 12.9373 ms"
+          },
+          {
+            "name": "normalize.FunCompose.evaluation.allocated",
+            "value": 288011843,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.FunCompose.evaluation.copied",
+            "value": 387058413,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.FunCompose.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.Iterate.typecheck",
+            "value": 0.030784758,
+            "range": "0.00303442",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00303442 ms"
+          },
+          {
+            "name": "normalize.Iterate.typecheck.allocated",
+            "value": 99443,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.Iterate.typecheck.copied",
+            "value": 105,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.Iterate.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.Iterate.evaluation",
+            "value": 68.7910848,
+            "range": "2.95352",
+            "unit": "ms",
+            "extra": "2*Stdev = 2.95352 ms"
+          },
+          {
+            "name": "normalize.Iterate.evaluation.allocated",
+            "value": 255649523,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.Iterate.evaluation.copied",
+            "value": 95973729,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.Iterate.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt.typecheck",
+            "value": 0.012407844,
+            "range": "0.00109471",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00109471 ms"
+          },
+          {
+            "name": "normalize.IterateAlt.typecheck.allocated",
+            "value": 49226,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt.typecheck.copied",
+            "value": 39,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt.evaluation",
+            "value": 329.5843756,
+            "range": "26.2101",
+            "unit": "ms",
+            "extra": "2*Stdev = 26.2101 ms"
+          },
+          {
+            "name": "normalize.IterateAlt.evaluation.allocated",
+            "value": 326642479,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt.evaluation.copied",
+            "value": 479428004,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt2.typecheck",
+            "value": 0.009211298,
+            "range": "0.000455514",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.000455514 ms"
+          },
+          {
+            "name": "normalize.IterateAlt2.typecheck.allocated",
+            "value": 43738,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt2.typecheck.copied",
+            "value": 33,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt2.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt2.evaluation",
+            "value": 260.76086935,
+            "range": "14.8436",
+            "unit": "ms",
+            "extra": "2*Stdev = 14.8436 ms"
+          },
+          {
+            "name": "normalize.IterateAlt2.evaluation.allocated",
+            "value": 276238051,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt2.evaluation.copied",
+            "value": 405128158,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.IterateAlt2.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBench.typecheck",
+            "value": 0.032994195,
+            "range": "0.00234067",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00234067 ms"
+          },
+          {
+            "name": "normalize.ListBench.typecheck.allocated",
+            "value": 125452,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBench.typecheck.copied",
+            "value": 117,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBench.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBench.evaluation",
+            "value": 191.320502,
+            "range": "13.5626",
+            "unit": "ms",
+            "extra": "2*Stdev = 13.5626 ms"
+          },
+          {
+            "name": "normalize.ListBench.evaluation.allocated",
+            "value": 249023107,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBench.evaluation.copied",
+            "value": 244403522,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBench.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBenchAlt.typecheck",
+            "value": 0.028069629,
+            "range": "0.00076118",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00076118 ms"
+          },
+          {
+            "name": "normalize.ListBenchAlt.typecheck.allocated",
+            "value": 112356,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBenchAlt.typecheck.copied",
+            "value": 105,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBenchAlt.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBenchAlt.evaluation",
+            "value": 257.1636148,
+            "range": "8.48441",
+            "unit": "ms",
+            "extra": "2*Stdev = 8.48441 ms"
+          },
+          {
+            "name": "normalize.ListBenchAlt.evaluation.allocated",
+            "value": 264604032,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBenchAlt.evaluation.copied",
+            "value": 290831804,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.ListBenchAlt.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.NaturalFoldShortcut.typecheck",
+            "value": 0.000308349,
+            "range": "6.304e-06",
+            "unit": "ms",
+            "extra": "2*Stdev = 6.304e-06 ms"
+          },
+          {
+            "name": "normalize.NaturalFoldShortcut.typecheck.allocated",
+            "value": 2224,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.NaturalFoldShortcut.typecheck.copied",
+            "value": 0,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.NaturalFoldShortcut.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.NaturalFoldShortcut.evaluation",
+            "value": 0.006979038,
+            "range": "0.000278388",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.000278388 ms"
+          },
+          {
+            "name": "normalize.NaturalFoldShortcut.evaluation.allocated",
+            "value": 38545,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.NaturalFoldShortcut.evaluation.copied",
+            "value": 16,
+            "unit": "bytes"
+          },
+          {
+            "name": "normalize.NaturalFoldShortcut.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.parse",
+            "value": 24.4504904,
+            "range": "1.68092",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.68092 ms"
+          },
+          {
+            "name": "large1.parse.allocated",
+            "value": 46269260,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.parse.copied",
+            "value": 18388176,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.parse.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.resolve",
+            "value": 25.9027931,
+            "range": "1.81252",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.81252 ms"
+          },
+          {
+            "name": "large1.resolve.allocated",
+            "value": 50223219,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.resolve.copied",
+            "value": 11054992,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.resolve.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.typecheck",
+            "value": 52.42175925,
+            "range": "0.361226",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.361226 ms"
+          },
+          {
+            "name": "large1.typecheck.allocated",
+            "value": 195751899,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.typecheck.copied",
+            "value": 20109659,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.evaluation",
+            "value": 100.0542238,
+            "range": "4.52728",
+            "unit": "ms",
+            "extra": "2*Stdev = 4.52728 ms"
+          },
+          {
+            "name": "large1.evaluation.allocated",
+            "value": 252597176,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.evaluation.copied",
+            "value": 47314562,
+            "unit": "bytes"
+          },
+          {
+            "name": "large1.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "large2.normalize",
+            "value": 108.275225,
+            "range": "4.86987",
+            "unit": "ms",
+            "extra": "2*Stdev = 4.86987 ms"
+          },
+          {
+            "name": "large2.normalize.allocated",
+            "value": 560074038,
+            "unit": "bytes"
+          },
+          {
+            "name": "large2.normalize.copied",
+            "value": 76664184,
+            "unit": "bytes"
+          },
+          {
+            "name": "large2.normalize.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "large2.cbor.encode",
+            "value": 360.4154186,
+            "range": "15.6332",
+            "unit": "ms",
+            "extra": "2*Stdev = 15.6332 ms"
+          },
+          {
+            "name": "large2.cbor.encode.allocated",
+            "value": 779973418,
+            "unit": "bytes"
+          },
+          {
+            "name": "large2.cbor.encode.copied",
+            "value": 429244723,
+            "unit": "bytes"
+          },
+          {
+            "name": "large2.cbor.encode.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "large2.cbor.decode",
+            "value": 684.4002644,
+            "range": "37.528",
+            "unit": "ms",
+            "extra": "2*Stdev = 37.528 ms"
+          },
+          {
+            "name": "large2.cbor.decode.allocated",
+            "value": 6880558665,
+            "unit": "bytes"
+          },
+          {
+            "name": "large2.cbor.decode.copied",
+            "value": 391699468,
+            "unit": "bytes"
+          },
+          {
+            "name": "large2.cbor.decode.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file3.resolve",
+            "value": 945.5529976,
+            "range": "88.6515",
+            "unit": "ms",
+            "extra": "2*Stdev = 88.6515 ms"
+          },
+          {
+            "name": "k8s.file3.resolve.allocated",
+            "value": 1977860700,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file3.resolve.copied",
+            "value": 391848341,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file3.resolve.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file3.typecheck",
+            "value": 277.0846302,
+            "range": "14.6019",
+            "unit": "ms",
+            "extra": "2*Stdev = 14.6019 ms"
+          },
+          {
+            "name": "k8s.file3.typecheck.allocated",
+            "value": 1256493884,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file3.typecheck.copied",
+            "value": 29442405,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file3.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file3.evaluation",
+            "value": 0.441156037,
+            "range": "0.0427041",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0427041 ms"
+          },
+          {
+            "name": "k8s.file3.evaluation.allocated",
+            "value": 2807972,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file3.evaluation.copied",
+            "value": 149441,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file3.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file4.resolve",
+            "value": 892.9904628,
+            "range": "55.9463",
+            "unit": "ms",
+            "extra": "2*Stdev = 55.9463 ms"
+          },
+          {
+            "name": "k8s.file4.resolve.allocated",
+            "value": 1838349223,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file4.resolve.copied",
+            "value": 392187386,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file4.resolve.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file4.typecheck",
+            "value": 78.7531526,
+            "range": "6.0052",
+            "unit": "ms",
+            "extra": "2*Stdev = 6.0052 ms"
+          },
+          {
+            "name": "k8s.file4.typecheck.allocated",
+            "value": 259940232,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file4.typecheck.copied",
+            "value": 6482987,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file4.typecheck.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file4.evaluation",
+            "value": 0.254392382,
+            "range": "0.0117721",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0117721 ms"
+          },
+          {
+            "name": "k8s.file4.evaluation.allocated",
+            "value": 1548294,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file4.evaluation.copied",
+            "value": 37341,
+            "unit": "bytes"
+          },
+          {
+            "name": "k8s.file4.evaluation.peak",
+            "value": 1102053376,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.resolve",
+            "value": 962.169174,
+            "range": "62.601",
+            "unit": "ms",
+            "extra": "2*Stdev = 62.601 ms"
+          },
+          {
+            "name": "large3.resolve.allocated",
+            "value": 4027822384,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.resolve.copied",
+            "value": 565963951,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.resolve.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.typecheck",
+            "value": 3688.0371944,
+            "range": "50.1437",
+            "unit": "ms",
+            "extra": "2*Stdev = 50.1437 ms"
+          },
+          {
+            "name": "large3.typecheck.allocated",
+            "value": 9295792394,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.typecheck.copied",
+            "value": 2400035369,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.typecheck.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.evaluation",
+            "value": 800.8954297,
+            "range": "36.6391",
+            "unit": "ms",
+            "extra": "2*Stdev = 36.6391 ms"
+          },
+          {
+            "name": "large3.evaluation.allocated",
+            "value": 1066228157,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.evaluation.copied",
+            "value": 760404717,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.evaluation.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.get_config.resolve",
+            "value": 945.1333663,
+            "range": "33.2938",
+            "unit": "ms",
+            "extra": "2*Stdev = 33.2938 ms"
+          },
+          {
+            "name": "large3.get_config.resolve.allocated",
+            "value": 4027816842,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.get_config.resolve.copied",
+            "value": 566069586,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.get_config.resolve.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.get_config.typecheck",
+            "value": 3780.1287996,
+            "range": "178.711",
+            "unit": "ms",
+            "extra": "2*Stdev = 178.711 ms"
+          },
+          {
+            "name": "large3.get_config.typecheck.allocated",
+            "value": 9292402390,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.get_config.typecheck.copied",
+            "value": 2398946098,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.get_config.typecheck.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.get_config.evaluation",
+            "value": 0.136212711,
+            "range": "0.00428761",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00428761 ms"
+          },
+          {
+            "name": "large3.get_config.evaluation.allocated",
+            "value": 945349,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.get_config.evaluation.copied",
+            "value": 11863,
+            "unit": "bytes"
+          },
+          {
+            "name": "large3.get_config.evaluation.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large4.resolve",
+            "value": 75.9405638,
+            "range": "4.84663",
+            "unit": "ms",
+            "extra": "2*Stdev = 4.84663 ms"
+          },
+          {
+            "name": "large4.resolve.allocated",
+            "value": 243343065,
+            "unit": "bytes"
+          },
+          {
+            "name": "large4.resolve.copied",
+            "value": 50851720,
+            "unit": "bytes"
+          },
+          {
+            "name": "large4.resolve.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large4.typecheck",
+            "value": 293.6486996,
+            "range": "3.61785",
+            "unit": "ms",
+            "extra": "2*Stdev = 3.61785 ms"
+          },
+          {
+            "name": "large4.typecheck.allocated",
+            "value": 1356367208,
+            "unit": "bytes"
+          },
+          {
+            "name": "large4.typecheck.copied",
+            "value": 82622921,
+            "unit": "bytes"
+          },
+          {
+            "name": "large4.typecheck.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large4.evaluation",
+            "value": 1.286349793,
+            "range": "0.0887377",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0887377 ms"
+          },
+          {
+            "name": "large4.evaluation.allocated",
+            "value": 4236967,
+            "unit": "bytes"
+          },
+          {
+            "name": "large4.evaluation.copied",
+            "value": 490263,
+            "unit": "bytes"
+          },
+          {
+            "name": "large4.evaluation.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large5.resolve",
+            "value": 31.1190341,
+            "range": "1.61871",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.61871 ms"
+          },
+          {
+            "name": "large5.resolve.allocated",
+            "value": 101344253,
+            "unit": "bytes"
+          },
+          {
+            "name": "large5.resolve.copied",
+            "value": 20632803,
+            "unit": "bytes"
+          },
+          {
+            "name": "large5.resolve.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large5.typecheck",
+            "value": 43.0464563,
+            "range": "1.92302",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.92302 ms"
+          },
+          {
+            "name": "large5.typecheck.allocated",
+            "value": 214774954,
+            "unit": "bytes"
+          },
+          {
+            "name": "large5.typecheck.copied",
+            "value": 11514936,
+            "unit": "bytes"
+          },
+          {
+            "name": "large5.typecheck.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large5.evaluation",
+            "value": 52.6688886,
+            "range": "4.79539",
+            "unit": "ms",
+            "extra": "2*Stdev = 4.79539 ms"
+          },
+          {
+            "name": "large5.evaluation.allocated",
+            "value": 135341816,
+            "unit": "bytes"
+          },
+          {
+            "name": "large5.evaluation.copied",
+            "value": 47186952,
+            "unit": "bytes"
+          },
+          {
+            "name": "large5.evaluation.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_parse.resolve",
+            "value": 18.2223456,
+            "range": "1.42588",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.42588 ms"
+          },
+          {
+            "name": "large6.slow_parse.resolve.allocated",
+            "value": 9819503,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_parse.resolve.copied",
+            "value": 4858436,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_parse.resolve.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_parse.typecheck",
+            "value": 0.000126734,
+            "range": "5.472e-06",
+            "unit": "ms",
+            "extra": "2*Stdev = 5.472e-06 ms"
+          },
+          {
+            "name": "large6.slow_parse.typecheck.allocated",
+            "value": 1328,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_parse.typecheck.copied",
+            "value": 0,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_parse.typecheck.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_parse.evaluation",
+            "value": 0.000132783,
+            "range": "1.1296e-05",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.1296e-05 ms"
+          },
+          {
+            "name": "large6.slow_parse.evaluation.allocated",
+            "value": 1288,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_parse.evaluation.copied",
+            "value": 0,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_parse.evaluation.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_walk.resolve",
+            "value": 58.9874864,
+            "range": "3.52781",
+            "unit": "ms",
+            "extra": "2*Stdev = 3.52781 ms"
+          },
+          {
+            "name": "large6.slow_walk.resolve.allocated",
+            "value": 155149129,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_walk.resolve.copied",
+            "value": 59616722,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_walk.resolve.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_walk.typecheck",
+            "value": 0.642469784,
+            "range": "0.0491925",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0491925 ms"
+          },
+          {
+            "name": "large6.slow_walk.typecheck.allocated",
+            "value": 4002909,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_walk.typecheck.copied",
+            "value": 2749,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_walk.typecheck.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_walk.evaluation",
+            "value": 1.137838825,
+            "range": "0.100651",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.100651 ms"
+          },
+          {
+            "name": "large6.slow_walk.evaluation.allocated",
+            "value": 9961575,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_walk.evaluation.copied",
+            "value": 6499,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_walk.evaluation.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_eval.resolve_cold_cache_on",
+            "value": 0.46090127,
+            "range": "0.0279006",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0279006 ms"
+          },
+          {
+            "name": "large6.slow_eval.resolve_cold_cache_on.allocated",
+            "value": 837909,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_eval.resolve_cold_cache_on.copied",
+            "value": 8899,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_eval.resolve_cold_cache_on.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_typecheck.resolve_cold_cache_on",
+            "value": 316.1538866,
+            "range": "3.41131",
+            "unit": "ms",
+            "extra": "2*Stdev = 3.41131 ms"
+          },
+          {
+            "name": "large6.slow_typecheck.resolve_cold_cache_on.allocated",
+            "value": 1921251986,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_typecheck.resolve_cold_cache_on.copied",
+            "value": 691109,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_typecheck.resolve_cold_cache_on.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_normalize.resolve_cold_cache_on",
+            "value": 295.7436384,
+            "range": "5.05118",
+            "unit": "ms",
+            "extra": "2*Stdev = 5.05118 ms"
+          },
+          {
+            "name": "large6.slow_normalize.resolve_cold_cache_on.allocated",
+            "value": 1120792737,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_normalize.resolve_cold_cache_on.copied",
+            "value": 387929,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_normalize.resolve_cold_cache_on.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_multi.resolve_cold_cache_on",
+            "value": 240.1533468,
+            "range": "5.31571",
+            "unit": "ms",
+            "extra": "2*Stdev = 5.31571 ms"
+          },
+          {
+            "name": "large6.slow_multi.resolve_cold_cache_on.allocated",
+            "value": 899844017,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_multi.resolve_cold_cache_on.copied",
+            "value": 471770,
+            "unit": "bytes"
+          },
+          {
+            "name": "large6.slow_multi.resolve_cold_cache_on.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.type_compositional",
+            "value": 0.169194919,
+            "range": "0.0135782",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0135782 ms"
+          },
+          {
+            "name": "large7.type_compositional.allocated",
+            "value": 1161998,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.type_compositional.copied",
+            "value": 23804,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.type_compositional.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.nf_shared",
+            "value": 1.817624575,
+            "range": "0.103756",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.103756 ms"
+          },
+          {
+            "name": "large7.nf_shared.allocated",
+            "value": 8041974,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.nf_shared.copied",
+            "value": 493102,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.nf_shared.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.type_inlined",
+            "value": 12097.0530472,
+            "range": "808.124",
+            "unit": "ms",
+            "extra": "2*Stdev = 808.124 ms"
+          },
+          {
+            "name": "large7.type_inlined.allocated",
+            "value": 38311532483,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.type_inlined.copied",
+            "value": 266008434,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.type_inlined.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.nf_inlined",
+            "value": 2.488884143,
+            "range": "0.104493",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.104493 ms"
+          },
+          {
+            "name": "large7.nf_inlined.allocated",
+            "value": 10046639,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.nf_inlined.copied",
+            "value": 913772,
+            "unit": "bytes"
+          },
+          {
+            "name": "large7.nf_inlined.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "prelude_import.resolve_cold_cache_on",
+            "value": 120.8110702,
+            "range": "9.2945",
+            "unit": "ms",
+            "extra": "2*Stdev = 9.2945 ms"
+          },
+          {
+            "name": "prelude_import.resolve_cold_cache_on.allocated",
+            "value": 276998147,
+            "unit": "bytes"
+          },
+          {
+            "name": "prelude_import.resolve_cold_cache_on.copied",
+            "value": 21459955,
+            "unit": "bytes"
+          },
+          {
+            "name": "prelude_import.resolve_cold_cache_on.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "diamond_import.end_to_end_cold",
+            "value": 295.5759766,
+            "range": "7.99343",
+            "unit": "ms",
+            "extra": "2*Stdev = 7.99343 ms"
+          },
+          {
+            "name": "diamond_import.end_to_end_cold.allocated",
+            "value": 1120460852,
+            "unit": "bytes"
+          },
+          {
+            "name": "diamond_import.end_to_end_cold.copied",
+            "value": 348848,
+            "unit": "bytes"
+          },
+          {
+            "name": "diamond_import.end_to_end_cold.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "diamond_import_transitive.end_to_end_cold",
+            "value": 341.1801916,
+            "range": "9.44016",
+            "unit": "ms",
+            "extra": "2*Stdev = 9.44016 ms"
+          },
+          {
+            "name": "diamond_import_transitive.end_to_end_cold.allocated",
+            "value": 1121578908,
+            "unit": "bytes"
+          },
+          {
+            "name": "diamond_import_transitive.end_to_end_cold.copied",
+            "value": 380357,
+            "unit": "bytes"
+          },
+          {
+            "name": "diamond_import_transitive.end_to_end_cold.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.resolve_cold_cache_on",
+            "value": 28.7302128,
+            "range": "2.31455",
+            "unit": "ms",
+            "extra": "2*Stdev = 2.31455 ms"
+          },
+          {
+            "name": "substitutions.resolve_cold_cache_on.allocated",
+            "value": 85398413,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.resolve_cold_cache_on.copied",
+            "value": 26093201,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.resolve_cold_cache_on.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.many_files.resolve_cold_cache_on",
+            "value": 31.0811562,
+            "range": "1.96148",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.96148 ms"
+          },
+          {
+            "name": "substitutions.many_files.resolve_cold_cache_on.allocated",
+            "value": 71701107,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.many_files.resolve_cold_cache_on.copied",
+            "value": 4188999,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.many_files.resolve_cold_cache_on.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.composer_proxy.end_to_end_cold",
+            "value": 208.155169,
+            "range": "9.76383",
+            "unit": "ms",
+            "extra": "2*Stdev = 9.76383 ms"
+          },
+          {
+            "name": "substitutions.composer_proxy.end_to_end_cold.allocated",
+            "value": 648339950,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.composer_proxy.end_to_end_cold.copied",
+            "value": 47959221,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.composer_proxy.end_to_end_cold.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.composer_proxy.many_imports.cold",
+            "value": 113.9393132,
+            "range": "4.23821",
+            "unit": "ms",
+            "extra": "2*Stdev = 4.23821 ms"
+          },
+          {
+            "name": "substitutions.composer_proxy.many_imports.cold.allocated",
+            "value": 489057158,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.composer_proxy.many_imports.cold.copied",
+            "value": 31441225,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.composer_proxy.many_imports.cold.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.composer_proxy.many_imports.warm",
+            "value": 60.4373242,
+            "range": "4.02884",
+            "unit": "ms",
+            "extra": "2*Stdev = 4.02884 ms"
+          },
+          {
+            "name": "substitutions.composer_proxy.many_imports.warm.allocated",
+            "value": 291094374,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.composer_proxy.many_imports.warm.copied",
+            "value": 26651325,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.composer_proxy.many_imports.warm.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.shift_cost.naive",
+            "value": 15.26619835,
+            "range": "1.04783",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.04783 ms"
+          },
+          {
+            "name": "substitutions.shift_cost.naive.allocated",
+            "value": 185252854,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.shift_cost.naive.copied",
+            "value": 894610,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.shift_cost.naive.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.shift_cost.optimized",
+            "value": 1.343701743,
+            "range": "0.131303",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.131303 ms"
+          },
+          {
+            "name": "substitutions.shift_cost.optimized.allocated",
+            "value": 6251264,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.shift_cost.optimized.copied",
+            "value": 7956,
+            "unit": "bytes"
+          },
+          {
+            "name": "substitutions.shift_cost.optimized.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.cold.default",
+            "value": 41.5022292,
+            "range": "2.95601",
+            "unit": "ms",
+            "extra": "2*Stdev = 2.95601 ms"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.cold.default.allocated",
+            "value": 91027669,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.cold.default.copied",
+            "value": 8557737,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.cold.default.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.cold.custom",
+            "value": 43.1969584,
+            "range": "3.01735",
+            "unit": "ms",
+            "extra": "2*Stdev = 3.01735 ms"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.cold.custom.allocated",
+            "value": 92768390,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.cold.custom.copied",
+            "value": 8442063,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.cold.custom.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.warm.default",
+            "value": 63.676756337,
+            "range": "5.86379",
+            "unit": "ms",
+            "extra": "2*Stdev = 5.86379 ms"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.warm.default.allocated",
+            "value": 94919164,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.warm.default.copied",
+            "value": 23047352,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.warm.default.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.warm.custom",
+            "value": 55.25159895,
+            "range": "4.37627",
+            "unit": "ms",
+            "extra": "2*Stdev = 4.37627 ms"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.warm.custom.allocated",
+            "value": 96476644,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.warm.custom.copied",
+            "value": 8957833,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.custom_normalizer.warm.custom.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.import_alt.cold",
+            "value": 21.36091345,
+            "range": "1.32644",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.32644 ms"
+          },
+          {
+            "name": "import_overhead.import_alt.cold.allocated",
+            "value": 40750173,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.import_alt.cold.copied",
+            "value": 2954690,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.import_alt.cold.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.import_alt.warm",
+            "value": 20.91260715,
+            "range": "1.51968",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.51968 ms"
+          },
+          {
+            "name": "import_overhead.import_alt.warm.allocated",
+            "value": 43463425,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.import_alt.warm.copied",
+            "value": 3067238,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.import_alt.warm.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.import_alt.typecheck",
+            "value": 0.009845624,
+            "range": "0.000930838",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.000930838 ms"
+          },
+          {
+            "name": "import_overhead.import_alt.typecheck.allocated",
+            "value": 62330,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.import_alt.typecheck.copied",
+            "value": 27,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.import_alt.typecheck.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.root_substitutions.resolve",
+            "value": 0.218600024,
+            "range": "0.0176462",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0176462 ms"
+          },
+          {
+            "name": "import_overhead.root_substitutions.resolve.allocated",
+            "value": 550238,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.root_substitutions.resolve.copied",
+            "value": 6007,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.root_substitutions.resolve.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.starting_context.cold",
+            "value": 17.943643762,
+            "range": "1.3872",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.3872 ms"
+          },
+          {
+            "name": "import_overhead.starting_context.cold.allocated",
+            "value": 47220368,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.starting_context.cold.copied",
+            "value": 3561637,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.starting_context.cold.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.starting_context.warm",
+            "value": 23.528619952,
+            "range": "1.11981",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.11981 ms"
+          },
+          {
+            "name": "import_overhead.starting_context.warm.allocated",
+            "value": 49747561,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.starting_context.warm.copied",
+            "value": 8538674,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.starting_context.warm.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.projection.end_to_end_cold",
+            "value": 26.1352047,
+            "range": "1.78819",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.78819 ms"
+          },
+          {
+            "name": "import_overhead.projection.end_to_end_cold.allocated",
+            "value": 64016338,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.projection.end_to_end_cold.copied",
+            "value": 3269568,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.projection.end_to_end_cold.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.force_all.end_to_end_cold",
+            "value": 26.8161017,
+            "range": "2.20419",
+            "unit": "ms",
+            "extra": "2*Stdev = 2.20419 ms"
+          },
+          {
+            "name": "import_overhead.force_all.end_to_end_cold.allocated",
+            "value": 64886135,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.force_all.end_to_end_cold.copied",
+            "value": 3255021,
+            "unit": "bytes"
+          },
+          {
+            "name": "import_overhead.force_all.end_to_end_cold.peak",
+            "value": 1179648000,
+            "unit": "bytes"
+          },
+          {
+            "name": "Issue #108/Binary",
+            "value": 0.087662406,
+            "range": "0.00711955",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.00711955 ms"
+          },
+          {
+            "name": "Issue #108/Binary.allocated",
+            "value": 1010524,
+            "unit": "bytes"
+          },
+          {
+            "name": "Issue #108/Binary.copied",
+            "value": 6431,
+            "unit": "bytes"
+          },
+          {
+            "name": "Issue #108/Binary.peak",
+            "value": 6291456,
+            "unit": "bytes"
+          },
+          {
+            "name": "Kubernetes/Binary",
+            "value": 219.89153665,
+            "range": "3.72176",
+            "unit": "ms",
+            "extra": "2*Stdev = 3.72176 ms"
+          },
+          {
+            "name": "Kubernetes/Binary.allocated",
+            "value": 867632372,
+            "unit": "bytes"
+          },
+          {
+            "name": "Kubernetes/Binary.copied",
+            "value": 157866696,
+            "unit": "bytes"
+          },
+          {
+            "name": "Kubernetes/Binary.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "CPkg lex",
+            "value": 15.0441174,
+            "range": "1.39475",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.39475 ms"
+          },
+          {
+            "name": "CPkg lex.allocated",
+            "value": 77350070,
+            "unit": "bytes"
+          },
+          {
+            "name": "CPkg lex.copied",
+            "value": 21067,
+            "unit": "bytes"
+          },
+          {
+            "name": "CPkg lex.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Issue #108",
+            "value": 4.05353,
+            "range": "0.349295",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.349295 ms"
+          },
+          {
+            "name": "megaparsec.Issue #108.allocated",
+            "value": 31884619,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Issue #108.copied",
+            "value": 541874,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Issue #108.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Deeply nested parentheses",
+            "value": 10.155837175,
+            "range": "0.727589",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.727589 ms"
+          },
+          {
+            "name": "megaparsec.Deeply nested parentheses.allocated",
+            "value": 59156982,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Deeply nested parentheses.copied",
+            "value": 7070437,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Deeply nested parentheses.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Deeply nested brackets",
+            "value": 9.13509605,
+            "range": "0.817232",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.817232 ms"
+          },
+          {
+            "name": "megaparsec.Deeply nested brackets.allocated",
+            "value": 65363374,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Deeply nested brackets.copied",
+            "value": 7502113,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Deeply nested brackets.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Long variable names",
+            "value": 16.06984765,
+            "range": "0.751094",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.751094 ms"
+          },
+          {
+            "name": "megaparsec.Long variable names.allocated",
+            "value": 137066454,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Long variable names.copied",
+            "value": 50348,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Long variable names.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large number of function arguments",
+            "value": 23.4027209,
+            "range": "2.2661",
+            "unit": "ms",
+            "extra": "2*Stdev = 2.2661 ms"
+          },
+          {
+            "name": "megaparsec.Large number of function arguments.allocated",
+            "value": 267900165,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large number of function arguments.copied",
+            "value": 8911627,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large number of function arguments.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Long double-quoted strings (10M chars)",
+            "value": 99.6947098,
+            "range": "2.84852",
+            "unit": "ms",
+            "extra": "2*Stdev = 2.84852 ms"
+          },
+          {
+            "name": "megaparsec.Long double-quoted strings (10M chars).allocated",
+            "value": 1040071165,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Long double-quoted strings (10M chars).copied",
+            "value": 249114,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Long double-quoted strings (10M chars).peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Long single-quoted strings (10M chars)",
+            "value": 93.3128983,
+            "range": "1.65994",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.65994 ms"
+          },
+          {
+            "name": "megaparsec.Long single-quoted strings (10M chars).allocated",
+            "value": 1040078319,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Long single-quoted strings (10M chars).copied",
+            "value": 248802,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Long single-quoted strings (10M chars).peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large natural number literal (10M digits)",
+            "value": 93.4221144,
+            "range": "3.89416",
+            "unit": "ms",
+            "extra": "2*Stdev = 3.89416 ms"
+          },
+          {
+            "name": "megaparsec.Large natural number literal (10M digits).allocated",
+            "value": 1042147799,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large natural number literal (10M digits).copied",
+            "value": 261047,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large natural number literal (10M digits).peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large hex number literal (10M digits)",
+            "value": 108.563991,
+            "range": "3.19774",
+            "unit": "ms",
+            "extra": "2*Stdev = 3.19774 ms"
+          },
+          {
+            "name": "megaparsec.Large hex number literal (10M digits).allocated",
+            "value": 1044141263,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large hex number literal (10M digits).copied",
+            "value": 250472,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large hex number literal (10M digits).peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large binary number literal (10M digits)",
+            "value": 98.3898351,
+            "range": "1.92657",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.92657 ms"
+          },
+          {
+            "name": "megaparsec.Large binary number literal (10M digits).allocated",
+            "value": 1040081315,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large binary number literal (10M digits).copied",
+            "value": 244290,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large binary number literal (10M digits).peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large natural number literal (10M digits, forced)",
+            "value": 1072.4139966,
+            "range": "16.3347",
+            "unit": "ms",
+            "extra": "2*Stdev = 16.3347 ms"
+          },
+          {
+            "name": "megaparsec.Large natural number literal (10M digits, forced).allocated",
+            "value": 1707460353,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large natural number literal (10M digits, forced).copied",
+            "value": 731186,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large natural number literal (10M digits, forced).peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large hex number literal (10M digits, forced)",
+            "value": 191.9406094,
+            "range": "14.0195",
+            "unit": "ms",
+            "extra": "2*Stdev = 14.0195 ms"
+          },
+          {
+            "name": "megaparsec.Large hex number literal (10M digits, forced).allocated",
+            "value": 1539761722,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large hex number literal (10M digits, forced).copied",
+            "value": 634161,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large hex number literal (10M digits, forced).peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large binary number literal (10M digits, forced)",
+            "value": 141.4712874,
+            "range": "8.43432",
+            "unit": "ms",
+            "extra": "2*Stdev = 8.43432 ms"
+          },
+          {
+            "name": "megaparsec.Large binary number literal (10M digits, forced).allocated",
+            "value": 1163051029,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large binary number literal (10M digits, forced).copied",
+            "value": 330031,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Large binary number literal (10M digits, forced).peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Whitespace",
+            "value": 11.4310526,
+            "range": "0.694998",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.694998 ms"
+          },
+          {
+            "name": "megaparsec.Whitespace.allocated",
+            "value": 104066853,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Whitespace.copied",
+            "value": 25533,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Whitespace.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Line comment",
+            "value": 216.0372308,
+            "range": "2.80357",
+            "unit": "ms",
+            "extra": "2*Stdev = 2.80357 ms"
+          },
+          {
+            "name": "megaparsec.Line comment.allocated",
+            "value": 2184605872,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Line comment.copied",
+            "value": 538166,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Line comment.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Block comment",
+            "value": 195.8865114,
+            "range": "3.75434",
+            "unit": "ms",
+            "extra": "2*Stdev = 3.75434 ms"
+          },
+          {
+            "name": "megaparsec.Block comment.allocated",
+            "value": 2736832711,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Block comment.copied",
+            "value": 662137,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.Block comment.peak",
+            "value": 160432128,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.CPkg.parse",
+            "value": 736.1089086,
+            "range": "67.2386",
+            "unit": "ms",
+            "extra": "2*Stdev = 67.2386 ms"
+          },
+          {
+            "name": "megaparsec.CPkg.parse.allocated",
+            "value": 5558574393,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.CPkg.parse.copied",
+            "value": 93723748,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.CPkg.parse.peak",
+            "value": 182452224,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.CPkg.Text",
+            "value": 783.7459546,
+            "range": "73.6093",
+            "unit": "ms",
+            "extra": "2*Stdev = 73.6093 ms"
+          },
+          {
+            "name": "megaparsec.CPkg.Text.allocated",
+            "value": 5609027267,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.CPkg.Text.copied",
+            "value": 112939883,
+            "unit": "bytes"
+          },
+          {
+            "name": "megaparsec.CPkg.Text.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Issue #108",
+            "value": 0.225162667,
+            "range": "0.0224482",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0224482 ms"
+          },
+          {
+            "name": "happy.Issue #108.allocated",
+            "value": 1431738,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Issue #108.copied",
+            "value": 43185,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Issue #108.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Deeply nested parentheses",
+            "value": 0.290918487,
+            "range": "0.021739",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.021739 ms"
+          },
+          {
+            "name": "happy.Deeply nested parentheses.allocated",
+            "value": 2162826,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Deeply nested parentheses.copied",
+            "value": 138509,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Deeply nested parentheses.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Deeply nested brackets",
+            "value": 0.379302435,
+            "range": "0.0225088",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0225088 ms"
+          },
+          {
+            "name": "happy.Deeply nested brackets.allocated",
+            "value": 2666825,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Deeply nested brackets.copied",
+            "value": 185654,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Deeply nested brackets.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Long variable names",
+            "value": 5.725916175,
+            "range": "0.360954",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.360954 ms"
+          },
+          {
+            "name": "happy.Long variable names.allocated",
+            "value": 64004430,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Long variable names.copied",
+            "value": 14250,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Long variable names.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large number of function arguments",
+            "value": 6.621865118,
+            "range": "0.0996337",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.0996337 ms"
+          },
+          {
+            "name": "happy.Large number of function arguments.allocated",
+            "value": 22080797,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large number of function arguments.copied",
+            "value": 11955344,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large number of function arguments.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Long double-quoted strings (10M chars)",
+            "value": 25.1832599,
+            "range": "1.73687",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.73687 ms"
+          },
+          {
+            "name": "happy.Long double-quoted strings (10M chars).allocated",
+            "value": 7736,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Long double-quoted strings (10M chars).copied",
+            "value": 825,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Long double-quoted strings (10M chars).peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Long single-quoted strings (10M chars)",
+            "value": 24.959258,
+            "range": "1.5051",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.5051 ms"
+          },
+          {
+            "name": "happy.Long single-quoted strings (10M chars).allocated",
+            "value": 7805,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Long single-quoted strings (10M chars).copied",
+            "value": 823,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Long single-quoted strings (10M chars).peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large natural number literal (10M digits)",
+            "value": 14.10852435,
+            "range": "0.724271",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.724271 ms"
+          },
+          {
+            "name": "happy.Large natural number literal (10M digits).allocated",
+            "value": 6262,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large natural number literal (10M digits).copied",
+            "value": 378,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large natural number literal (10M digits).peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large hex number literal (10M digits)",
+            "value": 14.1509999,
+            "range": "0.706731",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.706731 ms"
+          },
+          {
+            "name": "happy.Large hex number literal (10M digits).allocated",
+            "value": 6263,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large hex number literal (10M digits).copied",
+            "value": 378,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large hex number literal (10M digits).peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large binary number literal (10M digits)",
+            "value": 14.19169105,
+            "range": "0.774349",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.774349 ms"
+          },
+          {
+            "name": "happy.Large binary number literal (10M digits).allocated",
+            "value": 6440,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large binary number literal (10M digits).copied",
+            "value": 375,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large binary number literal (10M digits).peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large natural number literal (10M digits, forced)",
+            "value": 1053.8850548,
+            "range": "69.1922",
+            "unit": "ms",
+            "extra": "2*Stdev = 69.1922 ms"
+          },
+          {
+            "name": "happy.Large natural number literal (10M digits, forced).allocated",
+            "value": 665380244,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large natural number literal (10M digits, forced).copied",
+            "value": 445360,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large natural number literal (10M digits, forced).peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large hex number literal (10M digits, forced)",
+            "value": 108.0692236,
+            "range": "10.0417",
+            "unit": "ms",
+            "extra": "2*Stdev = 10.0417 ms"
+          },
+          {
+            "name": "happy.Large hex number literal (10M digits, forced).allocated",
+            "value": 495686258,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large hex number literal (10M digits, forced).copied",
+            "value": 386685,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large hex number literal (10M digits, forced).peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large binary number literal (10M digits, forced)",
+            "value": 57.4089375,
+            "range": "1.53255",
+            "unit": "ms",
+            "extra": "2*Stdev = 1.53255 ms"
+          },
+          {
+            "name": "happy.Large binary number literal (10M digits, forced).allocated",
+            "value": 118910584,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large binary number literal (10M digits, forced).copied",
+            "value": 95412,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Large binary number literal (10M digits, forced).peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Whitespace",
+            "value": 1.91873605,
+            "range": "0.18858",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.18858 ms"
+          },
+          {
+            "name": "happy.Whitespace.allocated",
+            "value": 3614,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Whitespace.copied",
+            "value": 93,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Whitespace.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Line comment",
+            "value": 2.110832687,
+            "range": "0.173946",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.173946 ms"
+          },
+          {
+            "name": "happy.Line comment.allocated",
+            "value": 3617,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Line comment.copied",
+            "value": 93,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Line comment.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Block comment",
+            "value": 2.140875068,
+            "range": "0.101688",
+            "unit": "ms",
+            "extra": "2*Stdev = 0.101688 ms"
+          },
+          {
+            "name": "happy.Block comment.allocated",
+            "value": 3208,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Block comment.copied",
+            "value": 46,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.Block comment.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.CPkg.parse",
+            "value": 77.1726806,
+            "range": "5.13036",
+            "unit": "ms",
+            "extra": "2*Stdev = 5.13036 ms"
+          },
+          {
+            "name": "happy.CPkg.parse.allocated",
+            "value": 211898748,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.CPkg.parse.copied",
+            "value": 71838705,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.CPkg.parse.peak",
+            "value": 231735296,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.CPkg.Text",
+            "value": 150.6187177,
+            "range": "3.22791",
+            "unit": "ms",
+            "extra": "2*Stdev = 3.22791 ms"
+          },
+          {
+            "name": "happy.CPkg.Text.allocated",
+            "value": 293256072,
+            "unit": "bytes"
+          },
+          {
+            "name": "happy.CPkg.Text.copied",
+            "value": 121574921,
             "unit": "bytes"
           },
           {
