@@ -4,7 +4,7 @@
 {-# LANGUAGE RecordWildCards   #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | Opt-in common-subexpression elimination for compact Dhall text.
+-- | Common-subexpression elimination for compact Dhall text.
 --
 -- This is a presentation transformation: the result is semantically equivalent
 -- but not a beta-normal form. It must not be used for 'Dhall.Core.normalize',

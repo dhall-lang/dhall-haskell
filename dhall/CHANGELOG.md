@@ -28,11 +28,9 @@
   also no longer depends on `mmorph` or `microlens-mtl`.
 * `Dhall.Scope` resolves `let`, lambda, `forall` and record-field names,
   including `x@n`. `dhall-docs` uses it for jump-to-definition for those items.
-* `dhall --max-output-size BYTES` truncates a rendered normal form and
-  requires a byte count. Quoting spends that budget on the text each syntax
-  node prints, instead of treating one byte as one node, and stops once the
-  estimate is used up. The rendered text is then cut at the same byte count
-  and ends with `…`.
+* `dhall --max-output-size BYTES` truncates the CSE presentation of a
+  normal form and requires a byte count. The limit cuts that rendered text
+  and ends it with `…`. It does not switch to an expanded quote.
 * `dhall --max-allocation BYTES` stops normalization after it allocates that
   many bytes. `dhall --max-evaluation-time SECONDS` stops type-checking,
   normalization, and rendering after that many seconds. Each flag requires

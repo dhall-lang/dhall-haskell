@@ -162,15 +162,14 @@ rbracket = token Internal.rbracket
 rparen :: Diff
 rparen = token Internal.rparen
 
--- | Render the difference between the normal form of two expressions
--- | Diff of two canonical graphs, materialized to 'Expr' for the tree diff.
---   This is a legacy bridge: the comparison is alpha-normal structure, not
---   the CSE presentation.
+-- | Render the difference between the normal form of two expressions.
+--
+--   The compared text is the CSE presentation of each alpha-normal graph.
 diffNormalized :: (Eq a, Pretty a) => Expr s a -> Expr s a -> Diff
 diffNormalized l0 r0 = Dhall.Diff.diff l1 r1
   where
     materialize =
-        NormalForm.exprFromCanonical
+        NormalForm.presentationExpr
             . NormalForm.alphaCanonical
             . NormalForm.normalizeToGraph
     l1 = materialize l0

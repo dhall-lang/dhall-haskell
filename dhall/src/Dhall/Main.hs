@@ -198,7 +198,6 @@ data Mode
           , semanticCacheMode :: SemanticCacheMode
           }
     | Normalize { file :: Input , alpha :: Bool }
-    | Cse { file :: Input }
     | Repl
     | Format { deprecatedInPlace :: Bool, transitivity :: Transitivity, outputMode :: OutputMode, inputs :: NonEmpty Input }
     | Freeze { deprecatedInPlace :: Bool, transitivity :: Transitivity, all_ :: Bool, cache :: Bool, outputMode :: OutputMode, inputs :: NonEmpty Input }
@@ -417,11 +416,6 @@ parseMode =
             "normalize"
             "Normalize an expression"
             (Normalize <$> parseFile <*> parseAlpha)
-    <|> subcommand
-            Manipulate
-            "cse"
-            "Factor repeated subexpressions into let bindings (not a normal form)"
-            (Cse <$> parseFile)
     <|> subcommand
             Convert
             "encode"
@@ -942,7 +936,7 @@ command (Options {..}) = do
                 -- 'normalizeLimited'.  A time limit has to cover them: on a
                 -- large normal form they are the slow part, and normalization
                 -- itself can finish inside the budget.
-                produce inferredType evaluated quoteCut = do
+                produce inferredType evaluated = do
                     normalizedExpression <-
                         case maxOutputSize of
                             Nothing ->
@@ -958,14 +952,8 @@ command (Options {..}) = do
                                         System.IO.hPutStrLn System.IO.stderr
                                             "Error: normal form exceeded --max-output-size"
                                         Exit.exitFailure
-                                    Complete text
-                                        | quoteCut -> do
-                                            Data.Text.IO.hPutStrLn System.IO.stdout text
-                                            System.IO.hPutStrLn System.IO.stderr
-                                                "Error: normal form exceeded --max-output-size"
-                                            Exit.exitFailure
-                                        | otherwise ->
-                                            return evaluated
+                                    Complete _ ->
+                                        return evaluated
 
                     let annotatedExpression =
                             if annotate
@@ -987,7 +975,7 @@ command (Options {..}) = do
                                 alpha
                                 sharedExpression
                     forced <- Control.Exception.evaluate (force presented)
-                    return (forced, False)
+                    return forced
 
             case maxEvaluationTime of
                 Nothing -> do
@@ -1009,7 +997,6 @@ command (Options {..}) = do
                                         status
                                         alpha
                                         sharedExpression
-                                    , False
                                     )
                                 )
                         _ ->
@@ -1017,8 +1004,8 @@ command (Options {..}) = do
                     case outcome of
                         Left AllocationExceeded -> reportAllocation
                         Left TimeExceeded -> reportTime
-                        Right (evaluated, quoteCut) ->
-                            produce inferredType evaluated quoteCut
+                        Right evaluated ->
+                            produce inferredType evaluated
                 Just seconds -> do
                     outcome <-
                         runLimited Nothing (Just (secondsToMicros seconds)) $ do
@@ -1032,9 +1019,9 @@ command (Options {..}) = do
                                         status
                             when (Dhall.Import.Types._logNF logFlags) $
                                 Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
-                            (evaluated, quoteCut) <-
+                            evaluated <-
                                 withAllocationLimit maxAllocation evalShared
-                            produce inferredType evaluated quoteCut
+                            produce inferredType evaluated
                     case outcome of
                         Left AllocationExceeded -> reportAllocation
                         Left TimeExceeded -> reportTime
@@ -1131,17 +1118,6 @@ command (Options {..}) = do
 
             render System.IO.stdout characterSet presented
 
-        Cse {..} -> do
-            (expression, characterSet) <- getExpressionAndCharacterSet file
-
-            resolvedExpression <-
-                Dhall.Import.loadRelativeTo (rootDirectory file) UseSemanticCache expression
-
-            let compactedExpression =
-                    Dhall.Core.renote (Dhall.Core.cse (Dhall.Core.denote resolvedExpression))
-
-            render System.IO.stdout characterSet compactedExpression
-
         Type {..} -> do
             -- Inference sees the resolved (possibly unreduced) tree, so
             -- pretty-printed binder names may differ from a fully
@@ -1170,7 +1146,7 @@ command (Options {..}) = do
                                     resolvedExpression
                                 )
                                 status
-                    return (presentInferred inferredType, False)
+                    return (presentInferred inferredType)
 
                 presentInferred inferredType =
                     Dhall.Core.renote
@@ -1180,7 +1156,7 @@ command (Options {..}) = do
                             )
                         )
 
-                printType (inferredType, quoteCut) = case maxOutputSize of
+                printType inferredType = case maxOutputSize of
                     Nothing ->
                         render System.IO.stdout characterSet inferredType
                     Just nbytes -> do
@@ -1194,20 +1170,11 @@ command (Options {..}) = do
                                 System.IO.hPutStrLn System.IO.stderr
                                     "Error: type exceeded --max-output-size"
                                 Exit.exitFailure
-                            Complete _
-                                | quoteCut -> do
-                                    render
-                                        System.IO.stdout
-                                        characterSet
-                                        inferredType
-                                    System.IO.hPutStrLn System.IO.stderr
-                                        "Error: type exceeded --max-output-size"
-                                    Exit.exitFailure
-                                | otherwise ->
-                                    render
-                                        System.IO.stdout
-                                        characterSet
-                                        inferredType
+                            Complete _ ->
+                                render
+                                    System.IO.stdout
+                                    characterSet
+                                    inferredType
 
                 produce = do
                     inferred <- inferType
