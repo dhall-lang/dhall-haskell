@@ -30,7 +30,7 @@ import Dhall.Core.DAG
     , graphMetrics
     , newBuilder
     , nodeCount
-    , prettyGraph
+    , prettyCanonical
     , shiftGraph
     , substGraph
     , toSharedExpr
@@ -149,8 +149,8 @@ tests =
                 Left err -> HUnit.assertFailure err
                 Right () -> pure ()
 
-        , HUnit.testCase "prettyGraph matches pretty of normalize" $ do
-            prettyGraph (normalizeGraph repeatedOpenPlus)
+        , HUnit.testCase "prettyCanonical matches pretty of normalize" $ do
+            prettyCanonical (normalizeGraph repeatedOpenPlus)
                 @?= pretty (normalize repeatedOpenPlus :: Expr Void Void)
 
         , HUnit.testCase "identified values: sharing on/off same CBOR" $ do
@@ -166,7 +166,7 @@ tests =
         , HUnit.testCase "identified values: same value quotes to the same node" $ do
             let (n1, n2) = runST $ do
                     b <- newBuilder SharingOn
-                    let v = Core.evalInRun Core.Empty
+                    let v = Core.eval Core.Empty
                                 (NaturalPlus (NaturalLit 1) (NaturalLit 1) :: Expr Void Void)
                     x <- Core.quoteGraph b Core.EmptyNames v
                     y <- Core.quoteGraph b Core.EmptyNames v

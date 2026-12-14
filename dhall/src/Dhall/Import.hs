@@ -2635,15 +2635,10 @@ rebuildShared template sharedChildren =
             [] ->
                 error "rebuildShared: shared expression shape does not match"
 
--- | Evaluate a twin from 'loadWithShared'.
+-- | Materialize the canonical graph of a loaded import as an expression.
 --
---   Each cached import is one thunk.  Forcing the result forces an import
---   only when the result uses it, and a later use shares that thunk.  This
---   does not consult 'Status''s custom normalizer: callers that set one
---   should normalize the inlined expression instead.  An ill-kinded starting
---   context is ignored; type-checking reports that error.
--- | Legacy materialization of a canonical graph. Prefer 'canonicalLoaded'
--- or 'presentLoaded'.
+--   Prefer 'canonicalLoaded' or 'presentLoaded' when the caller can keep
+--   the graph.
 normalizeLoaded :: Status -> Expr s ImportRef -> Expr t Void
 normalizeLoaded status expression =
     Core.renote (NormalForm.exprFromCanonical (canonicalLoaded status expression))
@@ -2683,9 +2678,9 @@ normalizeLoadedToGraph
     :: Status -> Expr s ImportRef -> NormalForm.CanonicalGraph ImportRef
 normalizeLoadedToGraph status expression =
     NormalForm.CanonicalGraph
-        (Eval.quoteToGraphInRun
+        (Eval.quoteToGraph
             (Eval.envNames env)
-            (Eval.evalInRun env (Core.denote expression)))
+            (Eval.eval env (Core.denote expression)))
   where
     env = sharedEnvironment status
 

@@ -50,19 +50,16 @@ module Dhall.Eval (
   , normalizeGraphWithConfig
   , alphaNormalize
   , eval
-  , evalInRun
   , quote
   , quoteInRun
   , quoteWith
   , quoteToGraph
-  , quoteToGraphInRun
   , quoteGraph
   , quoteBounded
   , quoteExpr
   , envNames
   , countNames
   , conv
-  , convInRun
   , toVHPi
   , Closure(..)
   , Names(..)
@@ -1006,9 +1003,6 @@ skipListField = \case
 eval :: forall a. Eq a => Environment a -> Expr Void a -> Val a
 eval = evalImpl
 
-evalInRun :: forall a. Eq a => Environment a -> Expr Void a -> Val a
-evalInRun = evalImpl
-
 evalImpl :: forall a. Eq a => Environment a -> Expr Void a -> Val a
 evalImpl !env t0 =
     case t0 of
@@ -1283,10 +1277,6 @@ timezoneShow = Text.pack . Time.formatTime Time.defaultTimeLocale "%Ez"
 conv :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
 conv = convImpl
 
--- | Conversion. Same function as 'conv'.
-convInRun :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
-convInRun = convImpl
-
 convImpl :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
 convImpl !env t0 t0' =
     case (t0, t0') of
@@ -1547,19 +1537,13 @@ instance Hashable (QuoteKey a) where
     hashWithSalt salt (QuoteKey v n) =
         hashWithSalt (hashWithSalt salt (hashStableName v)) (hashStableName n)
 
--- | Quote a value by interning 'Dhall.Core.DAG.CoreNode's, then rebuild a
--- physically shared 'Expr'.
--- | Legacy materialization of a quoted value. Prefer 'quoteToGraph'.
+-- | Quote a value to a physically shared 'Expr'.
 quote :: forall a. Eq a => Names -> Val a -> Expr Void a
 quote env t0 = DAG.toSharedExpr (quoteToGraph env t0)
 
 -- | Quote straight to a canonical graph. Does not rebuild an 'Expr'.
 quoteToGraph :: forall a. Eq a => Names -> Val a -> DAG.CoreGraph a
-quoteToGraph = quoteToGraphInRun
-
--- | 'quoteToGraph' for a caller that already opened an eval run.
-quoteToGraphInRun :: forall a. Eq a => Names -> Val a -> DAG.CoreGraph a
-quoteToGraphInRun env t0 = runST $ do
+quoteToGraph env t0 = runST $ do
     b <- DAG.newBuilder DAG.SharingOn
     nid <- quoteGraph b env t0
     DAG.freeze b nid

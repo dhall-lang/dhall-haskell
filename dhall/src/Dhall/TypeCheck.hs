@@ -381,7 +381,7 @@ contextToCtx context = loop (Dhall.Context.toList context)
         Ctx Empty TypesEmpty
 
     loop ((x, t):rest) =
-        Ctx (skip vs x) (TypesBind ts x (Eval.evalInRun vs (Dhall.Core.denote t)))
+        Ctx (skip vs x) (TypesBind ts x (Eval.eval vs (Dhall.Core.denote t)))
       where
         Ctx vs ts = loop rest
 
@@ -425,7 +425,7 @@ fresh Ctx{..} x = VVar x (Eval.countNames x (Eval.envNames values))
     no longer need to substitute `let` expressions at all (which is very
     expensive!).
 
-    However, this means that we need to use `Dhall.Eval.convInRun` to perform
+    However, this means that we need to use `Dhall.Eval.conv` to perform
     equivalence checking instead of `Dhall.Core.judgmentallyEqual` since
     only `Dhall.Core.judgmentallyEqual` is unable to use the information stored
     in the extended context for accurate equivalence checking.
@@ -487,7 +487,7 @@ infer typer = loop
                 VConst _ -> return ()
                 _        -> die (InvalidOutputType _B'')
 
-            return (VHPi x _A' (\u -> Eval.evalInRun (extend values x u) _B''))
+            return (VHPi x _A' (\u -> Eval.eval (extend values x u) _B''))
 
         Pi _ x _A _B -> do
             tA' <- loop ctx _A
@@ -515,7 +515,7 @@ infer typer = loop
                 Just (_x, _A₀', _B') -> do
                     _A₁' <- loop ctx a
 
-                    if Eval.convInRun values _A₀' _A₁'
+                    if Eval.conv values _A₀' _A₁'
                         then do
                             -- Evaluate the argument, but do not force it here.
                             -- Non-dependent Pis are `VHPi` and ignore `a'`.
@@ -548,7 +548,7 @@ infer typer = loop
 
                     _A₁' <- loop ctx a₀
 
-                    if Eval.convInRun values _A₀' _A₁'
+                    if Eval.conv values _A₀' _A₁'
                         then
                             return ()
 
@@ -573,7 +573,7 @@ infer typer = loop
 
             _T₁' <- loop ctx t
 
-            if Eval.convInRun values _T₀' _T₁'
+            if Eval.conv values _T₀' _T₁'
                 then
                     return _T₁'
 
@@ -667,7 +667,7 @@ infer typer = loop
 
             let _R'' = quote names _R'
 
-            if Eval.convInRun values _L' _R'
+            if Eval.conv values _L' _R'
                 then return ()
                 else die (IfBranchMismatch l r _L'' _R'')
 
@@ -794,7 +794,7 @@ infer typer = loop
                     let process i t₁ = do
                             _T₁' <- loop ctx t₁
 
-                            if Eval.convInRun values _T₀' _T₁'
+                            if Eval.conv values _T₀' _T₁'
                                 then
                                     return ()
 
@@ -845,7 +845,7 @@ infer typer = loop
                 VList _A₁' -> return _A₁'
                 _          -> die (CantListAppend y (quote names ty'))
 
-            if Eval.convInRun values _A₀' _A₁'
+            if Eval.conv values _A₀' _A₁'
                 then return ()
                 else do
                     let _A₀'' = quote names _A₀'
@@ -1102,7 +1102,7 @@ infer typer = loop
                 match y handler' (Just _A₁') =
                     case Eval.toVHPi handler' of
                         Just (x, _A₀', _T₀') ->
-                            if Eval.convInRun values _A₀' _A₁'
+                            if Eval.conv values _A₀' _A₁'
                                 then do
                                     let _T₁' = _T₀' (fresh ctx x)
 
@@ -1156,7 +1156,7 @@ infer typer = loop
                         return (Just (y₁, _T₁'))
 
                     go yT₀'@(Just (y₀, _T₀')) (y₁, _T₁') =
-                        if Eval.convInRun values _T₀' _T₁'
+                        if Eval.conv values _T₀' _T₁'
                             then return yT₀'
 
                             else do
@@ -1179,7 +1179,7 @@ infer typer = loop
                 (Just _T₀', Nothing) ->
                     return _T₀'
                 (Just _T₀', Just _T₁') ->
-                    if Eval.convInRun values _T₀' _T₁'
+                    if Eval.conv values _T₀' _T₁'
                         then return _T₀'
 
                         else do
@@ -1210,7 +1210,7 @@ infer typer = loop
                     Just (Right _T₀')
 
                 compareFieldTypes _T₀' r@(Just (Right _T₁'))
-                    | Eval.convInRun values _T₀' _T₁' = r
+                    | Eval.conv values _T₀' _T₁' = r
                     | otherwise = do
                         let _T₀'' = quote names _T₀'
                         let _T₁'' = quote names _T₁'
@@ -1241,14 +1241,14 @@ infer typer = loop
                     pure (mapType _T')
                 (Nothing, Just _T₁'@(VList (VRecord itemTypes)))
                    | Just _T' <- Dhall.Map.lookup "mapValue" itemTypes
-                   , Eval.convInRun values (mapType _T') _T₁' ->
+                   , Eval.conv values (mapType _T') _T₁' ->
                        pure _T₁'
                 (Nothing, Just _T₁') -> do
                     let _T₁'' = quote names _T₁'
 
                     die (InvalidToMapType _T₁'')
                 (Just (Right _T'), Just _T₁')
-                   | Eval.convInRun values (mapType _T') _T₁' ->
+                   | Eval.conv values (mapType _T') _T₁' ->
                        pure (mapType _T')
                    | otherwise -> do
                        let _T₁'' = quote names _T₁'
@@ -1343,7 +1343,7 @@ infer typer = loop
                                             die (MissingField x _E'')
 
                                         Just _E' ->
-                                            if Eval.convInRun values _E' _S'
+                                            if Eval.conv values _E' _S'
                                                 then return ()
                                                 else die (ProjectionTypeMismatch x _E'' _S'' expectedSubset actualSubset)
 
@@ -1369,7 +1369,7 @@ infer typer = loop
                     let x'' = quote names x'
                     let y'' = quote names y'
 
-                    if Eval.convInRun values x' y'
+                    if Eval.conv values x' y'
                         then return _T'
                         else die (AssertionFailed x'' y'')
 
@@ -1397,7 +1397,7 @@ infer typer = loop
                 VConst Type -> return ()
                 _           -> die (IncomparableExpression y)
 
-            if Eval.convInRun values _A₀' _A₁'
+            if Eval.conv values _A₀' _A₁'
                 then return ()
                 else die (EquivalenceTypeMismatch x _A₀'' y _A₁'')
 
@@ -1434,14 +1434,14 @@ infer typer = loop
                         -- (Some x) with ? = v is valid iff the type of x is the same as the type of v.
                       WithQuestion :| [] -> do
                         tV' <- loop ctx v
-                        if Eval.convInRun values _O' tV'
+                        if Eval.conv values _O' tV'
                           then return (VOptional _O')
                           else die OptionalWithTypeMismatch
 
                         -- (Some x) with ?.a.b = v is valid iff the type of x.a.b is the same as the type of v.
                       WithQuestion :| k₁ : ks' -> do
                         tV' <- with _O' (k₁ :| ks') v
-                        if Eval.convInRun values _O' tV'
+                        if Eval.conv values _O' tV'
                           then return (VOptional _O')
                           else die OptionalWithTypeMismatch
 
@@ -1472,7 +1472,7 @@ infer typer = loop
 
         names = typesToNames types
 
-        eval vs e = Eval.evalInRun vs (Dhall.Core.denote e)
+        eval vs e = Eval.eval vs (Dhall.Core.denote e)
 
         quote ns value = Dhall.Core.renote (Eval.quoteExpr ns value)
 
@@ -1488,7 +1488,7 @@ typeOfToGraph
     :: Expr s X
     -> Either (TypeError s X) (CanonicalGraph X)
 typeOfToGraph expr =
-    fmap (CanonicalGraph . quoteToGraphInRun EmptyNames)
+    fmap (CanonicalGraph . quoteToGraph EmptyNames)
         (infer absurd (contextToCtx Dhall.Context.empty) expr)
 
 -- | 'typeOf' under an explicit 'EvalConfig'. The default 'typeOf' is unchanged.
@@ -1510,12 +1510,21 @@ typeOfWithStats
     -> IO (Either (TypeError s X) (Expr Void X), EvalStats)
 typeOfWithStats cfg expr = do
     t0 <- getMonotonicTimeNSec
-    let result = typeOfWithConfig cfg expr
-    result' <- evaluate result
+    let inferred = infer absurd (contextToCtx Dhall.Context.empty) expr
+    inferred' <- evaluate inferred
     t1 <- getMonotonicTimeNSec
+    let quoted =
+            fmap
+                ( Dhall.Core.denote
+                    . Dhall.Core.renote
+                    . quoteWith (internSharing cfg) EmptyNames
+                )
+                inferred'
+    quoted' <- evaluate quoted
+    t2 <- getMonotonicTimeNSec
     return
-        ( fmap Dhall.Core.denote result'
-        , EvalStats { evalNanos = t1 - t0, quoteNanos = 0 }
+        ( quoted'
+        , EvalStats { evalNanos = t1 - t0, quoteNanos = t2 - t1 }
         )
 
 -- | The specific type error

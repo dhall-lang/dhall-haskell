@@ -37,19 +37,15 @@ import Dhall.Core.DAG
     , intern
     , lookupNode
     , newBuilder
+    , nodeToExpr
     , rootId
+    , syntaxToNode
     , traverseIds
     )
 import Dhall.Crypto    (SHA256Digest, sha256Hash)
-import Dhall.Pretty.Internal (ChooseCharacterSet (..))
 import Dhall.Syntax
-    ( Chunks (..)
-    , Expr (..)
-    , RecordField (..)
+    ( Expr (..)
     , Var (..)
-    , makeFieldSelection
-    , makeFunctionBinding
-    , makeRecordField
     )
 
 import qualified Codec.CBOR.Decoding  as Decoding
@@ -60,8 +56,6 @@ import qualified Data.ByteString.Lazy as Lazy
 import qualified Data.HashMap.Strict  as HashMap
 import qualified Data.Sequence        as Seq
 import qualified Data.Vector.Mutable  as MV
-import qualified Dhall.Map
-import qualified Dhall.Syntax         as Syntax
 
 -- | SHA-256 of the canonical DAG CBOR. This is the semantic integrity hash.
 hashGraph :: CoreGraph Void -> SHA256Digest
@@ -228,132 +222,9 @@ exprToNode
     => (Expr Void a -> m (Either String NodeId))
     -> Expr Void a
     -> m (Either String (CoreNode a))
-exprToNode go0 = runExceptT . convert
-  where
-    go = ExceptT . go0
-    convert = \case
-        Const c -> return (CConst c)
-        Var v -> return (CVar v)
-        Lam _ fb body ->
-            CLam (Syntax.functionBindingVariable fb) <$> go (Syntax.functionBindingAnnotation fb) <*> go body
-        Pi _ x a c -> CPi x <$> go a <*> go c
-        App f x -> CApp <$> go f <*> go x
-        Let (Syntax.Binding _ x _ mAnn _ v) body ->
-            CLet x <$> traverse (go . snd) mAnn <*> go v <*> go body
-        Annot x t -> CAnnot <$> go x <*> go t
-        Bool -> return CBool
-        BoolLit x -> return (CBoolLit x)
-        BoolAnd x y -> CBoolAnd <$> go x <*> go y
-        BoolOr x y -> CBoolOr <$> go x <*> go y
-        BoolEQ x y -> CBoolEQ <$> go x <*> go y
-        BoolNE x y -> CBoolNE <$> go x <*> go y
-        BoolIf x y z -> CBoolIf <$> go x <*> go y <*> go z
-        Bytes -> return CBytes
-        BytesLit x -> return (CBytesLit x)
-        Natural -> return CNatural
-        NaturalLit n -> return (CNaturalLit n)
-        NaturalPlus x y -> CNaturalPlus <$> go x <*> go y
-        NaturalTimes x y -> CNaturalTimes <$> go x <*> go y
-        Integer -> return CInteger
-        IntegerLit n -> return (CIntegerLit n)
-        Double -> return CDouble
-        DoubleLit n -> return (CDoubleLit n)
-        Text -> return CText
-        TextLit (Chunks cs z) -> CTextLit <$> traverse (\(t, e) -> (,) t <$> go e) cs <*> pure z
-        TextAppend x y -> CTextAppend <$> go x <*> go y
-        Date -> return CDate
-        DateLiteral d -> return (CDateLiteral d)
-        Time -> return CTime
-        TimeLiteral a b c d e -> return (CTimeLiteral a b c d e)
-        TimeZone -> return CTimeZone
-        TimeZoneLiteral z -> return (CTimeZoneLiteral z)
-        List -> return CList
-        ListLit m xs -> CListLit <$> traverse go m <*> traverse go (toList xs)
-        ListAppend x y -> CListAppend <$> go x <*> go y
-        Optional -> return COptional
-        Some x -> CSome <$> go x
-        None -> return CNone
-        Record kts ->
-            CRecord <$> traverse (\(k, rf) -> (,) k <$> go (recordFieldValue rf)) (Dhall.Map.toList kts)
-        RecordLit kts ->
-            CRecordLit <$> traverse (\(k, rf) -> (,) k <$> go (recordFieldValue rf)) (Dhall.Map.toList kts)
-        Union kts ->
-            CUnion <$> traverse (\(k, m) -> (,) k <$> traverse go m) (Dhall.Map.toList kts)
-        Combine _ m x y -> CCombine m <$> go x <*> go y
-        CombineTypes _ x y -> CCombineTypes <$> go x <*> go y
-        Prefer _ p x y -> CPrefer p <$> go x <*> go y
-        RecordCompletion x y -> CRecordCompletion <$> go x <*> go y
-        Merge x y m -> CMerge <$> go x <*> go y <*> traverse go m
-        ToMap x m -> CToMap <$> go x <*> traverse go m
-        ShowConstructor x -> CShowConstructor <$> go x
-        Field x l -> CField <$> go x <*> pure (Syntax.fieldSelectionLabel l)
-        Project x e -> CProject <$> go x <*> traverse go e
-        Assert x -> CAssert <$> go x
-        Equivalent _ x y -> CEquivalent <$> go x <*> go y
-        With x p y -> CWith <$> go x <*> pure p <*> go y
-        ImportAlt x y -> CImportAlt <$> go x <*> go y
-        Embed a -> return (CEmbed a)
-        Note _ e -> convert e
+exprToNode go0 = runExceptT . syntaxToNode (ExceptT . go0)
 
 nodeToPlaceholder :: CoreNode a -> Expr Void a
-nodeToPlaceholder = \case
-    CConst c -> Const c
-    CVar v -> Var v
-    CLam x t b -> Lam AutoInferCharSet (makeFunctionBinding x (ref t)) (ref b)
-    CPi x a b -> Pi AutoInferCharSet x (ref a) (ref b)
-    CApp f x -> App (ref f) (ref x)
-    CLet x mA v b ->
-        let ann = fmap (\t -> (Nothing, ref t)) mA
-        in  Let (Syntax.Binding Nothing x Nothing ann Nothing (ref v)) (ref b)
-    CAnnot x t -> Annot (ref x) (ref t)
-    CBool -> Bool
-    CBoolLit x -> BoolLit x
-    CBoolAnd x y -> BoolAnd (ref x) (ref y)
-    CBoolOr x y -> BoolOr (ref x) (ref y)
-    CBoolEQ x y -> BoolEQ (ref x) (ref y)
-    CBoolNE x y -> BoolNE (ref x) (ref y)
-    CBoolIf x y z -> BoolIf (ref x) (ref y) (ref z)
-    CBytes -> Bytes
-    CBytesLit x -> BytesLit x
-    CNatural -> Natural
-    CNaturalLit n -> NaturalLit n
-    CNaturalPlus x y -> NaturalPlus (ref x) (ref y)
-    CNaturalTimes x y -> NaturalTimes (ref x) (ref y)
-    CInteger -> Integer
-    CIntegerLit n -> IntegerLit n
-    CDouble -> Double
-    CDoubleLit n -> DoubleLit n
-    CText -> Text
-    CTextLit cs z -> TextLit (Chunks [ (t, ref n) | (t, n) <- cs ] z)
-    CTextAppend x y -> TextAppend (ref x) (ref y)
-    CDate -> Date
-    CDateLiteral d -> DateLiteral d
-    CTime -> Time
-    CTimeLiteral a b c d e -> TimeLiteral a b c d e
-    CTimeZone -> TimeZone
-    CTimeZoneLiteral z -> TimeZoneLiteral z
-    CList -> List
-    CListLit m xs -> ListLit (fmap ref m) (Seq.fromList (map ref xs))
-    CListAppend x y -> ListAppend (ref x) (ref y)
-    COptional -> Optional
-    CSome x -> Some (ref x)
-    CNone -> None
-    CRecord kvs -> Record (Dhall.Map.fromList [ (k, makeRecordField (ref n)) | (k, n) <- kvs ])
-    CRecordLit kvs -> RecordLit (Dhall.Map.fromList [ (k, makeRecordField (ref n)) | (k, n) <- kvs ])
-    CUnion kts -> Union (Dhall.Map.fromList [ (k, fmap ref m) | (k, m) <- kts ])
-    CCombine m x y -> Combine AutoInferCharSet m (ref x) (ref y)
-    CPrefer p x y -> Prefer AutoInferCharSet p (ref x) (ref y)
-    CCombineTypes x y -> CombineTypes AutoInferCharSet (ref x) (ref y)
-    CRecordCompletion x y -> RecordCompletion (ref x) (ref y)
-    CMerge x y m -> Merge (ref x) (ref y) (fmap ref m)
-    CToMap x m -> ToMap (ref x) (fmap ref m)
-    CShowConstructor x -> ShowConstructor (ref x)
-    CField x l -> Field (ref x) (makeFieldSelection l)
-    CProject x e -> Project (ref x) (fmap ref e)
-    CAssert x -> Assert (ref x)
-    CEquivalent x y -> Equivalent AutoInferCharSet (ref x) (ref y)
-    CWith x p y -> With (ref x) p (ref y)
-    CImportAlt x y -> ImportAlt (ref x) (ref y)
-    CEmbed a -> Embed a
+nodeToPlaceholder = nodeToExpr ref
   where
     ref (NodeId i) = Var (V "_" (fromIntegral i))

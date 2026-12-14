@@ -84,7 +84,7 @@ module Dhall.Core (
     , DAG.SharingMode(..)
     , DAG.fromExpr
     , DAG.toSharedExpr
-    , prettyGraph
+    , prettyPresentation
     , DAG.graphMetrics
     , DAG.GraphMetrics(..)
     , DAG.alphaNormalizeGraph
@@ -99,7 +99,7 @@ module Dhall.Core (
     , Eval.defaultEvalConfig
     , Eval.normalizeWithConfig
     , Eval.normalizeWithStats
-    , Eval.evalInRun
+    , Eval.eval
     , Eval.quoteInRun
     , Eval.quoteGraph
     , Eval.Environment(Empty)
@@ -164,10 +164,9 @@ import qualified Dhall.Eval          as Eval
 pretty :: Pretty a => a -> Text
 pretty = pretty_
 
--- | Print the CSE presentation of a graph, not the expanded normal form.
-prettyGraph :: (Eq a, Pretty a) => DAG.CoreGraph a -> Text
-prettyGraph = pretty_ . presentationExpr . CanonicalGraph
-{-# INLINE pretty #-}
+-- | Print the CSE presentation of a graph.
+prettyPresentation :: (Eq a, Pretty a) => DAG.CoreGraph a -> Text
+prettyPresentation = pretty_ . presentationExpr . CanonicalGraph
 
 -- | Hash-consed beta-normal form. 'normalize' is this graph rebuilt as a
 -- physically shared 'Expr'.

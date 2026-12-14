@@ -38,7 +38,7 @@ import Dhall.Core.DAG
     , lookupNode
     , newBuilder
     , nodeCount
-    , prettyGraph
+    , prettyCanonical
     , rootId
     , subgraph
     , traverseIds
@@ -231,7 +231,7 @@ pickCandidate CseOptions{..} g used =
         ]
 
 prettySize :: (Eq a, Pretty a) => CoreGraph a -> NodeId -> Int
-prettySize g nid = Text.length (prettyGraph (subgraph g nid))
+prettySize g nid = Text.length (prettyCanonical (subgraph g nid))
 
 occurrenceCounts :: CoreGraph a -> Map.Map (NodeId, Cap) Int
 occurrenceCounts g = runST $ do

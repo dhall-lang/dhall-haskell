@@ -44,7 +44,9 @@ module Dhall.Core.DAG
     , subgraph
     , traverseIds
     , freeze
-    , prettyGraph
+    , prettyCanonical
+    , syntaxToNode
+    , nodeToExpr
     ) where
 
 import Control.Monad.ST (ST, runST)
@@ -67,9 +69,7 @@ import Dhall.Syntax
     ( Binding (..)
     , Chunks (..)
     , Expr (..)
-    , FieldSelection (..)
     , FunctionBinding (..)
-    , RecordField (..)
     , Var (..)
     , makeFieldSelection
     , makeFunctionBinding
@@ -428,6 +428,142 @@ traverseIds f = \case
     CImportAlt x y -> CImportAlt <$> f x <*> f y
     CEmbed x -> pure (CEmbed x)
 
+-- | One constructor map from an 'Expr' to a 'CoreNode'. Callers supply how each
+-- child expression becomes a 'NodeId'. 'Note' is skipped.
+syntaxToNode
+    :: Applicative m
+    => (Expr t a -> m NodeId)
+    -> Expr t a
+    -> m (CoreNode a)
+syntaxToNode go = \case
+    Note _ e -> syntaxToNode go e
+    Const c -> pure (CConst c)
+    Var v -> pure (CVar v)
+    Lam _ fb body ->
+        CLam (functionBindingVariable fb) <$> go (functionBindingAnnotation fb) <*> go body
+    Pi _ x a c -> CPi x <$> go a <*> go c
+    App f x -> CApp <$> go f <*> go x
+    Let (Binding _ x _ mAnn _ v) body ->
+        CLet x <$> traverse (go . snd) mAnn <*> go v <*> go body
+    Annot x t -> CAnnot <$> go x <*> go t
+    Bool -> pure CBool
+    BoolLit x -> pure (CBoolLit x)
+    BoolAnd x y -> CBoolAnd <$> go x <*> go y
+    BoolOr x y -> CBoolOr <$> go x <*> go y
+    BoolEQ x y -> CBoolEQ <$> go x <*> go y
+    BoolNE x y -> CBoolNE <$> go x <*> go y
+    BoolIf x y z -> CBoolIf <$> go x <*> go y <*> go z
+    Bytes -> pure CBytes
+    BytesLit x -> pure (CBytesLit x)
+    Natural -> pure CNatural
+    NaturalLit n -> pure (CNaturalLit n)
+    NaturalPlus x y -> CNaturalPlus <$> go x <*> go y
+    NaturalTimes x y -> CNaturalTimes <$> go x <*> go y
+    Integer -> pure CInteger
+    IntegerLit n -> pure (CIntegerLit n)
+    Double -> pure CDouble
+    DoubleLit n -> pure (CDoubleLit n)
+    Text -> pure CText
+    TextLit (Chunks cs z) -> CTextLit <$> traverse (\(t, e) -> (,) t <$> go e) cs <*> pure z
+    TextAppend x y -> CTextAppend <$> go x <*> go y
+    Date -> pure CDate
+    DateLiteral d -> pure (CDateLiteral d)
+    Time -> pure CTime
+    TimeLiteral hh mm ss frac p -> pure (CTimeLiteral hh mm ss frac p)
+    TimeZone -> pure CTimeZone
+    TimeZoneLiteral z -> pure (CTimeZoneLiteral z)
+    List -> pure CList
+    ListLit m xs -> CListLit <$> traverse go m <*> traverse go (toList xs)
+    ListAppend x y -> CListAppend <$> go x <*> go y
+    Optional -> pure COptional
+    Some x -> CSome <$> go x
+    None -> pure CNone
+    Record kts ->
+        CRecord <$> traverse (\(k, rf) -> (,) k <$> go (Syntax.recordFieldValue rf)) (Dhall.Map.toList kts)
+    RecordLit kts ->
+        CRecordLit <$> traverse (\(k, rf) -> (,) k <$> go (Syntax.recordFieldValue rf)) (Dhall.Map.toList kts)
+    Union kts ->
+        CUnion <$> traverse (\(k, m) -> (,) k <$> traverse go m) (Dhall.Map.toList kts)
+    Combine _ m x y -> CCombine m <$> go x <*> go y
+    CombineTypes _ x y -> CCombineTypes <$> go x <*> go y
+    Prefer _ p x y -> CPrefer p <$> go x <*> go y
+    RecordCompletion x y -> CRecordCompletion <$> go x <*> go y
+    Merge x y m -> CMerge <$> go x <*> go y <*> traverse go m
+    ToMap x m -> CToMap <$> go x <*> traverse go m
+    ShowConstructor x -> CShowConstructor <$> go x
+    Field x l -> CField <$> go x <*> pure (Syntax.fieldSelectionLabel l)
+    Project x e -> CProject <$> go x <*> traverse go e
+    Assert x -> CAssert <$> go x
+    Equivalent _ x y -> CEquivalent <$> go x <*> go y
+    With x p y -> CWith <$> go x <*> pure p <*> go y
+    ImportAlt x y -> CImportAlt <$> go x <*> go y
+    Embed a -> pure (CEmbed a)
+
+-- | One constructor map from a 'CoreNode' back to an 'Expr'.
+nodeToExpr :: (NodeId -> Expr t a) -> CoreNode a -> Expr t a
+nodeToExpr child = \case
+    CConst c -> Const c
+    CVar v -> Var v
+    CLam x t b -> Lam AutoInferCharSet (makeFunctionBinding x (child t)) (child b)
+    CPi x a b -> Pi AutoInferCharSet x (child a) (child b)
+    CApp f x -> App (child f) (child x)
+    CLet x mA v b ->
+        let ann = fmap (\t -> (Nothing, child t)) mA
+        in  Let (Binding Nothing x Nothing ann Nothing (child v)) (child b)
+    CAnnot x t -> Annot (child x) (child t)
+    CBool -> Bool
+    CBoolLit x -> BoolLit x
+    CBoolAnd x y -> BoolAnd (child x) (child y)
+    CBoolOr x y -> BoolOr (child x) (child y)
+    CBoolEQ x y -> BoolEQ (child x) (child y)
+    CBoolNE x y -> BoolNE (child x) (child y)
+    CBoolIf x y z -> BoolIf (child x) (child y) (child z)
+    CBytes -> Bytes
+    CBytesLit x -> BytesLit x
+    CNatural -> Natural
+    CNaturalLit n -> NaturalLit n
+    CNaturalPlus x y -> NaturalPlus (child x) (child y)
+    CNaturalTimes x y -> NaturalTimes (child x) (child y)
+    CInteger -> Integer
+    CIntegerLit n -> IntegerLit n
+    CDouble -> Double
+    CDoubleLit n -> DoubleLit n
+    CText -> Text
+    CTextLit cs z -> TextLit (Chunks [ (t, child n) | (t, n) <- cs ] z)
+    CTextAppend x y -> TextAppend (child x) (child y)
+    CDate -> Date
+    CDateLiteral d -> DateLiteral d
+    CTime -> Time
+    CTimeLiteral hh mm ss frac p -> TimeLiteral hh mm ss frac p
+    CTimeZone -> TimeZone
+    CTimeZoneLiteral z -> TimeZoneLiteral z
+    CList -> List
+    CListLit m xs -> ListLit (fmap child m) (Seq.fromList (map child xs))
+    CListAppend x y -> ListAppend (child x) (child y)
+    COptional -> Optional
+    CSome x -> Some (child x)
+    CNone -> None
+    CRecord kvs -> Record (fromFields kvs)
+    CRecordLit kvs -> RecordLit (fromFields kvs)
+    CUnion kts -> Union (Dhall.Map.fromList [ (k, fmap child m) | (k, m) <- kts ])
+    CCombine m x y -> Combine AutoInferCharSet m (child x) (child y)
+    CCombineTypes x y -> CombineTypes AutoInferCharSet (child x) (child y)
+    CPrefer p x y -> Prefer AutoInferCharSet p (child x) (child y)
+    CRecordCompletion x y -> RecordCompletion (child x) (child y)
+    CMerge x y m -> Merge (child x) (child y) (fmap child m)
+    CToMap x m -> ToMap (child x) (fmap child m)
+    CShowConstructor x -> ShowConstructor (child x)
+    CField x l -> Field (child x) (makeFieldSelection l)
+    CProject x e -> Project (child x) (fmap child e)
+    CAssert x -> Assert (child x)
+    CEquivalent x y -> Equivalent AutoInferCharSet (child x) (child y)
+    CWith x p y -> With (child x) p (child y)
+    CImportAlt x y -> ImportAlt (child x) (child y)
+    CEmbed a -> Embed a
+  where
+    fromFields kvs =
+        Dhall.Map.fromList [ (k, makeRecordField (child n)) | (k, n) <- kvs ]
+
 fromExpr :: (Eq a) => Expr s a -> CoreGraph a
 fromExpr = fromExprWith SharingOn
 
@@ -466,123 +602,14 @@ internExpr b expression = do
                     modifySTRef' memo (HashMap.insert key nid)
                     return nid
       where
-        descend = \case
-            Note _ e -> (visit memo) e
-            Const c -> intern b (CConst c)
-            Var v -> intern b (CVar v)
-            Lam _ FunctionBinding{functionBindingVariable = x, functionBindingAnnotation = t} body -> do
-                t' <- (visit memo) t
-                body' <- (visit memo) body
-                intern b (CLam x t' body')
-            Pi _ x a c -> do
-                a' <- (visit memo) a
-                c' <- (visit memo) c
-                intern b (CPi x a' c')
-            App f x -> do
-                f' <- (visit memo) f
-                x' <- (visit memo) x
-                intern b (CApp f' x')
-            Let (Binding _ x _ mAnn _ v) body -> do
-                mAnn' <- traverse ((visit memo) . snd) mAnn
-                v' <- (visit memo) v
-                body' <- (visit memo) body
-                intern b (CLet x mAnn' v' body')
-            Annot x t -> do
-                x' <- (visit memo) x
-                t' <- (visit memo) t
-                intern b (CAnnot x' t')
-            Bool -> intern b CBool
-            BoolLit x -> intern b (CBoolLit x)
-            BoolAnd x y -> bin CBoolAnd x y
-            BoolOr x y -> bin CBoolOr x y
-            BoolEQ x y -> bin CBoolEQ x y
-            BoolNE x y -> bin CBoolNE x y
-            BoolIf x y z -> do
-                x' <- (visit memo) x
-                y' <- (visit memo) y
-                z' <- (visit memo) z
-                intern b (CBoolIf x' y' z')
-            Bytes -> intern b CBytes
-            BytesLit x -> intern b (CBytesLit x)
-            Natural -> intern b CNatural
-            NaturalLit n -> intern b (CNaturalLit n)
-            NaturalPlus x y -> bin CNaturalPlus x y
-            NaturalTimes x y -> bin CNaturalTimes x y
-            Integer -> intern b CInteger
-            IntegerLit n -> intern b (CIntegerLit n)
-            Double -> intern b CDouble
-            DoubleLit n -> intern b (CDoubleLit n)
-            Text -> intern b CText
-            TextLit (Chunks chunks z) -> do
-                chunks' <- traverse (\(t, e) -> (,) t <$> (visit memo) e) chunks
-                intern b (CTextLit chunks' z)
-            TextAppend x y -> bin CTextAppend x y
-            Date -> intern b CDate
-            DateLiteral d -> intern b (CDateLiteral d)
-            Time -> intern b CTime
-            TimeLiteral hh mm ss frac p -> intern b (CTimeLiteral hh mm ss frac p)
-            TimeZone -> intern b CTimeZone
-            TimeZoneLiteral z -> intern b (CTimeZoneLiteral z)
-            List -> intern b CList
-            ListLit m xs -> do
-                m' <- traverse (visit memo) m
-                xs' <- traverse (visit memo) (toList xs)
-                intern b (CListLit m' xs')
-            ListAppend x y -> bin CListAppend x y
-            Optional -> intern b COptional
-            Some x -> (visit memo) x >>= intern b . CSome
-            None -> intern b CNone
-            Record kts -> do
-                kvs <- traverseRecord kts
-                intern b (CRecord kvs)
-            RecordLit kvs0 -> do
-                kvs <- traverseRecord kvs0
-                intern b (CRecordLit kvs)
-            Union kts -> do
-                kvs <- traverse (\(k, m) -> (,) k <$> traverse (visit memo) m) (Dhall.Map.toList kts)
-                intern b (CUnion kvs)
-            -- 'denote' drops the optional combine annotation. Match that here so a
-            -- shared input is interned without rebuilding the tree first.
-            Combine _ _ x y -> bin (CCombine Nothing) x y
-            CombineTypes _ x y -> bin CCombineTypes x y
-            Prefer _ p x y -> do
-                x' <- (visit memo) x
-                y' <- (visit memo) y
-                intern b (CPrefer p x' y')
-            RecordCompletion x y -> bin CRecordCompletion x y
-            Merge x y m -> do
-                x' <- (visit memo) x
-                y' <- (visit memo) y
-                m' <- traverse (visit memo) m
-                intern b (CMerge x' y' m')
-            ToMap x m -> do
-                x' <- (visit memo) x
-                m' <- traverse (visit memo) m
-                intern b (CToMap x' m')
-            ShowConstructor x -> (visit memo) x >>= intern b . CShowConstructor
-            Field x (FieldSelection _ l _) -> do
-                x' <- (visit memo) x
-                intern b (CField x' l)
-            Project x e -> do
-                x' <- (visit memo) x
-                e' <- traverse (visit memo) e
-                intern b (CProject x' e')
-            Assert x -> (visit memo) x >>= intern b . CAssert
-            Equivalent _ x y -> bin CEquivalent x y
-            With x p y -> do
-                x' <- (visit memo) x
-                y' <- (visit memo) y
-                intern b (CWith x' p y')
-            ImportAlt x y -> bin CImportAlt x y
-            Embed a -> intern b (CEmbed a)
+        descend (Note _ inner) = visit memo inner
+        descend syntax = do
+            node <- syntaxToNode (visit memo) syntax
+            intern b (dropCombineAnnotation node)
 
-        bin cons x y = do
-            x' <- (visit memo) x
-            y' <- (visit memo) y
-            intern b (cons x' y')
+        dropCombineAnnotation (CCombine _ x y) = CCombine Nothing x y
+        dropCombineAnnotation node = node
 
-        traverseRecord kts =
-            traverse (\(k, RecordField _ e _ _) -> (,) k <$> (visit memo) e) (Dhall.Map.toList kts)
 
 -- | Reconstruct a physically shared 'Expr' in time proportional to unique nodes.
 toSharedExpr :: CoreGraph a -> Expr Void a
@@ -594,73 +621,12 @@ toSharedExpr g =
 
     at (NodeId n) = decoded V.! fromIntegral n
 
-    decode = \case
-        CConst c -> Const c
-        CVar v -> Var v
-        CLam x t b -> Lam AutoInferCharSet (makeFunctionBinding x (at t)) (at b)
-        CPi x a b -> Pi AutoInferCharSet x (at a) (at b)
-        CApp f x -> App (at f) (at x)
-        CLet x mA v b ->
-            let ann = fmap (\t -> (Nothing, at t)) mA
-            in  Let (Binding Nothing x Nothing ann Nothing (at v)) (at b)
-        CAnnot x t -> Annot (at x) (at t)
-        CBool -> Bool
-        CBoolLit x -> BoolLit x
-        CBoolAnd x y -> BoolAnd (at x) (at y)
-        CBoolOr x y -> BoolOr (at x) (at y)
-        CBoolEQ x y -> BoolEQ (at x) (at y)
-        CBoolNE x y -> BoolNE (at x) (at y)
-        CBoolIf x y z -> BoolIf (at x) (at y) (at z)
-        CBytes -> Bytes
-        CBytesLit x -> BytesLit x
-        CNatural -> Natural
-        CNaturalLit n -> NaturalLit n
-        CNaturalPlus x y -> NaturalPlus (at x) (at y)
-        CNaturalTimes x y -> NaturalTimes (at x) (at y)
-        CInteger -> Integer
-        CIntegerLit n -> IntegerLit n
-        CDouble -> Double
-        CDoubleLit n -> DoubleLit n
-        CText -> Text
-        CTextLit cs z -> TextLit (Chunks [ (t, at n) | (t, n) <- cs ] z)
-        CTextAppend x y -> TextAppend (at x) (at y)
-        CDate -> Date
-        CDateLiteral d -> DateLiteral d
-        CTime -> Time
-        CTimeLiteral hh mm ss frac p -> TimeLiteral hh mm ss frac p
-        CTimeZone -> TimeZone
-        CTimeZoneLiteral z -> TimeZoneLiteral z
-        CList -> List
-        CListLit m xs -> ListLit (fmap at m) (Seq.fromList (map at xs))
-        CListAppend x y -> ListAppend (at x) (at y)
-        COptional -> Optional
-        CSome x -> Some (at x)
-        CNone -> None
-        CRecord kvs -> Record (fromFields kvs)
-        CRecordLit kvs -> RecordLit (fromFields kvs)
-        CUnion kts -> Union (Dhall.Map.fromList [ (k, fmap at m) | (k, m) <- kts ])
-        CCombine m x y -> Combine AutoInferCharSet m (at x) (at y)
-        CCombineTypes x y -> CombineTypes AutoInferCharSet (at x) (at y)
-        CPrefer p x y -> Prefer AutoInferCharSet p (at x) (at y)
-        CRecordCompletion x y -> RecordCompletion (at x) (at y)
-        CMerge x y m -> Merge (at x) (at y) (fmap at m)
-        CToMap x m -> ToMap (at x) (fmap at m)
-        CShowConstructor x -> ShowConstructor (at x)
-        CField x l -> Field (at x) (makeFieldSelection l)
-        CProject x e -> Project (at x) (fmap at e)
-        CAssert x -> Assert (at x)
-        CEquivalent x y -> Equivalent AutoInferCharSet (at x) (at y)
-        CWith x p y -> With (at x) p (at y)
-        CImportAlt x y -> ImportAlt (at x) (at y)
-        CEmbed a -> Embed a
+    decode = nodeToExpr at
 
-    fromFields kvs =
-        Dhall.Map.fromList [ (k, makeRecordField (at n)) | (k, n) <- kvs ]
-
--- | Render a graph as Dhall text. The 'Expr' skeleton is physically shared;
--- layout still emits repeated source text for repeated occurrences.
-prettyGraph :: Pretty a => CoreGraph a -> Text
-prettyGraph = pretty_ . toSharedExpr
+-- | Render the canonical expression. Layout still repeats text for each
+-- occurrence of a shared node.
+prettyCanonical :: Pretty a => CoreGraph a -> Text
+prettyCanonical = pretty_ . toSharedExpr
 
 -- | Drop unreachable nodes and renumber densely from 0 in child-before-parent order.
 compact :: (Eq a) => CoreGraph a -> CoreGraph a

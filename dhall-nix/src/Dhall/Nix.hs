@@ -535,7 +535,7 @@ dhallToNix e = do
     rewriteShadowed =
         rewriteOf Dhall.Core.subExpressions renameShadowed
 
-    loop' bound (Const _) = return untranslatable
+    loop' _bound (Const _) = return untranslatable
     loop' bound (Var (V a n))
         | n == binders, Just nix <- nixPredefined a =
             return nix
@@ -548,8 +548,8 @@ dhallToNix e = do
     loop' bound (Lam _ FunctionBinding { functionBindingVariable = a } c) = do
         c' <- loop' (increment a bound) c
         return (Param (VarName $ zEncodeSymbol a) ==> c')
-    loop' bound (Pi _ _ _ _) = return untranslatable
-    loop' bound (App None _) =
+    loop' _bound (Pi _ _ _ _) = return untranslatable
+    loop' _bound (App None _) =
       return Nix.mkNull
     loop' bound (App (Field (Union _kts) (Dhall.Core.fieldSelectionLabel -> k)) v) = do
         v' <- loop' bound v
@@ -567,8 +567,8 @@ dhallToNix e = do
         b' <- loop' bound' b
         return (Nix.letsE (toList bindings') b')
     loop' bound (Annot a _) = loop' bound a
-    loop' bound Bool = return untranslatable
-    loop' bound (BoolLit b) = return (Nix.mkBool b)
+    loop' _bound Bool = return untranslatable
+    loop' _bound (BoolLit b) = return (Nix.mkBool b)
     loop' bound (BoolAnd a b) = do
         a' <- loop' bound a
         b' <- loop' bound b
@@ -590,11 +590,11 @@ dhallToNix e = do
         b' <- loop' bound b
         c' <- loop' bound c
         return (Nix.mkIf a' b' c')
-    loop' bound Bytes = return untranslatable
-    loop' bound (BytesLit _) = do
+    loop' _bound Bytes = return untranslatable
+    loop' _bound (BytesLit _) = do
         Left BytesUnsupported
-    loop' bound Natural = return untranslatable
-    loop' bound (NaturalLit n) = return (Nix.mkInt (fromIntegral n))
+    loop' _bound Natural = return untranslatable
+    loop' _bound (NaturalLit n) = return (Nix.mkInt (fromIntegral n))
     loop' bound (NaturalPlus a b) = do
         a' <- loop' bound a
         b' <- loop' bound b
@@ -603,11 +603,11 @@ dhallToNix e = do
         a' <- loop' bound a
         b' <- loop' bound b
         return (a' $* b')
-    loop' bound Integer = return untranslatable
-    loop' bound (IntegerLit n) = return (Nix.mkInt n)
-    loop' bound Double = return untranslatable
-    loop' bound (DoubleLit (DhallDouble n)) = return (Nix.mkFloat (realToFrac n))
-    loop' bound Text = return untranslatable
+    loop' _bound Integer = return untranslatable
+    loop' _bound (IntegerLit n) = return (Nix.mkInt n)
+    loop' _bound Double = return untranslatable
+    loop' _bound (DoubleLit (DhallDouble n)) = return (Nix.mkFloat (realToFrac n))
+    loop' _bound Text = return untranslatable
     loop' bound (TextLit (Chunks abs_ c)) = do
         let process (a, b) = do
                 b' <- loop' bound b
@@ -620,10 +620,10 @@ dhallToNix e = do
         a' <- loop' bound a
         b' <- loop' bound b
         return (a' $+ b')
-    loop' bound Date = return untranslatable
-    loop' bound Time = return untranslatable
-    loop' bound TimeZone = return untranslatable
-    loop' bound List = return ("t" ==> untranslatable)
+    loop' _bound Date = return untranslatable
+    loop' _bound Time = return untranslatable
+    loop' _bound TimeZone = return untranslatable
+    loop' _bound List = return ("t" ==> untranslatable)
     loop' bound (ListAppend a b) = do
         a' <- loop' bound a
         b' <- loop' bound b
@@ -631,18 +631,18 @@ dhallToNix e = do
     loop' bound (ListLit _ bs) = do
         bs' <- mapM (loop' bound) (toList bs)
         return (Nix.mkList bs')
-    loop' bound Optional = return ("t" ==> untranslatable)
+    loop' _bound Optional = return ("t" ==> untranslatable)
     loop' bound (Some a) = loop' bound a
-    loop' bound None = return ("t" ==> Nix.mkNull)
-    loop' bound t
+    loop' _bound None = return ("t" ==> Nix.mkNull)
+    loop' _bound t
         | Just text <- Dhall.Pretty.temporalToText t = do
-            loop' bound (Dhall.Core.TextLit (Dhall.Core.Chunks [] text))
+            loop' _bound (Dhall.Core.TextLit (Dhall.Core.Chunks [] text))
     -- The next three cases are not necessary, because they are handled by the
     -- previous case
-    loop' bound DateLiteral{} = undefined
-    loop' bound TimeLiteral{} = undefined
-    loop' bound TimeZoneLiteral{} = undefined
-    loop' bound (Record _) = return untranslatable
+    loop' _bound DateLiteral{} = undefined
+    loop' _bound TimeLiteral{} = undefined
+    loop' _bound TimeZoneLiteral{} = undefined
+    loop' _bound (Record _) = return untranslatable
     loop' bound (RecordLit a) = do
         a' <- traverse (loop' bound . Dhall.Core.recordFieldValue) a
         return (nixAttrs (Dhall.Map.toList a'))
@@ -653,7 +653,7 @@ dhallToNix e = do
           Fix $ NSet NonRecursive $
           (\(key, val) -> NamedVar ((mkDoubleQuotedIfNecessary (VarName key)) :| []) val Nix.nullPos)
           <$> pairs
-    loop' bound (Union _) = return untranslatable
+    loop' _bound (Union _) = return untranslatable
     loop' bound (Combine _ _ a b) = do
         a' <- loop' bound a
         b' <- loop' bound b
@@ -703,7 +703,7 @@ dhallToNix e = do
                 )
                 ("combine" @@ a' @@ b')
             )
-    loop' bound (CombineTypes _ _ _) = return untranslatable
+    loop' _bound (CombineTypes _ _ _) = return untranslatable
     loop' bound (Merge handlers union0 _) = do
         -- `Optional` is encoded as `null` / an unwrapped payload, whereas
         -- unions are Church-encoded functions.  Handler names alone cannot
@@ -772,18 +772,18 @@ dhallToNix e = do
                 @@  ("builtins.attrNames" @@ "kvs")
                 )
             )
-    loop' bound (ShowConstructor _) = do
+    loop' _bound (ShowConstructor _) = do
         Left CannotShowConstructor
     loop' bound (Prefer _ _ b c) = do
         b' <- loop' bound b
         c' <- loop' bound c
         return (b' $// c')
-    loop' bound (RecordCompletion a b) =
-        loop' bound (Annot (Prefer mempty PreferFromCompletion (Field a def) b) (Field a typ))
+    loop' _bound (RecordCompletion a b) =
+        loop' _bound (Annot (Prefer mempty PreferFromCompletion (Field a def) b) (Field a typ))
       where
         def = Dhall.Core.makeFieldSelection "default"
         typ = Dhall.Core.makeFieldSelection "Type"
-    loop' bound (Field (Union kts) (Dhall.Core.fieldSelectionLabel -> k)) =
+    loop' _bound (Field (Union kts) (Dhall.Core.fieldSelectionLabel -> k)) =
         case Dhall.Map.lookup k kts of
             -- If the selected alternative has an associated payload, then we
             -- need introduce the partial application through an extra abstraction
@@ -798,11 +798,11 @@ dhallToNix e = do
     loop' bound (Project a (Left b)) = do
         a' <- loop' bound a
         return (Nix.mkNonRecSet [ Nix.inheritFrom a' (fmap VarName b) ])
-    loop' bound (Project _ (Right _)) =
+    loop' _bound (Project _ (Right _)) =
         Left CannotProjectByType
-    loop' bound (Assert _) =
+    loop' _bound (Assert _) =
         return untranslatable
-    loop' bound (Equivalent _ _ _) =
+    loop' _bound (Equivalent _ _ _) =
         return untranslatable
     loop' bound (With a (WithLabel k :| []) b) = do
         a' <- loop' bound a
@@ -824,7 +824,7 @@ dhallToNix e = do
         return (Nix.letE "_" a' (Nix.mkIf (a' $== Nix.mkNull) Nix.mkNull b'))
     loop' bound (ImportAlt a _) = loop' bound a
     loop' bound (Note _ b) = loop' bound b
-    loop' bound (Embed x) = absurd x
+    loop' _bound (Embed x) = absurd x
 
 {-| Pretty-print a Nix expression produced by `dhallToNix`.
 
