@@ -2758,11 +2758,10 @@ textOfLoaded status expression =
 normalizeLoadedToGraph
     :: Status -> Expr s ImportRef -> NormalForm.CanonicalGraph ImportRef
 normalizeLoadedToGraph status expression =
-    Eval.withEvalRun Eval.defaultEvalConfig $
-        NormalForm.CanonicalGraph
-            (Eval.quoteToGraphInRun
-                (Eval.envNames env)
-                (Eval.evalInRun env (Core.denote expression)))
+    NormalForm.CanonicalGraph
+        (Eval.quoteToGraphInRun
+            (Eval.envNames env)
+            (Eval.evalInRun env (Core.denote expression)))
   where
     env = sharedEnvironment status
 

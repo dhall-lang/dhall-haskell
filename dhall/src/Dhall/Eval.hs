@@ -54,6 +54,7 @@ module Dhall.Eval (
   , quote
   , quoteBounded
   , quoteInRun
+  , quoteWith
   , quoteToGraph
   , quoteToGraphInRun
   , quoteGraph
@@ -100,8 +101,7 @@ module Dhall.Eval (
   , (~>)
   , unboundBuiltinTypes
   , EvalConfig(..), EvalStats(..)
-  , defaultEvalConfig, cacheOnConfig, cacheOffConfig
-  , withEvalRun, withEvalRunIO, readEvalStats, readEvalStatsIO
+  , defaultEvalConfig
   , textShow
   , dateShow
   , timeShow
@@ -115,7 +115,6 @@ import Data.Hashable         (Hashable (..))
 import Data.STRef            (STRef, modifySTRef', newSTRef, readSTRef)
 import System.Mem.StableName (StableName, hashStableName, makeStableName)
 import GHC.Clock          (getMonotonicTimeNSec)
-import GHC.Float          (castDoubleToWord64)
 import Data.ByteString    (ByteString)
 import Data.Foldable      (foldr', toList)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -154,26 +153,9 @@ import qualified Dhall.Map     as Map
 import Dhall.Eval.Run
     ( EnvId (..)
     , EvalConfig (..)
-    , EvalKey (..)
     , EvalStats (..)
-    , ValueKey (..)
-    , AtomicKey (..)
     , ValId (..)
-    , cacheOffConfig
-    , cacheOnConfig
     , defaultEvalConfig
-    , evalCacheEnabled
-    , freshEnvId
-    , freshValId
-    , insertConvMemo
-    , insertEvalMemo
-    , internBody
-    , lookupConvMemo
-    , lookupEvalMemo
-    , readEvalStats
-    , readEvalStatsIO
-    , withEvalRun
-    , withEvalRunIO
     )
 import Dhall.Core.DAG.Node (NodeId (..))
 
@@ -211,11 +193,15 @@ instance (Show a, Show (Val a -> Val a)) => Show (Environment a) where
 
 -- | Skip a binder in the value environment (fresh 'EnvId').
 skip :: Environment a -> Text -> Environment a
-skip env x = Skip env x (freshEnvId x)
+skip env x = Skip env x (EnvId 0)
 
 -- | Extend the value environment with a bound value (fresh 'EnvId').
 extend :: Environment a -> Text -> Val a -> Environment a
-extend env x v = Extend env x v (freshEnvId v)
+extend env x v = Extend env x v (EnvId 0)
+
+-- | Bottom frame that resolves each 'Embed' to one shared thunk.
+imports :: (a -> Val a) -> Environment a
+imports = Imports
 
 envId :: Environment a -> EnvId
 envId Empty             = EnvId 0
@@ -428,42 +414,11 @@ valClosed (Identified _ c _) = c
 {-# INLINE valClosed #-}
 
 mkVal :: Bool -> ValF a -> Val a
-mkVal closed payload = Identified (freshValId payload) closed payload
+mkVal closed payload = Identified (ValId 0) closed payload
 {-# INLINE mkVal #-}
 
-atomicKey :: AtomicVal a -> AtomicKey
-atomicKey = \case
-    AConst Type  -> KType
-    AConst Kind  -> KKind
-    AConst Sort  -> KSort
-    ABool        -> KBoolType
-    ABoolLit b   -> KBool b
-    ABytes       -> KBytesType
-    ANatural     -> KNaturalType
-    ANaturalLit n -> KNatural n
-    AInteger     -> KIntegerType
-    AIntegerLit n -> KInteger n
-    ADouble      -> KDoubleType
-    ADoubleLit (DhallDouble d) -> KDouble (castDoubleToWord64 d)
-    AText        -> KTextType
-    ADate        -> KDateType
-    ADateLiteral d -> KDate (Time.toModifiedJulianDay d)
-    ATime        -> KTimeType
-    ATimeLiteral hh mm ss frac p -> KTime hh mm ss frac p
-    ATimeZone    -> KTimeZoneType
-    ATimeZoneLiteral z ->
-        KTimeZone
-            (Time.timeZoneMinutes z)
-            (Time.timeZoneSummerOnly z)
-            (Text.pack (Time.timeZoneName z))
-
-argKey :: Val a -> ValueKey
-argKey (Identified (ValId i) _ _) = ArgIdentified i
-argKey (Atomic a)                 = ArgAtomic (atomicKey a)
-{-# INLINE argKey #-}
-
 makeClosure :: Eq a => Text -> Environment a -> Expr Void a -> Closure a
-makeClosure x env t = Closure x env t (internBody t)
+makeClosure x env t = Closure x env t (NodeId 0)
 
 closureClosed :: Closure a -> Bool
 closureClosed (Closure _ env _ _) = envClosed env
@@ -895,14 +850,7 @@ countEnvironment x = go (0 :: Int)
 -- variable occurs in the body (that would be slow); non-dependent @Pi@ types
 -- are classified once as 'VHPi' via 'boundVarOccurs'.
 instantiate :: Eq a => Closure a -> Val a -> Val a
-instantiate (Closure x env t bid) u =
-    if evalCacheEnabled u
-        then
-            let key = EvalKey (unNodeId bid) (unEnvId (envId env)) x (argKey u)
-            in  case lookupEvalMemo key of
-                    Just v  -> v
-                    Nothing -> insertEvalMemo key (evalImpl (extend env x u) t)
-        else evalImpl (extend env x u) t
+instantiate (Closure x env t _) u = evalImpl (extend env x u) t
 {-# INLINE instantiate #-}
 
 -- Out-of-env variables have negative de Bruijn levels.
@@ -1231,12 +1179,11 @@ skipListField = \case
 {-# INLINE skipListField #-}
 
 eval :: forall a. Eq a => Environment a -> Expr Void a -> Val a
-eval env t0 = withEvalRun defaultEvalConfig (evalImpl env t0)
+eval = evalImpl
 
 evalInRun :: forall a. Eq a => Environment a -> Expr Void a -> Val a
 evalInRun = evalImpl
 
--- | Like 'eval' but uses the ambient 'withEvalRun' (no cache reset).
 evalImpl :: forall a. Eq a => Environment a -> Expr Void a -> Val a
 evalImpl !env t0 =
     case t0 of
@@ -1509,9 +1456,9 @@ timezoneShow :: TimeZone -> Text
 timezoneShow = Text.pack . Time.formatTime Time.defaultTimeLocale "%Ez"
 
 conv :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
-conv env0 t0 t0' = withEvalRun defaultEvalConfig (convImpl env0 t0 t0')
+conv = convImpl
 
--- | Conversion using the ambient evaluation run (no cache reset).
+-- | Conversion. Same function as 'conv'.
 convInRun :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
 convInRun = convImpl
 
@@ -1520,20 +1467,8 @@ convImpl !env t0 t0' =
     case (t0, t0') of
         (Atomic a, Atomic b) ->
             a == b
-        (Identified i _ _, Identified j _ _)
-            | i == j
-            , i /= ValId 0 ->
-                True
-        (Identified i True _, Identified j True _)
-            | Just cached <- lookupConvMemo i j ->
-                cached
         _ ->
-            let result = convBody env t0 t0'
-            in  case (t0, t0') of
-                    (Identified i True _, Identified j True _) ->
-                        insertConvMemo i j result
-                    _ ->
-                        result
+            convBody env t0 t0'
 
 convBody :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
 convBody !env t0 t0' =
@@ -1747,8 +1682,7 @@ convBody !env t0 t0' =
 
 judgmentallyEqual :: Eq a => Expr s a -> Expr t a -> Bool
 judgmentallyEqual (Syntax.denote -> t) (Syntax.denote -> u) =
-    withEvalRun defaultEvalConfig
-        (convImpl Empty (evalImpl Empty t) (evalImpl Empty u))
+    convImpl Empty (evalImpl Empty t) (evalImpl Empty u)
 {-# INLINABLE judgmentallyEqual #-}
 
 data Names
@@ -1796,7 +1730,7 @@ quote env t0 = DAG.toSharedExpr (quoteToGraph env t0)
 
 -- | Quote straight to a canonical graph. Does not rebuild an 'Expr'.
 quoteToGraph :: forall a. Eq a => Names -> Val a -> DAG.CoreGraph a
-quoteToGraph env t0 = withEvalRun defaultEvalConfig (quoteToGraphInRun env t0)
+quoteToGraph = quoteToGraphInRun
 
 -- | 'quoteToGraph' for a caller that already opened an eval run.
 quoteToGraphInRun :: forall a. Eq a => Names -> Val a -> DAG.CoreGraph a
@@ -2903,31 +2837,32 @@ nf :: Eq a => Environment a -> Expr s a -> Expr t a
 nf !env e = nfWithConfig defaultEvalConfig env e
 
 nfWithConfig :: Eq a => EvalConfig -> Environment a -> Expr s a -> Expr t a
-nfWithConfig cfg !env e = withEvalRun cfg $
-    Syntax.renote (quoteImpl (envNames env) (evalImpl env (Syntax.denote e)))
+nfWithConfig cfg !env e =
+    Syntax.renote
+        (quoteWith (internSharing cfg) (envNames env) (evalImpl env (Syntax.denote e)))
 
--- | Like 'normalize' with an explicit 'EvalConfig' (A/B and cache oracles).
+-- | Like 'normalize' with an explicit 'EvalConfig'.
 normalizeWithConfig :: Eq a => EvalConfig -> Expr s a -> Expr t a
 normalizeWithConfig cfg = nfWithConfig cfg Empty
 
--- | Normalize under 'withEvalRunIO', reporting allocation stats and eval/quote
--- wall time. Intended for micro-profiling, not Criterion loops.
+-- | Normalize, reporting eval and quote wall time. Intended for
+-- micro-profiling, not Criterion loops. 'evalNanos' is only the time to
+-- return a thunk; forcing happens during quote.
 normalizeWithStats
     :: Eq a
     => EvalConfig
     -> Expr s a
     -> IO (Expr Void a, EvalStats)
-normalizeWithStats cfg e = withEvalRunIO cfg $ do
+normalizeWithStats cfg e = do
     let denoted = Syntax.denote e
     t0 <- getMonotonicTimeNSec
     let !v = evalImpl Empty denoted
     t1 <- getMonotonicTimeNSec
-    let !nfExpr = quoteImpl EmptyNames v
+    let !nfExpr = quoteWith (internSharing cfg) EmptyNames v
     t2 <- getMonotonicTimeNSec
-    stats <- readEvalStatsIO
     return
         ( nfExpr
-        , stats
+        , EvalStats
             { evalNanos  = t1 - t0
             , quoteNanos = t2 - t1
             }
@@ -2937,8 +2872,11 @@ quoteInRun :: forall a. Eq a => Names -> Val a -> Expr Void a
 quoteInRun = quoteImpl
 
 quoteImpl :: forall a. Eq a => Names -> Val a -> Expr Void a
-quoteImpl env t0 = runST $ do
-    b <- DAG.newBuilder DAG.SharingOn
+quoteImpl = quoteWith DAG.SharingOn
+
+quoteWith :: forall a. Eq a => DAG.SharingMode -> Names -> Val a -> Expr Void a
+quoteWith mode env t0 = runST $ do
+    b <- DAG.newBuilder mode
     nid <- quoteGraph b env t0
     g <- DAG.freeze b nid
     return (DAG.toSharedExpr g)
@@ -2950,20 +2888,18 @@ normalizeGraph = normalizeGraphWith DAG.SharingOn
 
 -- | Same as 'normalizeGraph' with an explicit intern-sharing mode (oracle).
 normalizeGraphWith :: Eq a => DAG.SharingMode -> Expr s a -> DAG.CoreGraph a
-normalizeGraphWith mode e =
-    withEvalRun defaultEvalConfig { internSharing = mode } $ runST $ do
-        b <- DAG.newBuilder mode
-        nid <- quoteGraph b EmptyNames (evalImpl Empty (Syntax.denote e))
-        DAG.freeze b nid
+normalizeGraphWith mode e = runST $ do
+    b <- DAG.newBuilder mode
+    nid <- quoteGraph b EmptyNames (evalImpl Empty (Syntax.denote e))
+    DAG.freeze b nid
 
 -- | 'normalizeWithConfig', without rebuilding an 'Expr'.
 normalizeGraphWithConfig
     :: Eq a => EvalConfig -> Expr s a -> DAG.CoreGraph a
-normalizeGraphWithConfig cfg e =
-    withEvalRun cfg $ runST $ do
-        b <- DAG.newBuilder (internSharing cfg)
-        nid <- quoteGraph b EmptyNames (evalImpl Empty (Syntax.denote e))
-        DAG.freeze b nid
+normalizeGraphWithConfig cfg e = runST $ do
+    b <- DAG.newBuilder (internSharing cfg)
+    nid <- quoteGraph b EmptyNames (evalImpl Empty (Syntax.denote e))
+    DAG.freeze b nid
 
 normalize :: Eq a => Expr s a -> Expr t a
 normalize = nf Empty

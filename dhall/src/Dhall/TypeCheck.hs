@@ -45,6 +45,7 @@ module Dhall.TypeCheck (
     ) where
 
 import Control.Exception                 (Exception, evaluate)
+import GHC.Clock                         (getMonotonicTimeNSec)
 import Control.Monad.Trans.Class         (lift)
 import Control.Monad.Trans.Writer.Strict (execWriterT, tell)
 import Data.List.NonEmpty                (NonEmpty (..))
@@ -173,9 +174,8 @@ typeWithA
     -> Expr s a
     -> Either (TypeError s a) (Expr s a)
 typeWithA tpa context expression =
-    Eval.withEvalRun Eval.defaultEvalConfig $
-        fmap (Dhall.Core.renote . Eval.quoteInRun EmptyNames)
-            (infer tpa ctx expression)
+    fmap (Dhall.Core.renote . Eval.quoteInRun EmptyNames)
+        (infer tpa ctx expression)
   where
     ctx = contextToCtx context
 
@@ -1492,9 +1492,8 @@ typeOfToGraph
     :: Expr s X
     -> Either (TypeError s X) (CanonicalGraph X)
 typeOfToGraph expr =
-    withEvalRun defaultEvalConfig $
-        fmap (CanonicalGraph . quoteToGraphInRun EmptyNames)
-            (infer absurd (contextToCtx Dhall.Context.empty) expr)
+    fmap (CanonicalGraph . quoteToGraphInRun EmptyNames)
+        (infer absurd (contextToCtx Dhall.Context.empty) expr)
 
 -- | 'typeOf' under an explicit 'EvalConfig'. The default 'typeOf' is unchanged.
 --   Used by the evaluation A/B benchmark; not a behavior change for callers
@@ -1504,9 +1503,8 @@ typeOfWithConfig
     -> Expr s X
     -> Either (TypeError s X) (Expr s X)
 typeOfWithConfig cfg expr =
-    withEvalRun cfg $
-        fmap (Dhall.Core.renote . quoteInRun EmptyNames)
-            (infer absurd (contextToCtx Dhall.Context.empty) expr)
+    fmap (Dhall.Core.renote . quoteWith (internSharing cfg) EmptyNames)
+        (infer absurd (contextToCtx Dhall.Context.empty) expr)
 
 -- | One-shot 'typeOfWithConfig' that also reports 'EvalStats'.
 --   Forces the result before reading counters, so the stats include infer.
@@ -1514,13 +1512,15 @@ typeOfWithStats
     :: EvalConfig
     -> Expr s X
     -> IO (Either (TypeError s X) (Expr Void X), EvalStats)
-typeOfWithStats cfg expr = withEvalRunIO cfg $ do
-    let result =
-            fmap (Dhall.Core.denote . Dhall.Core.renote . quoteInRun EmptyNames)
-                (infer absurd (contextToCtx Dhall.Context.empty) expr)
+typeOfWithStats cfg expr = do
+    t0 <- getMonotonicTimeNSec
+    let result = typeOfWithConfig cfg expr
     result' <- evaluate result
-    stats <- readEvalStatsIO
-    return (result', stats)
+    t1 <- getMonotonicTimeNSec
+    return
+        ( fmap Dhall.Core.denote result'
+        , EvalStats { evalNanos = t1 - t0, quoteNanos = 0 }
+        )
 
 -- | The specific type error
 data TypeMessage s a

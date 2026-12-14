@@ -98,12 +98,6 @@ module Dhall.Core (
     , Eval.EvalConfig(..)
     , Eval.EvalStats(..)
     , Eval.defaultEvalConfig
-    , Eval.cacheOnConfig
-    , Eval.cacheOffConfig
-    , Eval.withEvalRun
-    , Eval.withEvalRunIO
-    , Eval.readEvalStats
-    , Eval.readEvalStatsIO
     , Eval.normalizeWithConfig
     , Eval.normalizeWithStats
     , Eval.evalInRun

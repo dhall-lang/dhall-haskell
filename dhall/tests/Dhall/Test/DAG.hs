@@ -164,16 +164,8 @@ tests =
             HUnit.assertBool "Show does not mention ValId" ("ValId" `notElem` words shown)
             HUnit.assertBool "Show does not mention EnvId" ("EnvId" `notElem` words shown)
 
-        , HUnit.testCase "identified values: cache-off inserts nothing" $ do
-            let stats = Core.withEvalRun Core.cacheOffConfig $
-                    let v = Core.evalInRun Core.Empty
-                                (NaturalPlus (NaturalLit 1) (NaturalLit 1) :: Expr Void Void)
-                        n = Core.quoteInRun Core.EmptyNames v
-                    in  n `seq` Core.readEvalStats
-            Core.cacheInserts stats @?= 0
-
-        , HUnit.testCase "identified values: same ValId quotes to the same node" $ do
-            let (n1, n2) = Core.withEvalRun Core.defaultEvalConfig $ runST $ do
+        , HUnit.testCase "identified values: same value quotes to the same node" $ do
+            let (n1, n2) = runST $ do
                     b <- newBuilder SharingOn
                     let v = Core.evalInRun Core.Empty
                                 (NaturalPlus (NaturalLit 1) (NaturalLit 1) :: Expr Void Void)

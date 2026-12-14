@@ -6,8 +6,8 @@
 -- Timed rows use 'normalizeWithConfig' / 'typeOfWithConfig'. A @.stats.@ row
 -- is printed once during prep and is not sampled by tasty-bench; the bench
 -- entry only records that the dump ran. Filter with a pattern such as
--- @evalab.ChurchEval.evaluation.default@ or
--- @evalab.ChurchEval.evaluation.stats.default@.
+-- @evalab.ChurchEval.evaluation.sharingOn@ or
+-- @evalab.ChurchEval.evaluation.stats.sharingOn@.
 module Bench.EvalAB
     ( benchmarks
     ) where
@@ -43,21 +43,10 @@ data Config = Config
 
 configs :: [Config]
 configs =
-    [ Config "default" Core.defaultEvalConfig
-    , Config "noIntern" Core.defaultEvalConfig { Core.internOnClosure = False }
-    , Config "noIds" Core.defaultEvalConfig { Core.assignIds = False }
-    , Config "noInternNoIds" Core.defaultEvalConfig
-        { Core.internOnClosure = False
-        , Core.assignIds = False
-        }
-    , Config "cacheOn" Core.cacheOnConfig
+    [ Config "sharingOn" Core.defaultEvalConfig
+    , Config "sharingOff" Core.defaultEvalConfig
+        { Core.internSharing = Core.SharingOff }
     ]
-
--- | Same knobs as the timed rows, plus 'countMkVal'. The timed rows leave
--- that off so the extra atomic is not part of the measurement.
-statsConfig :: Config -> Core.EvalConfig
-statsConfig Config { configValue } =
-    configValue { Core.countMkVal = True }
 
 data Fixture = Fixture
     { fixtureName :: String
@@ -130,24 +119,13 @@ loadLarge7Inlined = do
 
 formatStats :: Core.EvalStats -> String
 formatStats s = printf
-    "internBody=%d valIds=%d envIds=%d mkVal=%d evalHits=%d evalMisses=%d quoteHits=%d quoteMisses=%d convHits=%d convMisses=%d inferInserts=%d evalNanos=%d quoteNanos=%d"
-    (Core.internBodyCalls s)
-    (Core.valIdsIssued s)
-    (Core.envIdsIssued s)
-    (Core.mkValCalls s)
-    (Core.evalHits s)
-    (Core.evalMisses s)
-    (Core.quoteHits s)
-    (Core.quoteMisses s)
-    (Core.convHits s)
-    (Core.convMisses s)
-    (Core.cacheInserts s)
+    "evalNanos=%d quoteNanos=%d"
     (Core.evalNanos s)
     (Core.quoteNanos s)
 
 dumpStats :: Fixture -> Config -> IO ()
 dumpStats fixture cfgSpec = do
-    let cfg = statsConfig cfgSpec
+    let cfg = configValue cfgSpec
         label = statsLabel fixture (configName cfgSpec)
     say $ "  " <> label <> " …"
     line <- case fixturePhase fixture of
@@ -190,8 +168,7 @@ fixtureGroup mPattern fixture = do
     pure $ bgroup (fixtureName fixture <> "." <> phaseName (fixturePhase fixture))
         (map (benchFixture fixture) timedConfigs ++ statBenches)
 
--- | Absent from the default suite. An unfiltered run would time every config,
--- including 'cacheOn' typecheck, which blackholes on some fixtures.
+-- | Absent from the default suite. An unfiltered run would time every config.
 wantsEvalAB :: Maybe String -> Bool
 wantsEvalAB Nothing = False
 wantsEvalAB (Just pat) = "evalab" `isInfixOf` map toLower pat
