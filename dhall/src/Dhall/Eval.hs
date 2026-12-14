@@ -1574,16 +1574,16 @@ quoteGraph b env0 val0 = do
 
     -- Local to this quote. A shared thunk is interned once; later occurrences
     -- reuse its NodeId. The memo is local to this quote.
+    --
+    -- Only constructors that are large or commonly shared take a StableName.
+    -- Atoms, variables, and small operators are interned directly.
     go
         :: STRef s (HashMap.HashMap (QuoteKey a) DAG.NodeId)
         -> Names
         -> Val a
         -> ST s DAG.NodeId
-    -- Atoms are cheap to intern and rarely shared as thunks; skipping the
-    -- memo keeps the unique-literal path to one hash-cons lookup.
-    go ref !env !t0 = case t0 of
-        Atomic _ -> goUncached ref env t0
-        _ -> do
+    go ref !env !t0
+        | shareQuote t0 = do
             sn <- unsafeIOToST (makeStableName t0)
             nsn <- unsafeIOToST (makeStableName env)
             let key = QuoteKey sn nsn
@@ -1594,6 +1594,27 @@ quoteGraph b env0 val0 = do
                     nid <- goUncached ref env t0
                     modifySTRef' ref (HashMap.insert key nid)
                     return nid
+        | otherwise = goUncached ref env t0
+
+    shareQuote :: Val a -> Bool
+    shareQuote = \case
+        VApp _ _ -> True
+        VLam _ _ -> True
+        VHLam _ _ -> True
+        VPi _ _ -> True
+        VHPi _ _ _ -> True
+        VPiND _ _ _ -> True
+        VListLit _ _ -> True
+        VListAppend _ _ -> True
+        VRecord _ -> True
+        VRecordLit _ -> True
+        VUnion _ -> True
+        VTextLit _ -> True
+        VMerge _ _ _ -> True
+        VPrefer _ _ -> True
+        VCombine _ _ _ -> True
+        VCombineTypes _ _ -> True
+        _ -> False
 
     goUncached
         :: STRef s (HashMap.HashMap (QuoteKey a) DAG.NodeId)
