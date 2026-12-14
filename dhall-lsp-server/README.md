@@ -62,6 +62,13 @@ Each `dhall-import:` view is also written under `$XDG_CACHE_HOME/dhall-lsp/sourc
 - **Output size&nbsp;**
 `vscode-dhall-lsp-server.maxOutputSize` is the maximum rendered size of a normal form the server will show, in bytes. The default is 16384 (16KiB). It does not change ordinary evaluation outside the server.
 
+- **Common subexpression elimination&nbsp;**
+`vscode-dhall-lsp-server.cseEnabled` (default `true`) hoists duplicated structure
+in hovers and normalize-selection edits. `cseMinSize` (default `3`) is the minimum
+syntax-tree size for a duplicate to become a `let` binding. Set
+`cseBeforeNormalize` to apply CSE before β-normalization. Document formatting
+and lint commands do not use CSE.
+
 - **Remote imports&nbsp;**
 `vscode-dhall-lsp-server.noRemote`, default `false`, rejects http and https imports used as code, as Text, or as Bytes, including integrity-checked cache hits. as Location, local files, and env imports are unchanged. Diagnostics, hover, completion, and freeze-import read the setting on each request.
 

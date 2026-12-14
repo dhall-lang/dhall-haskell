@@ -341,6 +341,16 @@ reports that error.
 would exceed a size limit. The `dhall` command uses that for
 `--max-output-size`.
 
+`--cse` (and the matching REPL flags) shrink pretty-printed normal forms by
+hoisting duplicated subexpressions into `let` bindings. By default the
+interpreter β-normalizes first, then runs CSE inside each lexical scope.
+`--cse-before-normalize` reverses that order. `--cse-min-size` ignores small
+duplicates (default: three syntax nodes). This pass is independent of
+`dhall format` / `dhall lint` and of `--check` on those subcommands: format
+and lint still compare the source text, while `--cse` only affects rendered
+eval output (`dhall`, `dhall normalize`, `dhall type`, the REPL, and LSP
+hovers or normalize-selection edits).
+
 `alphaBetaNormalForIntegrityHash` produces the fully simplified form whose
 hash is the integrity hash:
 
