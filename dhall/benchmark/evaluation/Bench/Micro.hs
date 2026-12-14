@@ -7,22 +7,32 @@ module Bench.Micro
     ( benchmarks
     ) where
 
+import Control.Exception (throwIO)
 import Data.Char (toLower)
 import Data.List (isInfixOf)
 import Data.Text (Text)
 import Data.Void (Void)
+import System.FilePath ((</>))
 import Test.Tasty.Bench
 
 import Bench.Common (couldMatch, say)
 
+import qualified Data.Text.IO as Text.IO
+import qualified Dhall
 import qualified Dhall.Core as Core
+import qualified Dhall.Parser as Parser
 import qualified Dhall.Pretty as Pretty
+import qualified Lens.Micro as Lens
 
 type E = Core.Expr Void Void
 
 wantsMicro :: Maybe String -> Bool
 wantsMicro Nothing = False
 wantsMicro (Just pat) = "micro" `isInfixOf` map toLower pat
+
+wantsStats :: Maybe String -> Bool
+wantsStats Nothing = False
+wantsStats (Just pat) = "micro.stats" `isInfixOf` map toLower pat
 
 nat :: E
 nat = Core.Natural
@@ -77,6 +87,38 @@ graphNodes = Core.uniqueNodes . Core.graphMetrics . Core.fromExpr
 normalizeE :: E -> E
 normalizeE = Core.normalize
 
+-- | One-shot eval/quote split for the large list and large7. Printed during
+-- prep; the bench itself is empty so Criterion does not repeat the resolve.
+dumpPhaseStats :: IO ()
+dumpPhaseStats = do
+    say "micro.stats: slow_walk…"
+    walkText <- Text.IO.readFile "benchmark/evaluation/large6/slow/walk.dhall"
+    walk <-
+        either throwIO pure $
+            Parser.exprFromText "benchmark/evaluation/large6/slow/walk.dhall" walkText
+    report "slow_walk" walk
+
+    say "micro.stats: large7 resolve…"
+    let directory = "benchmark/evaluation/large7"
+        path = directory </> "big.dhall"
+    text <- Text.IO.readFile path
+    parsed <- either throwIO pure (Parser.exprFromText path text)
+    let settings =
+            Lens.set Dhall.sourceName path $
+                Lens.set Dhall.rootDirectory directory Dhall.defaultInputSettings
+    resolved <- Dhall.resolveWithSettings settings parsed
+    report "large7" resolved
+
+report :: Eq a => String -> Core.Expr s a -> IO ()
+report label expr = do
+    (_normal, stats) <- Core.normalizeWithStats Core.defaultEvalConfig expr
+    say $
+        label
+            <> " evalNanos="
+            <> show (Core.evalNanos stats)
+            <> " quoteNanos="
+            <> show (Core.quoteNanos stats)
+
 quoteDepth :: Int
 quoteDepth = 16
 
@@ -97,6 +139,9 @@ labels =
 
 benchmarks :: Maybe String -> IO [Benchmark]
 benchmarks mPattern
+    | wantsStats mPattern = do
+        dumpPhaseStats
+        pure [bgroup "micro" [bench "stats" (nfIO (pure ()))]]
     | not (wantsMicro mPattern) = do
         say "Skipping micro fixtures (pass a pattern containing micro)"
         pure []
