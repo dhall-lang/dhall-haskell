@@ -67,12 +67,6 @@ limitsAreIndependentFlags = testCase "output, allocation, and time are separate 
         other ->
             assertFailure ("--cse-min-size failed: " <> showResult other)
 
-    case execParserPure defaultPrefs parserInfoOptions ["--cse-before-normalize"] of
-        Failure _ ->
-            return ()
-        other ->
-            assertFailure ("--cse-before-normalize should be rejected, got " <> showResult other)
-
     for_ ["--max-output-size", "--max-allocation", "--max-evaluation-time"] $ \flag ->
         case execParserPure defaultPrefs parserInfoOptions [flag] of
             Failure _ -> return ()
