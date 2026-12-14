@@ -279,15 +279,20 @@ normalizedAt' pos ctx expr = do
 --
 --   The selection is identified by the smallest subexpression containing
 --   @pos@ whose source text equals @selected@ up to surrounding whitespace.
---   The 'Int' is the output byte budget for quoting; the returned 'Bool' is
---   'True' when the normal form was cut short.  'Nothing' when the selection
---   matches no subexpression or an enclosing binding does not typecheck.
+--   'Nothing' for the budget quotes the whole normal form.  The returned
+--   'Bool' is 'True' when quoting was cut short.  'Nothing' when the
+--   selection matches no subexpression or an enclosing binding does not
+--   typecheck.
 scopedNormalize
-    :: Int -> Position -> Text -> Expr Src Void -> Maybe (Expr Src Void, Bool)
+    :: Maybe Int -> Position -> Text -> Expr Src Void -> Maybe (Expr Src Void, Bool)
 scopedNormalize budget pos selected expr = do
     expr' <- splitMultiLetSrc expr
     (ctx, found) <- scopedAt pos selected emptyTypingContext expr'
-    return (normalizeWithContextBounded budget ctx found)
+    return $ case budget of
+        Nothing ->
+            (normalizeWithContext ctx found, False)
+        Just bytes ->
+            normalizeWithContextBounded bytes ctx found
 
 scopedAt
     :: Position

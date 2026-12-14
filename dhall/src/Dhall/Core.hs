@@ -53,9 +53,7 @@ module Dhall.Core (
     , CSEOptions (..)
     , defaultCSEOptions
     , cse
-    , csePrepare
     , prettyWithCSE
-    , cseAfterNormalization
     , freeIn
 
     -- * Pretty-printing
@@ -91,9 +89,7 @@ import Data.Text              (Text)
 import Dhall.Core.CSE
     ( CSEOptions (..)
     , cse
-    , csePrepare
     , defaultCSEOptions
-    , cseAfterNormalization
     , prettyWithCSE
     )
 import Dhall.Normalize

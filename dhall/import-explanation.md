@@ -344,16 +344,22 @@ would exceed a size limit. The `dhall` command uses that for
 `--cse` (and the same flags on `dhall repl`) rewrites text as it is printed.
 The command first builds the term it will show. `dhall`, `dhall normalize`,
 `dhall type`, and the REPL show a β-normal form. `dhall resolve` shows the
-import-resolved expression, still carrying `let`s. CSE then hoists duplicated
-subexpressions in that term into `let` bindings, one scope at a time. It does
-not β-normalize again. Normalization substitutes every `let`, so a second
-normalization would inline those bindings and restore the copies. Evaluation
-itself is unchanged: the pass runs only in the pretty-printer.
+import-resolved expression, still carrying `let`s. `dhall decode` shows the
+decoded expression. CSE then hoists duplicated subexpressions in that term
+into `let` bindings, one scope at a time. It does not β-normalize again.
+Normalization substitutes every `let`, so a second normalization would
+inline those bindings and restore the copies. Evaluation itself is
+unchanged: the pass runs only in the pretty-printer.
 
-`--cse-min-size` sets the minimum size of a duplicate (default 3), counting
-each expression node and each union alternative. `--cse-before-normalize`
-is accepted and ignored. Every print path skips CSE's own normalization
-step because the command has already produced the term to display.
+A duplicate is hoisted only when it is large enough and the `let` makes the
+printed term smaller. `--cse-min-size` sets that minimum (default 3), counting
+each expression node and each union alternative. A text or bytes literal is
+measured by its printed length instead, so a long literal is hoisted when the
+`let` is shorter than the copies. An extracted type is bound as `_T1`, `_T2`,
+and so on: unions, record types, function types, record-type combination, and
+`List`/`Optional` applied to a type. Other extracted terms are `_1`, `_2`, ….
+Each `let`, λ, Π, and `?` arm is its own scope, so a binding is not used
+outside the scope it was found in.
 
 `dhall format`, `dhall lint`, and `--check` on those commands compare source
 text and do not run CSE. The evaluation benchmarks call `normalize` and

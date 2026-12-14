@@ -554,7 +554,18 @@ configSpec =
                     ]
                 ])
       parsed `shouldBe`
-        Aeson.Success (ServerConfig (Specify ASCII) 42 False True True True)
+        Aeson.Success (def { chosenCharacterSet = Specify ASCII, maxOutputSize = 42 } :: ServerConfig)
+    it "reads CSE settings" $ do
+      let parsed =
+            Aeson.fromJSON
+              (Aeson.object
+                [ "vscode-dhall-lsp-server" Aeson..= Aeson.object
+                    [ "cseEnabled" Aeson..= False
+                    , "cseMinSize" Aeson..= (7 :: Int)
+                    ]
+                ])
+      parsed `shouldBe`
+        Aeson.Success (def { cseEnabled = False, cseMinSize = 7 } :: ServerConfig)
     it "reads noRemote" $ do
       let parsed =
             Aeson.fromJSON

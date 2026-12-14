@@ -70,6 +70,7 @@ import Language.LSP.Protocol.Message
 import Language.LSP.Protocol.Types hiding (Range (..))
 import Language.LSP.Server (Handlers)
 
+import Dhall.LSP.Backend.Formatting (cseOptionsFromServerConfig)
 import Dhall.LSP.Backend.Dhall
     ( FileIdentifier
     , emptyCache
@@ -363,8 +364,15 @@ openFrom parentPath parentId imp path bodies =
                     case decoded of
                         Nothing ->
                             return Nothing
-                        Just expr ->
-                            showImported parentPath parentId imp (renderDecoded expr) path bodies
+                        Just expr -> do
+                            cfg <- liftLSP LSP.getConfig
+                            showImported
+                                parentPath
+                                parentId
+                                imp
+                                (renderDecoded (cseOptionsFromServerConfig cfg) expr)
+                                path
+                                bodies
                 _ ->
                     return Nothing
         Just bodyText ->
@@ -501,9 +509,10 @@ publishImport parentPath parentId imp bodyText src = do
             return ()
     return (locationOf (J.Uri ("dhall-import:///" <> Text.pack mirrorName)) src)
 
-renderDecoded :: Core.Expr Void Void -> Text
-renderDecoded expr =
-    let noted = Core.renote expr :: Expr Src Void
+renderDecoded :: Maybe Core.CSEOptions -> Core.Expr Void Void -> Text
+renderDecoded cseOpts expr =
+    let noted =
+            Core.prettyWithCSE cseOpts (Core.renote expr :: Expr Src Void)
         doc = Pretty.prettyCharacterSet Pretty.Unicode noted
     in case Bounded.prettyBounded defaultOutputBytes doc of
         Bounded.Complete rendered ->
@@ -1212,7 +1221,8 @@ codeActionHandler _evalSettings =
                 selected = request ^. params . range
                 onlyKinds = request ^. params . context . only
             txt <- readUri docUri
-            ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
+            cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
+            let cseOpts = cseOptionsFromServerConfig cfg
             errorsRef <- use errors
             errorMap <- liftIO (readIORef errorsRef)
             -- Explain is offered for the client-reported diagnostic under the
@@ -1228,7 +1238,7 @@ codeActionHandler _evalSettings =
                     [ diagnosis_
                     | Just docErrors <- [Map.lookup docUri errorMap]
                     , err <- errParse docErrors ++ errTypes docErrors
-                    , Just diagnosis_ <- [explain maxOutputSize err]
+                    , Just diagnosis_ <- [explain cseOpts maxOutputSize err]
                     ]
                 explainTarget =
                     case contextExplainable of

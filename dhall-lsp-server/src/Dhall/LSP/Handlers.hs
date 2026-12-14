@@ -255,8 +255,10 @@ loadFile settings uri_ = do
   logWithSettings settings' Dhall.LogImport ("Resolving imports for " <> getUri uri_)
   loaded <- liftIO $ loadCollected settings' remoteImportMode fileIdentifier expr cache negative
   (cache', expr', errs) <- case loaded of
-    Left err ->
-      throwE (Error, Text.intercalate "\n" [ msg | Diagnosis _ _ msg <- diagnose err ])
+    Left err -> do
+      cfg <- liftLSP LSP.getConfig
+      let cseOpts = cseOptionsFromServerConfig cfg
+      throwE (Error, Text.intercalate "\n" [ msg | Diagnosis _ _ msg <- diagnose cseOpts err ])
     Right (cache', expr', errs, _) ->
       return (cache', expr', errs)
   -- Update cache. Don't cache current expression because it might not have been
@@ -375,7 +377,7 @@ typeToHover maxOutputSize cseOpts mSrc typ = Hover{ _contents, _range }
   where
     _range = fmap (rangeToJSON . rangeFromDhall) mSrc
     displayed =
-        Core.prettyWithCSE (Core.cseAfterNormalization cseOpts) typ
+        Core.prettyWithCSE cseOpts typ
     rendered =
         case Bounded.prettyBounded
                 maxOutputSize
@@ -613,7 +615,7 @@ documentLinkParseError uri_ err =
         <> ": "
         <> message
   where
-    firstDiagnosis = listToMaybe (diagnose err)
+    firstDiagnosis = listToMaybe (diagnose Nothing err)
     location = case firstDiagnosis of
         Just (Diagnosis _ (Just (Range (line_, col) _)) _) ->
             " at line " <> Text.pack (show (line_ + 1)) <> ", column " <> Text.pack (show (col + 1))
@@ -898,7 +900,7 @@ survivingErrors txt previous parseStart =
 -- | The range of the first diagnosis of an error, if it has one.
 errorRange :: DhallError -> Maybe Range
 errorRange err =
-    case diagnose err of
+    case diagnose Nothing err of
         Diagnosis _ range_ _ : _ -> range_
         [] -> Nothing
 
@@ -915,7 +917,7 @@ diagnoseDocument settings _uri txt = do
   (parseErrors, importErrors, typeErrors, semanticText) <- case parse txt of
       Left err -> do
           let parseStart =
-                  case [ left | Diagnosis _ (Just (Range left _)) _ <- diagnose err ] of
+                  case [ left | Diagnosis _ (Just (Range left _)) _ <- diagnose Nothing err ] of
                       [] -> (0, 0)
                       starts -> minimum starts
               (keptImports, keptTypes) =
@@ -1026,11 +1028,13 @@ diagnoseDocument settings _uri txt = do
           then Map.delete _uri errorMap
           else Map.insert _uri (DocErrors parseErrors importErrors typeErrors semanticText) errorMap
 
-  let _version = Nothing
-  let _diagnostics =
-              concatMap (map diagnosisToDiagnostic . diagnose) parseErrors
+  cfg <- liftLSP LSP.getConfig
+  let cseOpts = cseOptionsFromServerConfig cfg
+      _version = Nothing
+      _diagnostics =
+              concatMap (map diagnosisToDiagnostic . diagnose cseOpts) parseErrors
               ++ map (collectedDiagnostic _uri) importErrors
-              ++ concatMap (map diagnosisToDiagnostic . diagnose) typeErrors
+              ++ concatMap (map diagnosisToDiagnostic . diagnose cseOpts) typeErrors
               ++ map suggestionToDiagnostic suggestions
 
 
@@ -1050,7 +1054,7 @@ documentFormattingHandler =
         ServerConfig{..} <- liftLSP LSP.getConfig
 
         let numLines = fromIntegral (Text.length txt)
-        let _newText= formatExprWithHeader chosenCharacterSet Nothing expr header
+        let _newText= formatExprWithHeader chosenCharacterSet expr header
         let _range = LSP.Types.Range (Position 0 0) (Position numLines 0)
 
         respond (Right (InL [TextEdit{..}]))
@@ -1116,7 +1120,7 @@ executeLintAndFormat request respond = do
 
   let numLines = fromIntegral (Text.length txt)
 
-  let _newText = formatExprWithHeader chosenCharacterSet Nothing (lint expr) header
+  let _newText = formatExprWithHeader chosenCharacterSet (lint expr) header
 
   let _range = LSP.Types.Range (Position 0 0) (Position numLines 0)
 
@@ -1171,7 +1175,7 @@ executeAnnotateLet settings request = do
               prevCtxs
               expr
 
-  cfg@ServerConfig { chosenCharacterSet } <- liftLSP LSP.getConfig
+  ServerConfig { chosenCharacterSet } <- liftLSP LSP.getConfig
 
   (Src (SourcePos _ x1 y1) (SourcePos _ x2 y2) _, annotExpr)
     <- case annotateLetExpr (line_, col_) ctx expr of
@@ -1187,7 +1191,7 @@ executeAnnotateLet settings request = do
   -- one trailing space keeps both sides spaced: @let a : Natural = 2@.
   let _newText =
           ": "
-              <> formatExpr chosenCharacterSet Nothing annotExpr
+              <> formatExpr chosenCharacterSet annotExpr
               <> " "
 
   let _edit = WorkspaceEdit
@@ -1547,13 +1551,16 @@ completionHandler settings =
             else return []
     let completions = dotted ++ typed
 
+    cfg <- liftLSP LSP.getConfig
+    let cseOpts = cseOptionsFromServerConfig cfg
+
     let toCompletionItem (Completion {..}) = CompletionItem {..}
          where
           _label = completeText
           _labelDetails = Nothing
           _kind = Nothing
           _tags = mempty
-          _detail = fmap pretty completeType
+          _detail = fmap (pretty . Core.prettyWithCSE cseOpts) completeType
           _documentation = Nothing
           _deprecated = Nothing
           _preselect = Nothing
@@ -1603,7 +1610,8 @@ executeExplain request respond = do
                     throwE (Error, "Failed to execute command; failed to parse arguments.")
         _ ->
             throwE (Error, "Failed to execute command; arguments missing.")
-    ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
+    cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
+    let cseOpts = cseOptionsFromServerConfig cfg
     errorsRef <- use errors
     errorMap <- liftIO (IORef.readIORef errorsRef)
     explanations <- case Map.lookup uri_ errorMap of
@@ -1613,7 +1621,7 @@ executeExplain request respond = do
             return
                 [ diagnosis_
                 | err <- errParse docErrors ++ errTypes docErrors
-                , Just diagnosis_ <- [explain maxOutputSize err]
+                , Just diagnosis_ <- [explain cseOpts maxOutputSize err]
                 ]
     let overlaps wanted (Diagnosis _ (Just range_) _) =
             rangesOverlap (rangeFromJSON wanted) range_
@@ -1682,6 +1690,13 @@ executeNormalize settings request respond = do
         -- optional: 256MiB of allocation and 30 seconds.
         allocationBytes = 256 * 1024 * 1024 :: Int64
         timeoutMicros = 30 * 1000 * 1000
+        -- CSE shrinks the text after quoting, so the quote budget would
+        -- refuse a normal form that the final document still fits.
+        quoteBudget = case cseOpts of
+            Just _ ->
+                Nothing
+            Nothing ->
+                Just bytes
     settings' <- settingsWithLogging settings
     -- Normalizing with the enclosing let bindings uses the current
     -- buffer even when the file does not type-check as a whole.
@@ -1694,32 +1709,48 @@ executeNormalize settings request respond = do
                      let LSP.Types.Range (Position line_ col) _ = range_
                      return
                          (scopedNormalize
-                             bytes
+                             quoteBudget
                              (fromIntegral line_, fromIntegral col)
                              selected
                              typed))
         (\_ -> return Nothing)
     logWithSettings settings' Dhall.LogNF ("Normalizing selection in " <> getUri uri_)
+    let rendered nf cut
+            | cut =
+                Nothing
+            | otherwise =
+                let charSet =
+                        Pretty.chooseCharsetOrUseDefault
+                            (Pretty.detectCharacterSet nf)
+                            chosenCharacterSet
+                    doc =
+                        Pretty.prettyCharacterSet
+                            charSet
+                            (Core.prettyWithCSE cseOpts nf)
+                in case Bounded.prettyBounded bytes doc of
+                    Bounded.Truncated _ ->
+                        Nothing
+                    Bounded.Complete text ->
+                        Just text
     outcome <- liftIO $ case scoped of
         Just (scopedNF, cut) ->
             Bounded.runLimited
                 (Just allocationBytes)
                 (Just timeoutMicros)
-                (evaluate (force (fmap absurd scopedNF, cut)))
+                (evaluate (force (rendered scopedNF cut)))
         Nothing ->
-            Bounded.normalizeLimited
+            Bounded.runLimited
                 (Just allocationBytes)
                 (Just timeoutMicros)
-                (Just bytes)
-                expr
+                (do (nf, cut) <- Bounded.normalizeCapped quoteBudget expr
+                    evaluate (force (rendered nf cut)))
     case outcome of
         Left _ ->
             throwE (Warning, "Evaluation limit exceeded; the edit was refused.")
-        Right (_, True) ->
+        Right Nothing ->
             throwE (Warning, "Normal form exceeded maxOutputSize; the edit was refused.")
-        Right (nf, False) -> do
-            let _newText = formatExpr chosenCharacterSet cseOpts nf
-                _range = range_
+        Right (Just _newText) -> do
+            let _range = range_
                 _edit = WorkspaceEdit
                     { _changes = Just (Map.singleton uri_ [TextEdit { _range, _newText }])
                     , _documentChanges = Nothing
@@ -1754,14 +1785,15 @@ executeShowOriginal settings request respond = do
         imp@(Import (ImportHashed (Just hash) _) _) : _ -> return (imp, hash)
         _ -> throwE (Info, "This file has no hashed import.")
     decoded <- liftIO (Import.decodeSemanticCache hash)
-    ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
-    let decodedText = case decoded of
+    cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
+    let cseOpts = cseOptionsFromServerConfig cfg
+        decodedText = case decoded of
             Nothing ->
                 "-- semantic cache has no entry for this hash\n"
             Just expr ->
                 case Bounded.prettyBounded
                         maxOutputSize
-                        (Pretty.prettyCharacterSet Pretty.Unicode (Core.renote expr :: Expr Src Void)) of
+                        (Pretty.prettyCharacterSet Pretty.Unicode (Core.prettyWithCSE cseOpts (Core.renote expr :: Expr Src Void))) of
                     Bounded.Complete text -> text
                     Bounded.Truncated text -> text
     negative <- use negativeImports
@@ -1826,7 +1858,7 @@ clip rowText from to =
 
 parseErrorText :: DhallError -> Text
 parseErrorText err =
-    Text.intercalate "\n" [ message | Diagnosis { diagnosis = message } <- diagnose err ]
+    Text.intercalate "\n" [ message | Diagnosis { diagnosis = message } <- diagnose Nothing err ]
 
 didOpenTextDocumentNotificationHandler :: EvaluateSettings -> Handlers HandlerM
 didOpenTextDocumentNotificationHandler settings =

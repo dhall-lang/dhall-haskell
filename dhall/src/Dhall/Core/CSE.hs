@@ -1,673 +1,904 @@
-{-# LANGUAGE LambdaCase        #-}
-{-# LANGUAGE NamedFieldPuns    #-}
+{-# LANGUAGE BlockArguments #-}
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
--- | Common subexpression elimination for Dhall 'Expr's.
+-- | Print-time common-subexpression elimination.
 --
---   @dhall --cse@, the REPL, and the language server apply this while
---   printing a term the command has already produced.  That pass does not
---   β-normalize again: normalization would substitute the new @let@s.
-
+-- CSE rewrites a term the pretty-printer is about to show.  It does not
+-- β-normalize, and it does not rename binders: two functions are shared only
+-- when they are already written the same way.
+--
+-- Each @let@, λ, Π, and @?@ arm is its own scope.  A binding introduced for
+-- one scope is not referenced from another, so a generated name cannot
+-- capture a variable inside a nested function, and an import stays inside
+-- its fallback.
 module Dhall.Core.CSE
     ( CSEOptions (..)
     , defaultCSEOptions
     , cse
-    , csePrepare
     , prettyWithCSE
-    , cseAfterNormalization
     ) where
 
-import Data.Map.Strict (Map)
-import Data.HashSet    (HashSet)
-import Data.Monoid     (Sum (..))
-import Data.Text       (Text)
-import Data.Void       (Void)
-import Dhall.Normalize (normalize)
+import Control.Monad                    (foldM)
+import Control.Monad.Trans.State.Strict (State, evalState, get, modify')
+import Data.ByteString                  (ByteString)
+import Data.Foldable                    (foldl', toList)
+import Data.HashMap.Strict              (HashMap)
+import Data.Hashable                    (Hashable (hashWithSalt))
+import Data.IntMap.Strict               (IntMap)
+import Data.List                        (find, sortBy)
+import Data.List.NonEmpty               (NonEmpty)
+import Data.Text                        (Text)
+import Data.Void                        (Void)
+import Data.Word                        (Word8)
+import Numeric.Natural                  (Natural)
+import Dhall.Map                        (Map)
+import Dhall.Pretty.Internal            (ChooseCharacterSet (..))
 import Dhall.Syntax
-    ( Binding (..)
-    , Chunks (..)
-    , Expr (..)
-    , FunctionBinding (..)
-    , Var (..)
-    , bindingExprs
-    , chunkExprs
-    , functionBindingExprs
-    , makeBinding
-    , recordFieldExprs
-    , reservedIdentifiers
-    , subExpressions
-    )
+import Prelude
 
-import qualified Data.List       as List
-import qualified Data.Map.Strict as Map
-import qualified Dhall.Map       as DhallMap
-import qualified Data.Ord        as Ord
-import qualified Data.HashSet    as HashSet
-import qualified Data.Text       as Text
-import qualified Dhall.Syntax.Operations as Syntax
-import qualified Lens.Micro      as Lens
+import qualified Data.ByteString     as ByteString
+import qualified Data.HashMap.Strict as HashMap
+import qualified Data.HashSet        as HashSet
+import qualified Data.IntMap.Strict  as IntMap
+import qualified Data.Sequence       as Seq
+import qualified Data.Text           as Text
+import qualified Dhall.Map           as Map
+import qualified Lens.Micro          as Lens
 
--- | Options controlling common subexpression elimination.
-data CSEOptions = CSEOptions
-    { -- | Minimum size of a candidate, counting each expression node
-      --   and each union alternative.  Defaults to @3@.
-      cseMinNodes :: !Int
-      -- | When 'csePrepare' is called directly, run β-normalization before
-      --   eliminating duplicates.  Command-line, REPL, and LSP printing force
-      --   this to 'False': they CSE the term already produced for display and
-      --   do not normalize again.
-    , cseNormalizeFirst :: !Bool
+-- | How large a duplicate must be before it can become a @let@.
+newtype CSEOptions = CSEOptions
+    { cseMinNodes :: Int
+      -- ^ Count of expression nodes.  Each union alternative counts as one
+      -- extra node, so @\< A | B | C \>@ is larger than a single constructor.
+      -- A text or bytes literal is measured by its printed length instead,
+      -- so a long literal can still be hoisted.
     }
     deriving (Eq, Show)
 
+-- | Hoist a duplicate of at least three nodes when the printed term shrinks.
 defaultCSEOptions :: CSEOptions
-defaultCSEOptions =
-    CSEOptions
-        { cseMinNodes = 3
-        , cseNormalizeFirst = True
+defaultCSEOptions = CSEOptions { cseMinNodes = 3 }
+
+-- | Hoist duplicated subexpressions into @let@ bindings.
+--
+-- An extracted type is named @_T1@, @_T2@, and so on: unions, record
+-- types, function types, record-type combination, and @List@/@Optional@
+-- applied to a type.  Record literals and other terms are @_1@, @_2@, ….
+-- A name that already occurs anywhere in the expression is left alone,
+-- including a name that occurs only under a nested binder.
+cse :: Eq a => CSEOptions -> Expr Void a -> Expr Void a
+cse opts expression =
+    evalState go (collectNames expression `HashSet.union` reservedIdentifiers)
+  where
+    go = do
+        (table, root) <- index opts emptyTable expression
+        eliminate opts table root
+
+-- | CSE a denoted term and restore the annotations the printer expects.
+--
+-- 'Nothing' returns the expression unchanged.  This does not normalize:
+-- a caller that wants a normal form normalizes first.
+prettyWithCSE :: Eq a => Maybe CSEOptions -> Expr s a -> Expr s a
+prettyWithCSE Nothing expr =
+    expr
+prettyWithCSE (Just opts) expr =
+    renote (cse opts (denote expr))
+
+data Atom
+    = AText !Text
+    | AInt !Integer
+    | ANat !Natural
+    | ABool !Bool
+    | ADouble !Double
+    | ABytes !ByteString
+    deriving (Eq)
+
+instance Hashable Atom where
+    hashWithSalt salt atom =
+        case atom of
+            AText text ->
+                hashWithSalt (hashWithSalt salt (0 :: Int)) text
+            AInt integer ->
+                hashWithSalt (hashWithSalt salt (1 :: Int)) integer
+            ANat natural ->
+                hashWithSalt (hashWithSalt salt (2 :: Int)) (toInteger natural)
+            ABool bool ->
+                hashWithSalt (hashWithSalt salt (3 :: Int)) bool
+            ADouble double ->
+                hashWithSalt (hashWithSalt salt (4 :: Int)) double
+            ABytes bytes ->
+                hashWithSalt (hashWithSalt salt (5 :: Int)) bytes
+
+-- | Identity of one node in a scope: constructor, child identities, payload.
+data Shape = Shape !Word8 ![Int] ![Atom]
+    deriving (Eq)
+
+instance Hashable Shape where
+    hashWithSalt salt (Shape tag kids atoms) =
+        hashWithSalt (hashWithSalt (hashWithSalt salt tag) kids) atoms
+
+data Node a = Node
+    { nodeKids :: ![Int]
+    , nodeBytes :: !Int
+    , nodeNodes :: !Int
+    , nodeType :: !Bool
+    , nodeLiteral :: !Bool
+    , nodeShareable :: !Bool
+    , nodeCount :: !Int
+    , nodeBuild :: [Expr Void a] -> Expr Void a
+    }
+
+data Table a = Table
+    { byShape :: !(HashMap Shape Int)
+    , bySeal :: !(HashMap Int [(Expr Void a, Int)])
+    , byId :: !(IntMap (Node a))
+    , nextId :: !Int
+    }
+
+emptyTable :: Table a
+emptyTable = Table HashMap.empty HashMap.empty IntMap.empty 0
+
+type M = State (HashSet.HashSet Text)
+
+index :: Eq a => CSEOptions -> Table a -> Expr Void a -> M (Table a, Int)
+index opts table (Note _ expr) =
+    index opts table expr
+index opts table (Lam charset functionBinding body) = do
+    (table1, typeId) <- index opts table (functionBindingAnnotation functionBinding)
+    body' <- nested opts body
+    (table2, bodyId) <- pure (seal table1 body')
+    node table2 1 [] [typeId, bodyId] 1 1 True False \kids ->
+        case kids of
+            [typeExpr, bodyExpr] ->
+                Lam charset functionBinding { functionBindingAnnotation = typeExpr } bodyExpr
+            _ ->
+                error "Dhall.Core.CSE.index: lambda shape did not match"
+index opts table (Pi charset name type_ body) = do
+    (table1, typeId) <- index opts table type_
+    body' <- nested opts body
+    (table2, bodyId) <- pure (seal table1 body')
+    node table2 2 [AText name, charsetAtom charset] [typeId, bodyId] 1 1 True True \kids ->
+        case kids of
+            [typeExpr, bodyExpr] ->
+                Pi charset name typeExpr bodyExpr
+            _ ->
+                error "Dhall.Core.CSE.index: function type shape did not match"
+index opts table (Let binding body) = do
+    (table1, annotationIds) <-
+        case annotation binding of
+            Nothing ->
+                pure (table, [])
+            Just (_, annotationExpr) -> do
+                (table', annotationId) <- index opts table annotationExpr
+                pure (table', [annotationId])
+    (table2, valueId) <- index opts table1 (value binding)
+    body' <- nested opts body
+    (table3, bodyId) <- pure (seal table2 body')
+    node table3 3 [AText (variable binding)] (annotationIds ++ [valueId, bodyId]) 4 1 True False
+        \kids -> rebuildLet binding annotationIds kids
+index opts table (ImportAlt left right) = do
+    left' <- nested opts left
+    right' <- nested opts right
+    pure (seal table (ImportAlt left' right'))
+index _ table (Const constant) =
+    pure (frozen table 4 [AText (Text.pack (show constant))] 1 1 False False (Const constant))
+index _ table (Var var@(V name index_)) =
+    pure (frozen table 5 [AText name, AInt (fromIntegral index_)] (Text.length name) 1 False False (Var var))
+index opts table (App function argument) =
+    binary opts table 6 [] function argument 1 True (typeConstructor function) App
+index opts table (Annot expression type_) =
+    binary opts table 7 [] expression type_ 3 True False Annot
+index _ table Bool =
+    pure (frozen table 8 [] 4 1 False False Bool)
+index _ table (BoolLit bool) =
+    pure (frozen table 9 [ABool bool] (if bool then 4 else 5) 1 False False (BoolLit bool))
+index opts table (BoolAnd left right) =
+    binary opts table 10 [] left right 3 True False BoolAnd
+index opts table (BoolOr left right) =
+    binary opts table 11 [] left right 3 True False BoolOr
+index opts table (BoolEQ left right) =
+    binary opts table 12 [] left right 3 True False BoolEQ
+index opts table (BoolNE left right) =
+    binary opts table 13 [] left right 3 True False BoolNE
+index opts table (BoolIf condition left right) =
+    ternary opts table 14 [] condition left right 3 True False BoolIf
+index _ table Bytes =
+    pure (frozen table 15 [] 5 1 False False Bytes)
+index _ table (BytesLit bytes) =
+    -- @0x"…"@ prints two hex digits per byte, plus the @0x""@ wrapper.
+    let printed = 4 + 2 * ByteString.length bytes
+        (table1, identifier) =
+            frozen table 16 [ABytes bytes] printed 1 (not (ByteString.null bytes)) False (BytesLit bytes)
+    in pure (markLiteral table1 identifier, identifier)
+index _ table Natural =
+    pure (frozen table 17 [] 7 1 False False Natural)
+index _ table (NaturalLit natural) =
+    pure (frozen table 18 [ANat natural] (digits (toInteger natural)) 1 False False (NaturalLit natural))
+index _ table NaturalFold =
+    pure (builtin table 19 "Natural/fold" NaturalFold)
+index _ table NaturalBuild =
+    pure (builtin table 20 "Natural/build" NaturalBuild)
+index _ table NaturalIsZero =
+    pure (builtin table 21 "Natural/isZero" NaturalIsZero)
+index _ table NaturalEven =
+    pure (builtin table 22 "Natural/even" NaturalEven)
+index _ table NaturalOdd =
+    pure (builtin table 23 "Natural/odd" NaturalOdd)
+index _ table NaturalToInteger =
+    pure (builtin table 24 "Natural/toInteger" NaturalToInteger)
+index _ table NaturalShow =
+    pure (builtin table 25 "Natural/show" NaturalShow)
+index _ table NaturalSubtract =
+    pure (builtin table 26 "Natural/subtract" NaturalSubtract)
+index opts table (NaturalPlus left right) =
+    binary opts table 27 [] left right 3 True False NaturalPlus
+index opts table (NaturalTimes left right) =
+    binary opts table 28 [] left right 3 True False NaturalTimes
+index _ table Integer =
+    pure (frozen table 29 [] 7 1 False False Integer)
+index _ table (IntegerLit integer) =
+    pure (frozen table 30 [AInt integer] (digits integer + if integer < 0 then 1 else 0) 1 False False (IntegerLit integer))
+index _ table IntegerClamp =
+    pure (builtin table 31 "Integer/clamp" IntegerClamp)
+index _ table IntegerNegate =
+    pure (builtin table 32 "Integer/negate" IntegerNegate)
+index _ table IntegerShow =
+    pure (builtin table 33 "Integer/show" IntegerShow)
+index _ table IntegerToDouble =
+    pure (builtin table 34 "Integer/toDouble" IntegerToDouble)
+index _ table Double =
+    pure (frozen table 35 [] 6 1 False False Double)
+index _ table (DoubleLit (DhallDouble double)) =
+    pure (frozen table 36 [ADouble double] 4 1 False False (DoubleLit (DhallDouble double)))
+index _ table DoubleShow =
+    pure (builtin table 37 "Double/show" DoubleShow)
+index _ table Text =
+    pure (frozen table 38 [] 4 1 False False Text)
+index opts table (TextLit (Chunks chunks suffix)) = do
+    (table1, ids) <- indexMany opts table (map snd chunks)
+    let texts = map fst chunks
+        ownBytes = sum (map Text.length texts) + Text.length suffix + 2
+    (table2, identifier) <-
+        node table1 39 (map AText (texts ++ [suffix])) ids ownBytes 1 (ownBytes >= 8) False \kids ->
+            TextLit (Chunks (zip texts kids) suffix)
+    pure (markLiteral table2 identifier, identifier)
+index opts table (TextAppend left right) =
+    binary opts table 40 [] left right 3 True False TextAppend
+index _ table TextReplace =
+    pure (builtin table 41 "Text/replace" TextReplace)
+index _ table TextShow =
+    pure (builtin table 42 "Text/show" TextShow)
+index _ table Date =
+    pure (frozen table 43 [] 4 1 False False Date)
+index _ table (DateLiteral day) =
+    pure (frozen table 44 [AText (Text.pack (show day))] 10 1 False False (DateLiteral day))
+index _ table DateShow =
+    pure (builtin table 45 "Date/show" DateShow)
+index _ table Time =
+    pure (frozen table 46 [] 4 1 False False Time)
+index _ table (TimeLiteral hour minute second fraction precision) =
+    pure
+        (frozen table 47
+            [ AInt (fromIntegral hour)
+            , AInt (fromIntegral minute)
+            , AInt (fromIntegral second)
+            , AInt fraction
+            , AInt (fromIntegral precision)
+            ]
+            8
+            1
+            False
+            False
+            (TimeLiteral hour minute second fraction precision))
+index _ table TimeShow =
+    pure (builtin table 48 "Time/show" TimeShow)
+index _ table TimeZone =
+    pure (frozen table 49 [] 8 1 False False TimeZone)
+index _ table (TimeZoneLiteral zone) =
+    pure (frozen table 50 [AText (Text.pack (show zone))] 6 1 False False (TimeZoneLiteral zone))
+index _ table TimeZoneShow =
+    pure (builtin table 51 "TimeZone/show" TimeZoneShow)
+index _ table List =
+    pure (frozen table 52 [] 4 1 False False List)
+index opts table (ListLit elementType elements) = do
+    (table1, typeIds) <-
+        case elementType of
+            Nothing ->
+                pure (table, [])
+            Just type_ ->
+                fmap (\(table', typeId) -> (table', [typeId])) (index opts table type_)
+    (table2, elementIds) <- indexMany opts table1 (toList elements)
+    node table2 53 [] (typeIds ++ elementIds) (2 + 2 * max 0 (Seq.length elements - 1)) 1 True False \kids ->
+        case elementType of
+            Nothing ->
+                ListLit Nothing (Seq.fromList kids)
+            Just _ ->
+                case kids of
+                    typeExpr : elementExprs ->
+                        ListLit (Just typeExpr) (Seq.fromList elementExprs)
+                    [] ->
+                        error "Dhall.Core.CSE.index: list type disappeared"
+index opts table (ListAppend left right) =
+    binary opts table 54 [] left right 3 True False ListAppend
+index _ table ListBuild =
+    pure (builtin table 55 "List/build" ListBuild)
+index _ table ListFold =
+    pure (builtin table 56 "List/fold" ListFold)
+index _ table ListLength =
+    pure (builtin table 57 "List/length" ListLength)
+index _ table ListHead =
+    pure (builtin table 58 "List/head" ListHead)
+index _ table ListLast =
+    pure (builtin table 59 "List/last" ListLast)
+index _ table ListIndexed =
+    pure (builtin table 60 "List/indexed" ListIndexed)
+index _ table ListReverse =
+    pure (builtin table 61 "List/reverse" ListReverse)
+index _ table Optional =
+    pure (frozen table 62 [] 8 1 False False Optional)
+index opts table (Some expr) =
+    unary opts table 63 [] expr 1 True False Some
+index _ table None =
+    pure (frozen table 64 [] 4 1 False False None)
+index opts table (Record fields) =
+    indexFields opts table 65 True Record fields
+index opts table (RecordLit fields) =
+    indexFields opts table 66 False RecordLit fields
+index opts table (Union alternatives) = do
+    let pairs = Map.toList alternatives
+        payloads = [ expr | (_, Just expr) <- pairs ]
+        alternativeCount = length pairs
+        ownBytes =
+            2
+                + sum (map (Text.length . fst) pairs)
+                + 3 * max 0 (alternativeCount - 1)
+                + 3 * length payloads
+    (table1, ids) <- indexMany opts table payloads
+    node table1 67 (map (AText . fst) pairs) ids ownBytes (1 + alternativeCount) True True \kids ->
+        Union (Map.fromList (fillUnion pairs kids))
+index opts table (Combine charset label left right) =
+    binary opts table 68 [charsetAtom charset, maybe (AText "") AText label] left right (combineBytes label) True False
+        (\l r -> Combine charset label l r)
+index opts table (CombineTypes charset left right) =
+    binary opts table 69 [charsetAtom charset] left right 3 True True (CombineTypes charset)
+index opts table (Prefer charset annotation left right) =
+    binary opts table 70 [charsetAtom charset, preferAtom annotation] left right 3 True False
+        (Prefer charset annotation)
+index opts table (RecordCompletion left right) =
+    binary opts table 71 [] left right 2 True False RecordCompletion
+index opts table (Merge handler record type_) =
+    case type_ of
+        Nothing ->
+            binary opts table 72 [] handler record 6 True False (\handler' record' -> Merge handler' record' Nothing)
+        Just typeExpr ->
+            ternary opts table 72 [] handler record typeExpr 6 True False
+                (\handler' record' type' -> Merge handler' record' (Just type'))
+index opts table (ToMap record type_) =
+    case type_ of
+        Nothing ->
+            unary opts table 73 [] record 6 True False (\record' -> ToMap record' Nothing)
+        Just typeExpr ->
+            binary opts table 73 [] record typeExpr 6 True False (\record' type' -> ToMap record' (Just type'))
+index opts table (ShowConstructor expr) =
+    unary opts table 74 [] expr (Text.length "showConstructor ") True False ShowConstructor
+index opts table (Field record selection) =
+    unary opts table 75 [AText (fieldSelectionLabel selection)] record
+        (1 + Text.length (fieldSelectionLabel selection)) True False
+        (\record' -> Field record' selection)
+index opts table (Project record (Left labels)) =
+    unary opts table 76 (map AText labels) record
+        (3 + sum (map Text.length labels)) True False
+        (\record' -> Project record' (Left labels))
+index opts table (Project record (Right type_)) =
+    binary opts table 77 [] record type_ 3 True False (\record' type' -> Project record' (Right type'))
+index opts table (Assert expr) =
+    unary opts table 78 [] expr (Text.length "assert : ") True False Assert
+index opts table (Equivalent charset left right) =
+    binary opts table 79 [charsetAtom charset] left right 3 True False (Equivalent charset)
+index opts table (With record components update) =
+    binary opts table 80 (map componentAtom (toList components)) record update
+        (Text.length " with " + componentBytes components) True False
+        (\record' update' -> With record' components update')
+index _ table (Embed embedded) =
+    pure (seal table (Embed embedded))
+
+nested :: Eq a => CSEOptions -> Expr Void a -> M (Expr Void a)
+nested opts expr = do
+    (table, root) <- index opts emptyTable expr
+    eliminate opts table root
+
+node
+    :: Table a
+    -> Word8
+    -> [Atom]
+    -> [Int]
+    -> Int
+    -> Int
+    -> Bool
+    -> Bool
+    -> ([Expr Void a] -> Expr Void a)
+    -> M (Table a, Int)
+node table tag atoms kids ownBytes ownNodes shareable union build =
+    pure
+        (let kidBytes = sum [ nodeBytes (byId table IntMap.! kid) | kid <- kids ]
+             kidNodes = sum [ nodeNodes (byId table IntMap.! kid) | kid <- kids ]
+         in stored table tag atoms kids (max 1 (ownBytes + kidBytes)) (ownNodes + kidNodes) shareable union build)
+
+unary
+    :: Eq a
+    => CSEOptions
+    -> Table a
+    -> Word8
+    -> [Atom]
+    -> Expr Void a
+    -> Int
+    -> Bool
+    -> Bool
+    -> (Expr Void a -> Expr Void a)
+    -> M (Table a, Int)
+unary opts table tag atoms expr ownBytes shareable union build = do
+    (table1, kid) <- index opts table expr
+    node table1 tag atoms [kid] ownBytes 1 shareable union \kids ->
+        case kids of
+            [built] ->
+                build built
+            _ ->
+                error "Dhall.Core.CSE.unary: child count did not match"
+
+binary
+    :: Eq a
+    => CSEOptions
+    -> Table a
+    -> Word8
+    -> [Atom]
+    -> Expr Void a
+    -> Expr Void a
+    -> Int
+    -> Bool
+    -> Bool
+    -> (Expr Void a -> Expr Void a -> Expr Void a)
+    -> M (Table a, Int)
+binary opts table tag atoms left right ownBytes shareable union build = do
+    (table1, leftId) <- index opts table left
+    (table2, rightId) <- index opts table1 right
+    node table2 tag atoms [leftId, rightId] ownBytes 1 shareable union \kids ->
+        case kids of
+            [left', right'] ->
+                build left' right'
+            _ ->
+                error "Dhall.Core.CSE.binary: child count did not match"
+
+ternary
+    :: Eq a
+    => CSEOptions
+    -> Table a
+    -> Word8
+    -> [Atom]
+    -> Expr Void a
+    -> Expr Void a
+    -> Expr Void a
+    -> Int
+    -> Bool
+    -> Bool
+    -> (Expr Void a -> Expr Void a -> Expr Void a -> Expr Void a)
+    -> M (Table a, Int)
+ternary opts table tag atoms first second third ownBytes shareable union build = do
+    (table1, firstId) <- index opts table first
+    (table2, secondId) <- index opts table1 second
+    (table3, thirdId) <- index opts table2 third
+    node table3 tag atoms [firstId, secondId, thirdId] ownBytes 1 shareable union \kids ->
+        case kids of
+            [first', second', third'] ->
+                build first' second' third'
+            _ ->
+                error "Dhall.Core.CSE.ternary: child count did not match"
+
+indexMany :: Eq a => CSEOptions -> Table a -> [Expr Void a] -> M (Table a, [Int])
+indexMany _ table [] =
+    pure (table, [])
+indexMany opts table (expr : exprs) = do
+    (table1, identifier) <- index opts table expr
+    (table2, identifiers) <- indexMany opts table1 exprs
+    pure (table2, identifier : identifiers)
+
+indexFields
+    :: Eq a
+    => CSEOptions
+    -> Table a
+    -> Word8
+    -> Bool
+    -> (Map Text (RecordField Void a) -> Expr Void a)
+    -> Map Text (RecordField Void a)
+    -> M (Table a, Int)
+indexFields opts table tag isType constructor fields = do
+    let pairs = Map.toList fields
+    (table1, ids) <- indexMany opts table (map (recordFieldValue . snd) pairs)
+    let ownBytes =
+            2
+                + sum [ Text.length label + 3 | (label, _) <- pairs ]
+                + 2 * max 0 (length pairs - 1)
+    node table1 tag (map (AText . fst) pairs) ids ownBytes 1 True isType \kids ->
+        constructor
+            (Map.fromList
+                (zipWith (\(label, field) kid -> (label, field { recordFieldValue = kid })) pairs kids))
+
+rebuildLet
+    :: Binding Void a
+    -> [Int]
+    -> [Expr Void a]
+    -> Expr Void a
+rebuildLet binding annotationIds kids =
+    case (annotation binding, annotationIds, kids) of
+        (Nothing, [], valueExpr : bodyExpr : _) ->
+            Let binding { value = valueExpr } bodyExpr
+        (Just (src, _), [_], annotationExpr : valueExpr : bodyExpr : _) ->
+            Let binding
+                { annotation = Just (src, annotationExpr)
+                , value = valueExpr
+                } bodyExpr
+        _ ->
+            error "Dhall.Core.CSE.rebuildLet: binding shape did not match"
+
+fillUnion
+    :: [(Text, Maybe (Expr Void a))]
+    -> [Expr Void a]
+    -> [(Text, Maybe (Expr Void a))]
+fillUnion [] _ =
+    []
+fillUnion ((label, Nothing) : rest) kids =
+    (label, Nothing) : fillUnion rest kids
+fillUnion ((label, Just _) : rest) (kid : kids) =
+    (label, Just kid) : fillUnion rest kids
+fillUnion _ _ =
+    error "Dhall.Core.CSE.fillUnion: payload count did not match"
+
+stored
+    :: Table a
+    -> Word8
+    -> [Atom]
+    -> [Int]
+    -> Int
+    -> Int
+    -> Bool
+    -> Bool
+    -> ([Expr Void a] -> Expr Void a)
+    -> (Table a, Int)
+stored table tag atoms kids bytes nodes shareable union build =
+    intern table (Shape tag kids atoms) kids bytes nodes union shareable build
+
+-- | A node whose rebuilt form does not depend on rewritten children.
+frozen
+    :: Table a
+    -> Word8
+    -> [Atom]
+    -> Int
+    -> Int
+    -> Bool
+    -> Bool
+    -> Expr Void a
+    -> (Table a, Int)
+frozen table tag atoms bytes nodes shareable union expr =
+    stored table tag atoms [] bytes nodes shareable union (const expr)
+
+-- | A finished nested scope, or an import, matched by its own structure.
+--
+-- The hash only chooses a bucket.  Equality decides whether two sealed
+-- terms are the same, so a hash collision cannot merge different terms.
+seal :: Eq a => Table a -> Expr Void a -> (Table a, Int)
+seal table expr =
+    let key = exprHash expr
+        bucket = HashMap.findWithDefault [] key (bySeal table)
+    in case find (\(found, _) -> found == expr) bucket of
+        Just (_, identifier) ->
+            (bump table identifier, identifier)
+        Nothing ->
+            let identifier = nextId table
+                measured = treeSize expr
+                node' = Node
+                    { nodeKids = []
+                    , nodeBytes = measured
+                    , nodeNodes = measured
+                    , nodeType = False
+                    , nodeLiteral = False
+                    , nodeShareable = False
+                    , nodeCount = 1
+                    , nodeBuild = const expr
+                    }
+                shape = Shape 255 [identifier] []
+            in ( table
+                    { byShape = HashMap.insert shape identifier (byShape table)
+                    , bySeal = HashMap.insert key ((expr, identifier) : bucket) (bySeal table)
+                    , byId = IntMap.insert identifier node' (byId table)
+                    , nextId = identifier + 1
+                    }
+               , identifier
+               )
+
+intern
+    :: Table a
+    -> Shape
+    -> [Int]
+    -> Int
+    -> Int
+    -> Bool
+    -> Bool
+    -> ([Expr Void a] -> Expr Void a)
+    -> (Table a, Int)
+intern table shape kids bytes nodes union shareable build =
+    case HashMap.lookup shape (byShape table) of
+        Just identifier ->
+            (bump table identifier, identifier)
+        Nothing ->
+            let identifier = nextId table
+                node' = Node
+                    { nodeKids = kids
+                    , nodeBytes = bytes
+                    , nodeNodes = nodes
+                    , nodeType = union
+                    , nodeLiteral = False
+                    , nodeShareable = shareable
+                    , nodeCount = 1
+                    , nodeBuild = build
+                    }
+            in ( table
+                    { byShape = HashMap.insert shape identifier (byShape table)
+                    , byId = IntMap.insert identifier node' (byId table)
+                    , nextId = identifier + 1
+                    }
+               , identifier
+               )
+
+-- | Text and bytes literals are one node.  The size gate uses their printed
+-- length, which is stored in 'nodeBytes'.
+markLiteral :: Table a -> Int -> Table a
+markLiteral table identifier =
+    table
+        { byId =
+            IntMap.adjust
+                (\found -> found { nodeLiteral = True })
+                identifier
+                (byId table)
         }
 
-{-| Eliminate duplicate subexpressions within each lexical scope.
+bump :: Table a -> Int -> Table a
+bump table identifier =
+    table
+        { byId =
+            IntMap.adjust
+                (\found -> found { nodeCount = nodeCount found + 1 })
+                identifier
+                (byId table)
+        }
 
-    Bindings are hoisted into the nearest enclosing @let@ (or wrapped in a
-    new top-level @let@ when there is no enclosing binder).
--}
-cse :: forall a. Ord a => CSEOptions -> Expr Void a -> Expr Void a
-cse opts = transformScope
-  where
-    transformScope = eliminateInScope opts . prepare
-
-    -- Walk within one scope without running elimination on every subtree.
-    -- Only a binder's body is in a new scope; its value or type is not.
-    prepare :: Expr Void a -> Expr Void a
-    prepare expr = case expr of
-        Let binding body ->
-            Let
-                (Lens.over bindingExprs prepare binding)
-                (transformScope body)
-
-        Lam cs fb body ->
-            Lam cs
-                (Lens.over functionBindingExprs prepare fb)
-                (transformScope body)
-
-        Pi cs x ty body ->
-            Pi cs x
-                (prepare ty)
-                (transformScope body)
-
-        other ->
-            mapScopeChildren prepare other
-
-csePrepare :: Ord a => CSEOptions -> Expr Void a -> Expr Void a
-csePrepare opts expr =
-    cse opts
-        ( if cseNormalizeFirst opts
-            then normalize expr
-            else expr
-        )
-
-prettyWithCSE :: Ord a => Maybe CSEOptions -> Expr s a -> Expr s a
-prettyWithCSE Nothing expr = expr
-prettyWithCSE (Just opts) expr =
-    Syntax.renote (csePrepare opts (Syntax.denote expr))
-
-{-| When the expression is already β-normalized, skip normalization inside
-    'csePrepare' (used by the interpreter and REPL after evaluation).
--}
-cseAfterNormalization :: Maybe CSEOptions -> Maybe CSEOptions
-cseAfterNormalization =
-    fmap (\opts -> opts { cseNormalizeFirst = False })
-
--- ---------------------------------------------------------------------------
--- Per-scope elimination
--- ---------------------------------------------------------------------------
-
-eliminateInScope :: forall a. Ord a => CSEOptions -> Expr Void a -> Expr Void a
-eliminateInScope opts expr =
-    go freshNames candidates [] expr
-  where
-    counts :: Map (Expr Void a) Int
-    counts =
-        Map.fromListWith (+)
-            [ (sub, 1)
-            | sub <- foldScopeSubtrees (:[]) expr
+eliminate :: CSEOptions -> Table a -> Int -> M (Expr Void a)
+eliminate opts table root = do
+    let nodes = byId table
+        descendants = descendantCounts nodes
+        ordered = orderBindings nodes descendants (choose opts nodes descendants)
+    names <- assignNames nodes ordered
+    let nameOf identifier = IntMap.lookup identifier names
+        rendered = expand nodes nameOf root
+        bindings =
+            [ (name, expandNode nodes nameOf identifier)
+            | identifier <- ordered
+            , Just name <- [nameOf identifier]
             ]
+    pure (foldr (\(name, value) body -> Let (makeBinding name value) body) rendered bindings)
 
-    usedNames :: HashSet Text
-    usedNames = foldScopeSubtrees exprNames expr
+choose :: CSEOptions -> IntMap (Node a) -> IntMap (IntMap Int) -> [Int]
+choose opts nodes descendants =
+    go largestFirst IntMap.empty []
+  where
+    largestFirst =
+        sortBy
+            (\left right ->
+                compare
+                    (nodeBytes (nodes IntMap.! right))
+                    (nodeBytes (nodes IntMap.! left)))
+            (IntMap.keys nodes)
 
-    reservedNames = usedNames `HashSet.union` reservedIdentifiers
+    go [] _removed chosen =
+        chosen
+    go (identifier : rest) removed chosen =
+        let found = nodes IntMap.! identifier
+            available = nodeCount found - IntMap.findWithDefault 0 identifier removed
+            nameLength = if nodeType found then 3 else 2
+            introduced = 11 + nameLength + max 0 (available - 1) * nameLength
+            replaced = max 0 (available - 1) * nodeBytes found
+            -- Literals are one node however long they print.  The minimum
+            -- then counts that printed length, and the savings check still
+            -- decides whether the @let@ is shorter than the copies.
+            measured = if nodeLiteral found then nodeBytes found else nodeNodes found
+        in if nodeShareable found
+                && available >= 2
+                && measured >= cseMinNodes opts
+                && replaced > introduced
+            then
+                let removed' =
+                        IntMap.foldlWithKey'
+                            (\acc descendant multiplicity ->
+                                IntMap.insertWith (+) descendant ((available - 1) * multiplicity) acc)
+                            removed
+                            (IntMap.findWithDefault IntMap.empty identifier descendants)
+                in go rest removed' (identifier : chosen)
+            else
+                go rest removed chosen
 
-    freshNames =
-        filter (not . (`HashSet.member` reservedNames))
-            [ "_" <> Text.pack (show i) | i <- [(1 :: Int) ..] ]
-
-    minNodes = max 1 (cseMinNodes opts)
-
-    candidates =
-        map snd $ List.sortOn (Ord.Down . fst)
-            [ (size, e)
-            | (e, count) <- Map.toList counts
-            , count >= 2
-            , shouldExtract e
-            , let size = exprSize e
-            , size >= minNodes
-            ]
-
-    -- Keep generated bindings separate until this scope is finished.
-    -- Otherwise the next pass would stop at the very let we just added.
-    go :: [Text] -> [Expr Void a] -> [Binding Void a] -> Expr Void a -> Expr Void a
-    go (name : names) (candidate : rest) bindings current
-        | occurrences >= 2 =
-            go names rest
-                (makeBinding name candidate : map (Lens.over bindingExprs replace) bindings)
-                (replace current)
+orderBindings :: IntMap (Node a) -> IntMap (IntMap Int) -> [Int] -> [Int]
+orderBindings nodes descendants chosen =
+    sortBy compareBinding chosen
+  where
+    compareBinding left right
+        | descends left right = GT
+        | descends right left = LT
         | otherwise =
-            go (name : names) rest bindings current
-      where
-        occurrences = countInScope candidate current
-            + sum [ countInScope candidate (value binding) | binding <- bindings ]
-        replace = replaceInScope candidate (Var (V name 0))
-    go _ _ bindings current = foldr Let current bindings
-
--- ---------------------------------------------------------------------------
--- Scope-bounded traversals
--- ---------------------------------------------------------------------------
-
--- | Apply @f@ to each immediate child expression in the current scope.
---   Nested @let@, @λ@, and @Π@ nodes are handed to @f@ whole, so @f@ can
---   decide whether to enter the new scope.
-mapScopeChildren :: (Expr Void a -> Expr Void a) -> Expr Void a -> Expr Void a
-mapScopeChildren f = \case
-    letBinding@Let {} ->
-        f letBinding
-
-    lambda@Lam {} ->
-        f lambda
-
-    piBinding@Pi {} ->
-        f piBinding
-
-    App a b ->
-        App (f a) (f b)
-
-    Field e label ->
-        Field (f e) label
-
-    Annot e ty ->
-        Annot (f e) (f ty)
-
-    BoolAnd a b ->
-        BoolAnd (f a) (f b)
-
-    BoolOr a b ->
-        BoolOr (f a) (f b)
-
-    BoolEQ a b ->
-        BoolEQ (f a) (f b)
-
-    BoolNE a b ->
-        BoolNE (f a) (f b)
-
-    BoolIf c l r ->
-        BoolIf (f c) (f l) (f r)
-
-    TextAppend a b ->
-        TextAppend (f a) (f b)
-
-    NaturalPlus a b ->
-        NaturalPlus (f a) (f b)
-
-    NaturalTimes a b ->
-        NaturalTimes (f a) (f b)
-
-    ListAppend a b ->
-        ListAppend (f a) (f b)
-
-    Some e ->
-        Some (f e)
-
-    Combine cs lbl l r ->
-        Combine cs lbl (f l) (f r)
-
-    CombineTypes cs l r ->
-        CombineTypes cs (f l) (f r)
-
-    Prefer cs ann l r ->
-        Prefer cs ann (f l) (f r)
-
-    RecordCompletion r ty ->
-        RecordCompletion (f r) (f ty)
-
-    Merge h t u ->
-        Merge (f h) (f t) (fmap f u)
-
-    ToMap r ty ->
-        ToMap (f r) (fmap f ty)
-
-    ShowConstructor e ->
-        ShowConstructor (f e)
-
-    Project r fields ->
-        Project (f r) (fmap f fields)
-
-    Assert e ->
-        Assert (f e)
-
-    Equivalent cs a b ->
-        Equivalent cs (f a) (f b)
-
-    With base components replacement ->
-        With (f base) components (f replacement)
-
-    ImportAlt l r ->
-        ImportAlt (f l) (f r)
-
-    Record fields ->
-        Record
-            ( DhallMap.mapWithKey
-                (const (Lens.over recordFieldExprs f))
-                fields
-            )
-
-    RecordLit fields ->
-        RecordLit
-            ( DhallMap.mapWithKey
-                (const (Lens.over recordFieldExprs f))
-                fields
-            )
-
-    Union fields ->
-        Union (fmap (fmap f) fields)
-
-    ListLit ty elems ->
-        ListLit (fmap f ty) (fmap f elems)
-
-    TextLit chunks ->
-        TextLit (Lens.over chunkExprs f chunks)
-
-    Note s e ->
-        Note s (f e)
-
-    leaf ->
-        leaf
-
--- | Monoid fold over every subtree root in the current scope.
-foldScopeSubtrees :: Monoid m => (Expr Void a -> m) -> Expr Void a -> m
-foldScopeSubtrees visit expr =
-    visit expr <> case expr of
-        -- The binding value is in this scope.  The body is a new scope:
-        -- a shadowed name in there is a different variable, so it must
-        -- not be counted together with this scope.
-        Let Binding{ annotation, value } _ ->
-            foldMap (foldScopeSubtrees visit . snd) annotation
-                <> foldScopeSubtrees visit value
-
-        Lam _ FunctionBinding{ functionBindingAnnotation } _ ->
-            foldScopeSubtrees visit functionBindingAnnotation
-
-        Pi _ _ ty _ ->
-            foldScopeSubtrees visit ty
-
-        Record fields ->
-            foldMap
-                (Lens.foldMapOf recordFieldExprs (foldScopeSubtrees visit) . snd)
-                (DhallMap.toList fields)
-
-        RecordLit fields ->
-            foldMap
-                (Lens.foldMapOf recordFieldExprs (foldScopeSubtrees visit) . snd)
-                (DhallMap.toList fields)
-
-        Union fields ->
-            foldMap (maybe mempty (foldScopeSubtrees visit)) fields
-
-        ListLit ty elems ->
-            maybe mempty (foldScopeSubtrees visit) ty
-                <> foldMap (foldScopeSubtrees visit) elems
-
-        TextLit chunks ->
-            Lens.foldMapOf chunkExprs (foldScopeSubtrees visit) chunks
-
-        App a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        Field e _label ->
-            foldScopeSubtrees visit e
-
-        Annot e ty ->
-            foldScopeSubtrees visit e <> foldScopeSubtrees visit ty
-
-        BoolAnd a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        BoolOr a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        BoolEQ a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        BoolNE a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        BoolIf c l r ->
-            foldScopeSubtrees visit c
-                <> foldScopeSubtrees visit l
-                <> foldScopeSubtrees visit r
-
-        TextAppend a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        NaturalPlus a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        NaturalTimes a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        ListAppend a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        Some e ->
-            foldScopeSubtrees visit e
-
-        Combine _ _ l r ->
-            foldScopeSubtrees visit l <> foldScopeSubtrees visit r
-
-        CombineTypes _ l r ->
-            foldScopeSubtrees visit l <> foldScopeSubtrees visit r
-
-        Prefer _ _ l r ->
-            foldScopeSubtrees visit l <> foldScopeSubtrees visit r
-
-        RecordCompletion r ty ->
-            foldScopeSubtrees visit r <> foldScopeSubtrees visit ty
-
-        Merge h t u ->
-            foldScopeSubtrees visit h
-                <> foldScopeSubtrees visit t
-                <> maybe mempty (foldScopeSubtrees visit) u
-
-        ToMap r ty ->
-            foldScopeSubtrees visit r <> maybe mempty (foldScopeSubtrees visit) ty
-
-        ShowConstructor e ->
-            foldScopeSubtrees visit e
-
-        Project r fields ->
-            foldScopeSubtrees visit r
-                <> foldMap (foldScopeSubtrees visit) fields
-
-        Assert e ->
-            foldScopeSubtrees visit e
-
-        Equivalent _ a b ->
-            foldScopeSubtrees visit a <> foldScopeSubtrees visit b
-
-        With base _ replacement ->
-            foldScopeSubtrees visit base <> foldScopeSubtrees visit replacement
-
-        ImportAlt l r ->
-            foldScopeSubtrees visit l <> foldScopeSubtrees visit r
-
-        Const _ ->
-            mempty
-
-        Var _ ->
-            mempty
-
-        Bool ->
-            mempty
-
-        BoolLit _ ->
-            mempty
-
-        Bytes ->
-            mempty
-
-        BytesLit _ ->
-            mempty
-
-        Natural ->
-            mempty
-
-        NaturalLit _ ->
-            mempty
-
-        NaturalFold ->
-            mempty
-
-        NaturalBuild ->
-            mempty
-
-        NaturalIsZero ->
-            mempty
-
-        NaturalEven ->
-            mempty
-
-        NaturalOdd ->
-            mempty
-
-        NaturalToInteger ->
-            mempty
-
-        NaturalShow ->
-            mempty
-
-        NaturalSubtract ->
-            mempty
-
-        Integer ->
-            mempty
-
-        IntegerLit _ ->
-            mempty
-
-        IntegerClamp ->
-            mempty
-
-        IntegerNegate ->
-            mempty
-
-        IntegerShow ->
-            mempty
-
-        IntegerToDouble ->
-            mempty
-
-        Double ->
-            mempty
-
-        DoubleLit _ ->
-            mempty
-
-        DoubleShow ->
-            mempty
-
-        Text ->
-            mempty
-
-        TextReplace ->
-            mempty
-
-        TextShow ->
-            mempty
-
-        Date ->
-            mempty
-
-        DateLiteral _ ->
-            mempty
-
-        DateShow ->
-            mempty
-
-        Time ->
-            mempty
-
-        TimeLiteral _ _ _ _ _ ->
-            mempty
-
-        TimeShow ->
-            mempty
-
-        TimeZone ->
-            mempty
-
-        TimeZoneLiteral _ ->
-            mempty
-
-        TimeZoneShow ->
-            mempty
-
-        List ->
-            mempty
-
-        ListBuild ->
-            mempty
-
-        ListFold ->
-            mempty
-
-        ListLength ->
-            mempty
-
-        ListHead ->
-            mempty
-
-        ListLast ->
-            mempty
-
-        ListIndexed ->
-            mempty
-
-        ListReverse ->
-            mempty
-
-        Optional ->
-            mempty
-
-        None ->
-            mempty
-
-        Embed _ ->
-            mempty
-
-        Note _ e ->
-            foldScopeSubtrees visit e
-
-countInScope :: Eq a => Expr Void a -> Expr Void a -> Int
-countInScope target expr =
-    getSum (foldScopeSubtrees (Sum . fromEnum . (== target)) expr)
-
-replaceInScope
-    :: Eq a
-    => Expr Void a -> Expr Void a -> Expr Void a -> Expr Void a
-replaceInScope old new expr
-    | expr == old = new
-    | otherwise   =
-        case expr of
-            -- Do not replace inside a nested body.  The same syntax there
-            -- can refer to a different binder.
-            Let binding body ->
-                Let
-                    (Lens.over bindingExprs (replaceInScope old new) binding)
-                    body
-
-            Lam cs fb body ->
-                Lam cs
-                    (Lens.over functionBindingExprs (replaceInScope old new) fb)
-                    body
-
-            Pi cs x ty body ->
-                Pi cs x (replaceInScope old new ty) body
-
-            other ->
-                mapScopeChildren (replaceInScope old new) other
-
--- ---------------------------------------------------------------------------
--- Internal helpers
--- ---------------------------------------------------------------------------
-
-shouldExtract :: Expr s a -> Bool
-shouldExtract = \case
-    Var _                 -> False
-    Const _               -> False
-    Bool                  -> False
-    BoolLit _             -> False
-    Bytes                 -> False
-    BytesLit _            -> False
-    Natural               -> False
-    NaturalLit _          -> False
-    NaturalFold           -> False
-    NaturalBuild          -> False
-    NaturalIsZero         -> False
-    NaturalEven           -> False
-    NaturalOdd            -> False
-    NaturalToInteger      -> False
-    NaturalShow           -> False
-    NaturalSubtract       -> False
-    Integer               -> False
-    IntegerLit _          -> False
-    IntegerClamp          -> False
-    IntegerNegate         -> False
-    IntegerShow           -> False
-    IntegerToDouble       -> False
-    Double                -> False
-    DoubleLit _           -> False
-    DoubleShow            -> False
-    Text                  -> False
-    TextLit (Chunks [] _) -> False
-    TextReplace           -> False
-    TextShow              -> False
-    Date                  -> False
-    DateLiteral _         -> False
-    DateShow              -> False
-    Time                  -> False
-    TimeLiteral _ _ _ _ _ -> False
-    TimeShow              -> False
-    TimeZone              -> False
-    TimeZoneLiteral _     -> False
-    TimeZoneShow          -> False
-    List                  -> False
-    ListBuild             -> False
-    ListFold              -> False
-    ListLength            -> False
-    ListHead              -> False
-    ListLast              -> False
-    ListIndexed           -> False
-    ListReverse           -> False
-    Optional              -> False
-    None                  -> False
-    Embed _               -> False
-    _                     -> True
-
--- | Weight of an expression for the size threshold.
---
---   A union alternative with no payload is not a child 'Expr', so a bare
---   node count would treat @< A | B | C >@ as one node and skip it.  Each
---   alternative adds one, which matches the text that gets repeated.
-exprSize :: Expr Void a -> Int
-exprSize = getSum . Lens.foldMapOf (Lens.cosmosOf subExpressions) weight
+            compare
+                (nodeBytes (nodes IntMap.! right))
+                (nodeBytes (nodes IntMap.! left))
+
+    descends parent child =
+        IntMap.member child (IntMap.findWithDefault IntMap.empty parent descendants)
+
+-- Child ids are allocated before their parent, so folding keys in order
+-- computes each node's descendants from children that are already done.
+descendantCounts :: IntMap (Node a) -> IntMap (IntMap Int)
+descendantCounts nodes =
+    foldl' step IntMap.empty (IntMap.keys nodes)
   where
-    weight (Union fields) = Sum (1 + DhallMap.size fields)
-    weight _ = Sum 1
+    step acc identifier =
+        let kids = nodeKids (nodes IntMap.! identifier)
+            direct = IntMap.fromListWith (+) [ (kid, 1) | kid <- kids ]
+            deeper =
+                IntMap.unionsWith (+)
+                    [ IntMap.map (* multiplicity) (IntMap.findWithDefault IntMap.empty kid acc)
+                    | (kid, multiplicity) <- IntMap.toList direct
+                    ]
+        in IntMap.insert identifier (IntMap.unionWith (+) direct deeper) acc
 
-exprNames :: Expr s a -> HashSet Text
-exprNames = \case
-    Var (V name _) ->
+assignNames :: IntMap (Node a) -> [Int] -> M (IntMap Text)
+assignNames nodes identifiers =
+    foldM assign IntMap.empty identifiers
+  where
+    assign names identifier = do
+        used <- get
+        let found = nodes IntMap.! identifier
+            prefix = if nodeType found then "_T" else "_"
+            name = fresh prefix used
+        modify' (HashSet.insert name)
+        pure (IntMap.insert identifier name names)
+
+fresh :: Text -> HashSet.HashSet Text -> Text
+fresh prefix used =
+    go (1 :: Int)
+  where
+    go n =
+        let name = prefix <> Text.pack (show n)
+        in if HashSet.member name used
+            then go (n + 1)
+            else name
+
+expand :: IntMap (Node a) -> (Int -> Maybe Text) -> Int -> Expr Void a
+expand nodes nameOf identifier =
+    case nameOf identifier of
+        Just name ->
+            Var (V name 0)
+        Nothing ->
+            expandNode nodes nameOf identifier
+
+expandNode :: IntMap (Node a) -> (Int -> Maybe Text) -> Int -> Expr Void a
+expandNode nodes nameOf identifier =
+    let found = nodes IntMap.! identifier
+    in nodeBuild found (map (expand nodes nameOf) (nodeKids found))
+
+collectNames :: Expr s a -> HashSet.HashSet Text
+collectNames expr =
+    names expr <> foldMap collectNames (Lens.toListOf subExpressions expr)
+  where
+    names (Var (V name _)) =
         HashSet.singleton name
-
-    Lam _ FunctionBinding{ functionBindingVariable = x } _ ->
-        HashSet.singleton x
-
-    Pi _ x _ _ ->
-        HashSet.singleton x
-
-    Let (Binding _ x _ _ _ _) _ ->
-        HashSet.singleton x
-
-    _ ->
+    names (Let binding _) =
+        HashSet.singleton (variable binding)
+    names (Lam _ functionBinding _) =
+        HashSet.singleton (functionBindingVariable functionBinding)
+    names (Pi _ name _ _) =
+        HashSet.singleton name
+    names _ =
         HashSet.empty
+
+builtin :: Table a -> Word8 -> Text -> Expr Void a -> (Table a, Int)
+builtin table tag name expr =
+    stored table tag [] [] (Text.length name) 1 False False (const expr)
+
+-- | @List T@ and @Optional T@ are types.  @None T@ is a term.
+typeConstructor :: Expr s a -> Bool
+typeConstructor List =
+    True
+typeConstructor Optional =
+    True
+typeConstructor _ =
+    False
+
+charsetAtom :: ChooseCharacterSet -> Atom
+charsetAtom AutoInferCharSet = AInt 0
+charsetAtom (Specify ASCII) = AInt 1
+charsetAtom (Specify Unicode) = AInt 2
+
+preferAtom :: PreferAnnotation -> Atom
+preferAtom PreferFromSource = AInt 0
+preferAtom PreferFromCompletion = AInt 1
+
+componentAtom :: WithComponent -> Atom
+componentAtom (WithLabel label) = AText ("." <> label)
+componentAtom WithQuestion = AText "?"
+
+componentBytes :: NonEmpty WithComponent -> Int
+componentBytes components =
+    sum (map componentLength (toList components))
+  where
+    componentLength (WithLabel label) = 1 + Text.length label
+    componentLength WithQuestion = 2
+
+combineBytes :: Maybe Text -> Int
+combineBytes Nothing = 3
+combineBytes (Just label) = 3 + Text.length label
+
+treeSize :: Expr s a -> Int
+treeSize expr =
+    1 + sum (map treeSize (Lens.toListOf subExpressions expr))
+
+digits :: Integer -> Int
+digits integer
+    | integer < 0 = digits (negate integer)
+    | integer < 10 = 1
+    | otherwise = 1 + digits (integer `quot` 10)
+
+-- | Bucket key for a sealed term.  Not an equality test.
+exprHash :: Expr Void a -> Int
+exprHash = go 0
+  where
+    go salt expr =
+        hashWithSalt salt (payload expr, map (go salt) (Lens.toListOf subExpressions expr))
+
+    payload (Var (V name index_)) =
+        hashWithSalt (0 :: Int) (name, index_)
+    payload (Lam _ functionBinding _) =
+        hashWithSalt (1 :: Int) (functionBindingVariable functionBinding)
+    payload (Pi _ name _ _) =
+        hashWithSalt (2 :: Int) name
+    payload (Let binding _) =
+        hashWithSalt (3 :: Int) (variable binding)
+    payload (Const constant) =
+        hashWithSalt (4 :: Int) (show constant :: String)
+    payload (BoolLit bool) =
+        hashWithSalt (5 :: Int) bool
+    payload (NaturalLit natural) =
+        hashWithSalt (6 :: Int) (toInteger natural)
+    payload (IntegerLit integer) =
+        hashWithSalt (7 :: Int) integer
+    payload (DoubleLit (DhallDouble double)) =
+        hashWithSalt (8 :: Int) double
+    payload (TextLit (Chunks chunks suffix)) =
+        hashWithSalt (9 :: Int) (map fst chunks, suffix)
+    payload (BytesLit bytes) =
+        hashWithSalt (10 :: Int) bytes
+    payload (Field _ selection) =
+        hashWithSalt (11 :: Int) (fieldSelectionLabel selection)
+    payload (Project _ (Left labels)) =
+        hashWithSalt (12 :: Int) labels
+    payload (Union alternatives) =
+        hashWithSalt (13 :: Int) (map fst (Map.toList alternatives))
+    payload (Record fields) =
+        hashWithSalt (14 :: Int) (map fst (Map.toList fields))
+    payload (RecordLit fields) =
+        hashWithSalt (15 :: Int) (map fst (Map.toList fields))
+    payload (Combine _ label _ _) =
+        hashWithSalt (16 :: Int) label
+    payload (With _ components _) =
+        hashWithSalt (17 :: Int) (map componentAtom (toList components))
+    payload (DateLiteral day) =
+        hashWithSalt (18 :: Int) (show day :: String)
+    payload (TimeZoneLiteral zone) =
+        hashWithSalt (19 :: Int) (show zone :: String)
+    payload other =
+        hashWithSalt (20 :: Int) (length (Lens.toListOf subExpressions other))

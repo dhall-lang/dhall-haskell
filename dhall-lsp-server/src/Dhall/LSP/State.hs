@@ -60,7 +60,6 @@ data ServerConfig = ServerConfig
   , maxOutputSize :: Int
   , cseEnabled :: Bool
   , cseMinSize :: Int
-  , cseBeforeNormalize :: Bool
   , noRemote :: Bool
   -- ^ When 'True', reject http and https imports used as code, as Text, or
   --   as Bytes, including integrity-checked cache hits. as Location, local
@@ -80,7 +79,6 @@ instance Default ServerConfig where
     , maxOutputSize = defaultOutputBytes
     , cseEnabled = True
     , cseMinSize = 3
-    , cseBeforeNormalize = False
     , noRemote = False
     , logImport = True
     , logTypecheck = True
@@ -103,7 +101,6 @@ instance FromJSON ServerConfig where
           <*> o .:? "maxOutputSize" .!= defaultOutputBytes
           <*> o .:? "cseEnabled" .!= True
           <*> o .:? "cseMinSize" .!= 3
-          <*> o .:? "cseBeforeNormalize" .!= False
           <*> o .:? "noRemote" .!= False
           <*> o .:? "logImport" .!= True
           <*> o .:? "logTypecheck" .!= True

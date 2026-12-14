@@ -9,8 +9,6 @@ import Dhall.Core
     ( CSEOptions (..)
     , Expr
     , defaultCSEOptions
-    , prettyWithCSE
-    , cseAfterNormalization
     )
 import Dhall.LSP.State (ServerConfig (..))
 import Dhall.Parser (Header (..))
@@ -25,45 +23,36 @@ cseOptionsFromServerConfig :: ServerConfig -> Maybe CSEOptions
 cseOptionsFromServerConfig ServerConfig {..}
     | not cseEnabled = Nothing
     | otherwise =
-        Just
-            defaultCSEOptions
-                { cseMinNodes = cseMinSize
-                , cseNormalizeFirst = not cseBeforeNormalize
-                }
+        Just defaultCSEOptions { cseMinNodes = cseMinSize }
 
--- | Pretty-print the given Dhall expression.
+-- | Pretty-print source text.  Does not eliminate common subexpressions.
 formatExpr
     :: Pretty.Pretty b
     => ChooseCharacterSet
-    -> Maybe CSEOptions
     -> Expr Src b
     -> Text
-formatExpr chosenCharacterSet cseOpts expr =
+formatExpr chosenCharacterSet expr =
       Pretty.renderStrict
     . Dhall.Pretty.layout
-    $ Dhall.Pretty.prettyCharacterSet charSet displayed
+    $ Dhall.Pretty.prettyCharacterSet charSet expr
   where
     charSet = chooseCharsetOrUseDefault (Dhall.Pretty.detectCharacterSet expr) chosenCharacterSet
-    displayed =
-        prettyWithCSE (cseAfterNormalization cseOpts) expr
 
--- | Pretty-print the given Dhall expression, prepending the given a "header"
---   (usually consisting of comments and whitespace).
+-- | Pretty-print source text and keep the comment header in front of it.
+--
+-- Does not eliminate common subexpressions.
 formatExprWithHeader
     :: Pretty.Pretty b
     => ChooseCharacterSet
-    -> Maybe CSEOptions
     -> Expr Src b
     -> Header
     -> Text
-formatExprWithHeader chosenCharacterSet cseOpts expr (Header header) =
+formatExprWithHeader chosenCharacterSet expr (Header header) =
     Pretty.renderStrict (Dhall.Pretty.layout doc)
   where
     charSet = chooseCharsetOrUseDefault (Dhall.Pretty.detectCharacterSet expr) chosenCharacterSet
-    displayed =
-        prettyWithCSE (cseAfterNormalization cseOpts) expr
 
     doc =
       Pretty.pretty header
-        <> Dhall.Pretty.prettyCharacterSet charSet displayed
+        <> Dhall.Pretty.prettyCharacterSet charSet expr
         <> "\n"
