@@ -24,6 +24,7 @@ module Dhall.Parser.Combinators
     , toMap
     , toMapWith
     , base
+    , columnIncrement
     ) where
 
 
@@ -48,6 +49,9 @@ import qualified Dhall.Pretty
 import qualified Prettyprinter.Render.String as Pretty
 import qualified Text.Megaparsec
 import qualified Text.Megaparsec.Char
+#if MIN_VERSION_megaparsec(9,7,0)
+import qualified Text.Megaparsec.Unicode as Unicode
+#endif
 import qualified Text.Parser.Char
 import qualified Text.Parser.Combinators
 import qualified Text.Parser.Token.Style
@@ -377,7 +381,7 @@ advanceState n prefix rest newlineFree st =
 advanceSourcePos :: Pos -> Bool -> SourcePos -> Text -> SourcePos
 advanceSourcePos tabWidth newlineFree pos t
     | newlineFree =
-        pos { sourceColumn = mkPos (unPos (sourceColumn pos) + Data.Text.length t) }
+        pos { sourceColumn = mkPos (unPos (sourceColumn pos) + textColumns t) }
     | otherwise =
         Data.Text.foldl' (advanceOne (unPos tabWidth)) pos t
 
@@ -389,7 +393,28 @@ advanceOne tabWidth (SourcePos name line col) c =
             let c0 = unPos col
                 c1 = c0 + tabWidth - ((c0 - 1) `mod` tabWidth)
             in  SourcePos name line (mkPos c1)
-        _ -> SourcePos name line (mkPos (unPos col + 1))
+        _ -> SourcePos name line (mkPos (unPos col + columnIncrement c))
+
+-- | Columns a character occupies in a 'SourcePos'.
+--
+-- Megaparsec 9.7 counts a wide character as two columns.  Older releases
+-- count every non-tab character as one.  The lexer uses the same rule so the
+-- two parsers record the same spans.
+columnIncrement :: Char -> Int
+#if MIN_VERSION_megaparsec(9,7,0)
+columnIncrement c
+    | Unicode.isWideChar c = 2
+    | otherwise            = 1
+#else
+columnIncrement _ = 1
+#endif
+
+textColumns :: Text -> Int
+#if MIN_VERSION_megaparsec(9,7,0)
+textColumns = Data.Text.foldl' (\n c -> n + columnIncrement c) 0
+#else
+textColumns = Data.Text.length
+#endif
 
 -- | Creates a map with the given key-value pairs, failing if there was a
 --   duplicate key.
