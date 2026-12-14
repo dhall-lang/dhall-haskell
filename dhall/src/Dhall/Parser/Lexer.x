@@ -1,9 +1,17 @@
 {
 {-# LANGUAGE BangPatterns      #-}
 {-# LANGUAGE CPP               #-}
-{-# LANGUAGE MagicHash         #-}
 {-# LANGUAGE OverloadedStrings #-}
+-- GHC 8.10's bytecode interpreter cannot run unboxed tuples, so GHCi
+-- compiles any module that enables the extension, plus every module it
+-- depends on, to object code. Doctest on that compiler then cannot see
+-- unexported names. Those builds use a boxed pair; GHC 9.2 and later run
+-- the same operations as unboxed tuples.
+#if __GLASGOW_HASKELL__ >= 902
+{-# LANGUAGE MagicHash         #-}
+{-# LANGUAGE PatternSynonyms   #-}
 {-# LANGUAGE UnboxedTuples     #-}
+#endif
 {-# OPTIONS_GHC -Wno-unused-imports -Wno-missing-signatures -Wno-unused-matches -Wno-name-shadowing -Wno-incomplete-patterns -Wno-unused-top-binds -Wno-tabs #-}
 
 {-| The lexer used by "Dhall.Parser.Grammar".
@@ -326,12 +334,22 @@ isHexU :: Int -> Bool
 isHexU u = isDigitU u || (65 <= u && u <= 70) || (97 <= u && u <= 102)
 {-# INLINE isHexU #-}
 
+#if __GLASGOW_HASKELL__ >= 902
+type Pair = (# Int, Int #)
+pattern Pair :: Int -> Int -> Pair
+pattern Pair x y = (# x, y #)
+{-# INLINE Pair #-}
+{-# COMPLETE Pair #-}
+#else
+data Pair = Pair !Int !Int
+#endif
+
 -- | Line and column after the code units @[from, to)@.
-advance :: A.Array -> Int -> Int -> Int -> Int -> (# Int, Int #)
+advance :: A.Array -> Int -> Int -> Int -> Int -> Pair
 advance arr from line0 col0 to = go from line0 col0
   where
     go !i !line !col
-        | i >= to   = (# line, col #)
+        | i >= to   = Pair line col
         | otherwise =
             let u = unitAt arr i
             in  if u == 10
@@ -376,10 +394,10 @@ initLexState file (TI.Text arr off len) =
         Left err -> Left err
         Right i  ->
             case skipWhitespace arr end i of
-                (# wsEnd, resume #)
+                Pair wsEnd resume
                     | wsEnd < 0 -> Left (LexError resume "invalid whitespace or comment")
                     | otherwise ->
-                        let (# line, col #) = advance arr off 1 1 resume
+                        let Pair line col = advance arr off 1 1 resume
                         in  Right
                                 ( slice env off wsEnd
                                 , LexState env end resume line col []
@@ -415,18 +433,18 @@ initLexState file (TI.Text arr off len) =
 
 {-| Skip whitespace and comments starting at an offset.
 
-    Returns @(# wsEnd, resume #)@: lexing resumes at @resume@, and the
+    Returns @wsEnd@ and @resume@: lexing resumes at @resume@, and the
     whitespace in the sense of the grammar's @whsp@ ends at @wsEnd@.  The two
     differ only for a final line comment without an end-of-line, which the
     grammar allows at the end of a file but not as part of @whsp@.
 
     A negative @wsEnd@ means that a comment is malformed at @resume@.
 -}
-skipWhitespace :: A.Array -> Int -> Int -> (# Int, Int #)
+skipWhitespace :: A.Array -> Int -> Int -> Pair
 skipWhitespace arr end = go
   where
     go !i
-        | i >= end  = (# i, i #)
+        | i >= end  = Pair i i
         | otherwise =
             case unitAt arr i of
                 32  -> go (i + 1)
@@ -435,25 +453,25 @@ skipWhitespace arr end = go
                 13  | i + 1 < end && unitAt arr (i + 1) == 10 -> go (i + 2)
                 45  | i + 1 < end && unitAt arr (i + 1) == 45 -> lineComment i (i + 2)
                 123 | i + 1 < end && unitAt arr (i + 1) == 45 -> blockComment (1 :: Int) (i + 2)
-                _   -> (# i, i #)
+                _   -> Pair i i
 
     lineComment !start !j
-        | j >= end  = (# start, j #)
+        | j >= end  = Pair start j
         | otherwise =
             let u = unitAt arr j
             in  if u == 10 then go (j + 1)
                 else if u == 13 then
                     if j + 1 < end && unitAt arr (j + 1) == 10
                         then go (j + 2)
-                        else (# -1, j #)
+                        else Pair (-1) j
                 else if u == 9 || (0x20 <= u && u < 0x80) then lineComment start (j + 1)
-                else if u < 0x20 then (# -1, j #)
+                else if u < 0x20 then Pair (-1) j
                 else
                     let U.Iter c d = charAt arr j
-                    in  if validNonAscii c then lineComment start (j + d) else (# -1, j #)
+                    in  if validNonAscii c then lineComment start (j + d) else Pair (-1) j
 
     blockComment !depth !j
-        | j >= end  = (# -1, j #)
+        | j >= end  = Pair (-1) j
         | otherwise =
             let u = unitAt arr j
             in  if u == 45 && j + 1 < end && unitAt arr (j + 1) == 125 then
@@ -465,11 +483,11 @@ skipWhitespace arr end = go
                 else if u == 13 then
                     if j + 1 < end && unitAt arr (j + 1) == 10
                         then blockComment depth (j + 2)
-                        else (# -1, j #)
-                else if u < 0x20 then (# -1, j #)
+                        else Pair (-1) j
+                else if u < 0x20 then Pair (-1) j
                 else
                     let U.Iter c d = charAt arr j
-                    in  if validNonAscii c then blockComment depth (j + d) else (# -1, j #)
+                    in  if validNonAscii c then blockComment depth (j + d) else Pair (-1) j
 
 ------------------------------------------------------------------------------
 -- Tokens
@@ -494,15 +512,15 @@ nextToken st@(LexState env end off _ _ stack)
 emit :: LexState -> TokKind -> Int -> [Frame] -> Next
 emit (LexState env end off line col _) kind tokenEnd stack =
     case advance arr off line col tokenEnd of
-        (# eLine, eCol #) ->
+        Pair eLine eCol ->
             case skipWhitespace arr end tokenEnd of
-                (# wsEnd, resume #)
+                Pair wsEnd resume
                     | wsEnd < 0 -> NextError resume "invalid whitespace or comment"
                     | otherwise ->
                         case advance arr tokenEnd eLine eCol wsEnd of
-                            (# wLine, wCol #) ->
+                            Pair wLine wCol ->
                                 case advance arr wsEnd wLine wCol resume of
-                                    (# rLine, rCol #) ->
+                                    Pair rLine rCol ->
                                         Next
                                             (Tok kind off tokenEnd wsEnd line col eLine eCol wLine wCol env)
                                             (LexState env end resume rLine rCol stack)
