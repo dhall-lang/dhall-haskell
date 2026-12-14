@@ -2,6 +2,7 @@
 
 module Dhall.Test.Normalization where
 
+import Data.Functor.Identity (Identity (..))
 import Data.Text       (Text)
 import Data.Void       (Void)
 import Dhall.Core      (Expr (..), Var (..), throws)
@@ -69,6 +70,7 @@ customization =
     Tasty.testGroup "customization"
         [ simpleCustomization
         , nestedReduction
+        , shadowedBuiltinAgrees
         ]
 
 simpleCustomization :: TestTree
@@ -212,3 +214,34 @@ betaNormalizationTest prefix = do
                 "The beta-normalized expression did not match the expected output"
 
         Tasty.HUnit.assertEqual message expectedNormalized actualNormalized
+
+-- | A no-op custom normalizer applies prelude rules only when the variable
+--   resolves past every binder of that name.
+shadowedBuiltinAgrees :: TestTree
+shadowedBuiltinAgrees =
+    Tasty.HUnit.testCase "shadowedBuiltinAgrees" $ do
+        agrees
+            "\\(Natural/isZero : Natural -> Bool) -> Natural/isZero 0"
+            "Natural/isZero 0"
+        agrees
+            "\\(Natural/isZero : Natural -> Bool) -> Natural/isZero@1 0"
+            "True"
+  where
+    agrees src fragment = do
+        expr <- case Parser.exprFromText "shadow" src of
+            Left err -> Tasty.HUnit.assertFailure (show err)
+            Right parsed ->
+                pure (Core.denote (fmap (\_ -> error "import" :: Void) parsed))
+        let noop = Core.ReifiedNormalizer (\_ -> Identity Nothing)
+            custom =
+                Core.denote
+                    (Core.normalizeWith (Just noop) expr :: Expr Void Void)
+                    :: Expr Void Void
+            standard =
+                Core.denote (Core.normalize expr :: Expr Void Void)
+                    :: Expr Void Void
+            printed = Core.pretty custom
+        Tasty.HUnit.assertEqual (Text.unpack src) standard custom
+        Tasty.HUnit.assertBool
+            (Text.unpack (src <> " => " <> printed))
+            (fragment `Text.isInfixOf` printed)

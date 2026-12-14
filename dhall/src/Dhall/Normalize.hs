@@ -178,25 +178,33 @@ normalizeWith _          t = Eval.normalize t
 -}
 normalizeWithM
     :: (Monad m, Eq a) => NormalizerM m a -> Expr s a -> m (Expr t a)
-normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denote e0))
+normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop [] (Syntax.denote e0))
  where
-  loop e = ctx e >>= \case
-      Just e' -> loop e'
-      Nothing -> case e of
+  -- A prelude rule applies only when the variable resolves past every binder
+  -- of that name, matching 'Dhall.Eval.vVar'.
+  loop binders e = do
+      let freeBuiltin name (Var (V x i)) =
+              x == name && i == length (filter (== name) binders)
+          freeBuiltin _ _ = False
+          freeVar name =
+              Var (V name (length (filter (== name) binders)))
+      ctx e >>= \case
+       Just e' -> loop binders e'
+       Nothing -> case e of
           Const k -> pure (Const k)
           Var v -> pure (Var v)
           Lam cs (FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = _A }) b ->
               Lam cs <$> (Syntax.makeFunctionBinding x <$> _A') <*> b'
             where
-              _A' = loop _A
-              b'  = loop b
+              _A' = loop binders _A
+              b'  = loop (x : binders) b
           Pi cs x _A _B -> Pi cs x <$> _A' <*> _B'
             where
-              _A' = loop _A
-              _B' = loop _B
+              _A' = loop binders _A
+              _B' = loop (x : binders) _B
           App f a -> do
-              f' <- loop f
-              a' <- loop a
+              f' <- loop binders f
+              a' <- loop binders a
               case f' of
                 Lam _ (FunctionBinding _ x _ _ _A) b₀ -> do
 
@@ -204,11 +212,11 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                     let b₁ = subst (V x 0) a₂ b₀
                     let b₂ = Syntax.shift (-1) (V x 0) b₁
 
-                    loop b₂
+                    loop binders b₂
                 _ ->
                   case App f' a' of
-                    App (App (App (App (Var (V "Natural/fold" 0)) (NaturalLit n0)) t) succ') zero -> do
-                      t' <- loop t
+                    App (App (App (App ((freeBuiltin "Natural/fold" -> True)) (NaturalLit n0)) t) succ') zero -> do
+                      t' <- loop binders t
                       -- `boundedType` is checked once, not repeated in the loop.
                       -- `Dhall.Eval`'s `Natural/fold` uses the same split.
                       if boundedType t' then strict else lazy
@@ -218,33 +226,33 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                         --
                         -- https://github.com/ghcjs/ghcjs/issues/782
                         strict =       strictLoop (fromIntegral n0 :: Integer)
-                        lazy   = loop (  lazyLoop (fromIntegral n0 :: Integer))
+                        lazy   = loop binders (  lazyLoop (fromIntegral n0 :: Integer))
 
                         strictLoop !n = do
-                            z <- loop zero
+                            z <- loop binders zero
                             strictLoopShortcut n z
 
                         strictLoopShortcut 0 !previous = pure previous
                         strictLoopShortcut !n !previous = do
-                            current <- loop (App succ' previous)
+                            current <- loop binders (App succ' previous)
                             if judgmentallyEqual previous current
                                 then pure previous
                                 else strictLoopShortcut (n - 1) current
 
                         lazyLoop 0 = zero
                         lazyLoop !n = App succ' (lazyLoop (n - 1))
-                    App (Var (V "Natural/build" 0)) g -> loop (App (App (App g Natural) succ) zero)
+                    App ((freeBuiltin "Natural/build" -> True)) g -> loop binders (App (App (App g Natural) succ) zero)
                       where
                         succ = Lam mempty (Syntax.makeFunctionBinding "n" Natural) (NaturalPlus "n" (NaturalLit 1))
 
                         zero = NaturalLit 0
-                    App (Var (V "Natural/isZero" 0)) (NaturalLit n) -> pure (BoolLit (n == 0))
-                    App (Var (V "Natural/even" 0)) (NaturalLit n) -> pure (BoolLit (even n))
-                    App (Var (V "Natural/odd" 0)) (NaturalLit n) -> pure (BoolLit (odd n))
-                    App (Var (V "Natural/toInteger" 0)) (NaturalLit n) -> pure (IntegerLit (toInteger n))
-                    App (Var (V "Natural/show" 0)) (NaturalLit n) ->
+                    App ((freeBuiltin "Natural/isZero" -> True)) (NaturalLit n) -> pure (BoolLit (n == 0))
+                    App ((freeBuiltin "Natural/even" -> True)) (NaturalLit n) -> pure (BoolLit (even n))
+                    App ((freeBuiltin "Natural/odd" -> True)) (NaturalLit n) -> pure (BoolLit (odd n))
+                    App ((freeBuiltin "Natural/toInteger" -> True)) (NaturalLit n) -> pure (IntegerLit (toInteger n))
+                    App ((freeBuiltin "Natural/show" -> True)) (NaturalLit n) ->
                         pure (TextLit (Chunks [] (Text.pack (show n))))
-                    App (App (Var (V "Natural/subtract" 0)) (NaturalLit x)) (NaturalLit y)
+                    App (App ((freeBuiltin "Natural/subtract" -> True)) (NaturalLit x)) (NaturalLit y)
                         -- Use an `Integer` for the subtraction, due to the
                         -- following issue:
                         --
@@ -253,24 +261,24 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                             pure (NaturalLit (fromIntegral (subtract (fromIntegral x :: Integer) (fromIntegral y :: Integer))))
                         | otherwise ->
                             pure (NaturalLit 0)
-                    App (App (Var (V "Natural/subtract" 0)) (NaturalLit 0)) y -> pure y
-                    App (App (Var (V "Natural/subtract" 0)) _) (NaturalLit 0) -> pure (NaturalLit 0)
-                    App (App (Var (V "Natural/subtract" 0)) x) y | Eval.judgmentallyEqual x y -> pure (NaturalLit 0)
-                    App (Var (V "Integer/clamp" 0)) (IntegerLit n)
+                    App (App ((freeBuiltin "Natural/subtract" -> True)) (NaturalLit 0)) y -> pure y
+                    App (App ((freeBuiltin "Natural/subtract" -> True)) _) (NaturalLit 0) -> pure (NaturalLit 0)
+                    App (App ((freeBuiltin "Natural/subtract" -> True)) x) y | Eval.judgmentallyEqual x y -> pure (NaturalLit 0)
+                    App ((freeBuiltin "Integer/clamp" -> True)) (IntegerLit n)
                         | 0 <= n -> pure (NaturalLit (fromInteger n))
                         | otherwise -> pure (NaturalLit 0)
-                    App (Var (V "Integer/negate" 0)) (IntegerLit n) ->
+                    App ((freeBuiltin "Integer/negate" -> True)) (IntegerLit n) ->
                         pure (IntegerLit (negate n))
-                    App (Var (V "Integer/show" 0)) (IntegerLit n)
+                    App ((freeBuiltin "Integer/show" -> True)) (IntegerLit n)
                         | 0 <= n    -> pure (TextLit (Chunks [] ("+" <> Text.pack (show n))))
                         | otherwise -> pure (TextLit (Chunks [] (Text.pack (show n))))
                     -- `(read . show)` is used instead of `fromInteger` because `read` uses
                     -- the correct rounding rule.
                     -- See https://gitlab.haskell.org/ghc/ghc/issues/17231.
-                    App (Var (V "Integer/toDouble" 0)) (IntegerLit n) -> pure (DoubleLit ((DhallDouble . read . show) n))
-                    App (Var (V "Double/show" 0)) (DoubleLit (DhallDouble n)) ->
+                    App ((freeBuiltin "Integer/toDouble" -> True)) (IntegerLit n) -> pure (DoubleLit ((DhallDouble . read . show) n))
+                    App ((freeBuiltin "Double/show" -> True)) (DoubleLit (DhallDouble n)) ->
                         pure (TextLit (Chunks [] (Text.pack (show n))))
-                    App (App (Var (V "List/build" 0)) _A₀) g -> loop (App (App (App g list) cons) nil)
+                    App (App ((freeBuiltin "List/build" -> True)) _A₀) g -> loop binders (App (App (App g list) cons) nil)
                       where
                         _A₁ = Syntax.shift 1 "a" _A₀
 
@@ -284,32 +292,32 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                                 )
 
                         nil = ListLit (Just (App List _A₀)) empty
-                    App (App (App (App (App (Var (V "List/fold" 0)) _) (ListLit _ xs)) t) cons) nil -> do
-                      t' <- loop t
+                    App (App (App (App (App ((freeBuiltin "List/fold" -> True)) _) (ListLit _ xs)) t) cons) nil -> do
+                      t' <- loop binders t
                       if boundedType t' then strict else lazy
                       where
                         strict =       foldr strictCons strictNil xs
-                        lazy   = loop (foldr   lazyCons   lazyNil xs)
+                        lazy   = loop binders (foldr   lazyCons   lazyNil xs)
 
-                        strictNil = loop nil
+                        strictNil = loop binders nil
                         lazyNil   =      nil
 
                         strictCons y ys =
-                          App (App cons y) <$> ys >>= loop
+                          App (App cons y) <$> ys >>= (loop binders)
                         lazyCons   y ys =       App (App cons y) ys
-                    App (App (Var (V "List/length" 0)) _) (ListLit _ ys) ->
+                    App (App ((freeBuiltin "List/length" -> True)) _) (ListLit _ ys) ->
                         pure (NaturalLit (fromIntegral (Data.Sequence.length ys)))
-                    App (App (Var (V "List/head" 0)) t) (ListLit _ ys) -> loop o
+                    App (App ((freeBuiltin "List/head" -> True)) t) (ListLit _ ys) -> loop binders o
                       where
                         o = case Data.Sequence.viewl ys of
                                 y :< _ -> Some y
                                 _      -> App None t
-                    App (App (Var (V "List/last" 0)) t) (ListLit _ ys) -> loop o
+                    App (App ((freeBuiltin "List/last" -> True)) t) (ListLit _ ys) -> loop binders o
                       where
                         o = case Data.Sequence.viewr ys of
                                 _ :> y -> Some y
                                 _      -> App None t
-                    App (App (Var (V "List/indexed" 0)) _A₀) (ListLit _ as₀) -> loop (ListLit t as₁)
+                    App (App ((freeBuiltin "List/indexed" -> True)) _A₀) (ListLit _ as₀) -> loop binders (ListLit t as₁)
                       where
                         as₁ = Data.Sequence.mapWithIndex adapt as₀
 
@@ -328,18 +336,18 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                             kvs = [ ("index", Syntax.makeRecordField $ NaturalLit (fromIntegral n))
                                   , ("value", Syntax.makeRecordField a_)
                                   ]
-                    App (App (Var (V "List/reverse" 0)) _) (ListLit t xs) ->
-                        loop (ListLit t (Data.Sequence.reverse xs))
-                    App (Var (V "Text/show" 0)) (TextLit (Chunks [] oldText)) ->
-                        loop (TextLit (Chunks [] newText))
+                    App (App ((freeBuiltin "List/reverse" -> True)) _) (ListLit t xs) ->
+                        loop binders (ListLit t (Data.Sequence.reverse xs))
+                    App ((freeBuiltin "Text/show" -> True)) (TextLit (Chunks [] oldText)) ->
+                        loop binders (TextLit (Chunks [] newText))
                       where
                         newText = Eval.textShow oldText
                     App
-                        (App (App (Var (V "Text/replace" 0)) (TextLit (Chunks [] ""))) _)
+                        (App (App ((freeBuiltin "Text/replace" -> True)) (TextLit (Chunks [] ""))) _)
                         haystack ->
                             return haystack
                     App (App
-                            (App (Var (V "Text/replace" 0)) (TextLit (Chunks [] needleText)))
+                            (App ((freeBuiltin "Text/replace" -> True)) (TextLit (Chunks [] needleText)))
                             replacement
                         )
                         (TextLit (Chunks [] lastText)) -> do
@@ -354,33 +362,33 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                                                 (Text.length needleText)
                                                 suffix
 
-                                    loop (TextAppend (TextLit (Chunks [(prefix, replacement)] "")) (App (App (App (Var (V "Text/replace" 0)) (TextLit (Chunks [] needleText))) replacement) (TextLit (Chunks [] remainder))))
-                    App (Var (V "Date/show" 0)) (DateLiteral date) ->
-                        loop (TextLit (Chunks [] text))
+                                    loop binders (TextAppend (TextLit (Chunks [(prefix, replacement)] "")) (App (App (App (freeVar "Text/replace") (TextLit (Chunks [] needleText))) replacement) (TextLit (Chunks [] remainder))))
+                    App ((freeBuiltin "Date/show" -> True)) (DateLiteral date) ->
+                        loop binders (TextLit (Chunks [] text))
                       where
                         text = Eval.dateShow date
-                    App (Var (V "Time/show" 0)) (TimeLiteral hh mm ss frac precision) ->
-                        loop (TextLit (Chunks [] text))
+                    App ((freeBuiltin "Time/show" -> True)) (TimeLiteral hh mm ss frac precision) ->
+                        loop binders (TextLit (Chunks [] text))
                       where
                         text = Eval.timeShow hh mm ss frac precision
-                    App (Var (V "TimeZone/show" 0)) (TimeZoneLiteral timezone) ->
-                        loop (TextLit (Chunks [] text))
+                    App ((freeBuiltin "TimeZone/show" -> True)) (TimeZoneLiteral timezone) ->
+                        loop binders (TextLit (Chunks [] text))
                       where
                         text = Eval.timezoneShow timezone
                     _ -> do
                         res2 <- ctx (App f' a')
                         case res2 of
                             Nothing -> pure (App f' a')
-                            Just app' -> loop app'
-          Let (Binding _ f _ _ _ r) b -> loop b''
+                            Just app' -> loop binders app'
+          Let (Binding _ f _ _ _ r) b -> loop binders b''
             where
               r'  = Syntax.shift   1  (V f 0) r
               b'  = subst (V f 0) r' b
               b'' = Syntax.shift (-1) (V f 0) b'
-          Annot x _ -> loop x
+          Annot x _ -> loop binders x
           Bool -> pure Bool
           BoolLit b -> pure (BoolLit b)
-          BoolAnd x y -> decide <$> loop x <*> loop y
+          BoolAnd x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (BoolLit True )  r              = r
               decide (BoolLit False)  _              = BoolLit False
@@ -389,7 +397,7 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
               decide  l               r
                   | Eval.judgmentallyEqual l r = l
                   | otherwise                  = BoolAnd l r
-          BoolOr x y -> decide <$> loop x <*> loop y
+          BoolOr x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (BoolLit False)  r              = r
               decide (BoolLit True )  _              = BoolLit True
@@ -398,7 +406,7 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
               decide  l               r
                   | Eval.judgmentallyEqual l r = l
                   | otherwise                  = BoolOr l r
-          BoolEQ x y -> decide <$> loop x <*> loop y
+          BoolEQ x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (BoolLit True )  r              = r
               decide  l              (BoolLit True ) = l
@@ -406,7 +414,7 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
               decide  l               r
                   | Eval.judgmentallyEqual l r = BoolLit True
                   | otherwise                  = BoolEQ l r
-          BoolNE x y -> decide <$> loop x <*> loop y
+          BoolNE x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (BoolLit False)  r              = r
               decide  l              (BoolLit False) = l
@@ -414,7 +422,7 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
               decide  l               r
                   | Eval.judgmentallyEqual l r = BoolLit False
                   | otherwise                  = BoolNE l r
-          BoolIf bool true false -> decide <$> loop bool <*> loop true <*> loop false
+          BoolIf bool true false -> decide <$> loop binders bool <*> loop binders true <*> loop binders false
             where
               decide (BoolLit True )  l              _              = l
               decide (BoolLit False)  _              r              = r
@@ -426,13 +434,13 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
           BytesLit b -> pure (BytesLit b)
           Natural -> pure Natural
           NaturalLit n -> pure (NaturalLit n)
-          NaturalPlus x y -> decide <$> loop x <*> loop y
+          NaturalPlus x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (NaturalLit 0)  r             = r
               decide  l             (NaturalLit 0) = l
               decide (NaturalLit m) (NaturalLit n) = NaturalLit (m + n)
               decide  l              r             = NaturalPlus l r
-          NaturalTimes x y -> decide <$> loop x <*> loop y
+          NaturalTimes x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (NaturalLit 1)  r             = r
               decide  l             (NaturalLit 1) = l
@@ -455,11 +463,11 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                 ((++ [Chunks [] z]) . concat) <$> traverse process xys
 
               process (x, y) = do
-                y' <- loop y
+                y' <- loop binders y
                 case y' of
                   TextLit c -> pure [Chunks [] x, c]
                   _         -> pure [Chunks [(x, y')] mempty]
-          TextAppend x y -> loop (TextLit (Chunks [("", x), ("", y)] ""))
+          TextAppend x y -> loop binders (TextLit (Chunks [("", x), ("", y)] ""))
           Date ->
               pure Date
           DateLiteral d ->
@@ -477,9 +485,9 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
               | Data.Sequence.null es -> ListLit <$> t' <*> pure Data.Sequence.empty
               | otherwise             -> ListLit Nothing <$> es'
             where
-              t'  = traverse loop t
-              es' = traverse loop es
-          ListAppend x y -> decide <$> loop x <*> loop y
+              t'  = traverse (loop binders) t
+              es' = traverse (loop binders) es
+          ListAppend x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (ListLit _ m)  r            | Data.Sequence.null m = r
               decide  l            (ListLit _ n) | Data.Sequence.null n = l
@@ -488,20 +496,20 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
           Optional -> pure Optional
           Some a -> Some <$> a'
             where
-              a' = loop a
+              a' = loop binders a
           None -> pure None
           Record kts -> Record . Dhall.Map.sort <$> kts'
             where
-              f (RecordField s0 expr s1 s2) = (\expr' -> RecordField s0 expr' s1 s2) <$> loop expr
+              f (RecordField s0 expr s1 s2) = (\expr' -> RecordField s0 expr' s1 s2) <$> loop binders expr
               kts' = traverse f kts
           RecordLit kvs -> RecordLit . Dhall.Map.sort <$> kvs'
             where
-              f (RecordField s0 expr s1 s2) = (\expr' -> RecordField s0 expr' s1 s2) <$> loop expr
+              f (RecordField s0 expr s1 s2) = (\expr' -> RecordField s0 expr' s1 s2) <$> loop binders expr
               kvs' = traverse f kvs
           Union kts -> Union . Dhall.Map.sort <$> kts'
             where
-              kts' = traverse (traverse loop) kts
-          Combine cs mk x y -> decide <$> loop x <*> loop y
+              kts' = traverse (traverse (loop binders)) kts
+          Combine cs mk x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (RecordLit m) r | Data.Foldable.null m =
                   r
@@ -514,7 +522,7 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                     Syntax.makeRecordField $ decide expr expr'
               decide l r =
                   Combine cs mk l r
-          CombineTypes cs x y -> decide <$> loop x <*> loop y
+          CombineTypes cs x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (Record m) r | Data.Foldable.null m =
                   r
@@ -527,7 +535,7 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                     Syntax.makeRecordField $ decide expr expr'
               decide l r =
                   CombineTypes cs l r
-          Prefer cs _ x y -> decide <$> loop x <*> loop y
+          Prefer cs _ x y -> decide <$> loop binders x <*> loop binders y
             where
               decide (RecordLit m) r | Data.Foldable.null m =
                   r
@@ -540,13 +548,13 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
               decide l r =
                   Prefer cs PreferFromSource l r
           RecordCompletion x y ->
-              loop (Annot (Prefer mempty PreferFromCompletion (Field x def) y) (Field x typ))
+              loop binders (Annot (Prefer mempty PreferFromCompletion (Field x def) y) (Field x typ))
             where
               def = Syntax.makeFieldSelection "default"
               typ = Syntax.makeFieldSelection "Type"
           Merge x y t      -> do
-              x' <- loop x
-              y' <- loop y
+              x' <- loop binders x
+              y' <- loop binders y
               case x' of
                   RecordLit kvsX ->
                       case y' of
@@ -562,13 +570,13 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                               case Dhall.Map.lookup kY ktsY of
                                   Just (Just _) ->
                                       case recordFieldValue <$> Dhall.Map.lookup kY kvsX of
-                                          Just vX -> loop (App vX vY)
+                                          Just vX -> loop binders (App vX vY)
                                           Nothing -> Merge x' y' <$> t'
                                   _ ->
                                       Merge x' y' <$> t'
                           Some a ->
                               case recordFieldValue <$> Dhall.Map.lookup "Some" kvsX of
-                                  Just vX -> loop (App vX a)
+                                  Just vX -> loop binders (App vX a)
                                   Nothing -> Merge x' y' <$> t'
                           App None _ ->
                               case recordFieldValue <$> Dhall.Map.lookup "None" kvsX of
@@ -577,10 +585,10 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                           _ -> Merge x' y' <$> t'
                   _ -> Merge x' y' <$> t'
             where
-              t' = traverse loop t
+              t' = traverse (loop binders) t
           ToMap x t        -> do
-              x' <- loop x
-              t' <- traverse loop t
+              x' <- loop binders x
+              t' <- traverse (loop binders) t
               case x' of
                   RecordLit kvsX -> do
                       let entry (key, value) =
@@ -603,7 +611,7 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                   _ ->
                       return (ToMap x' t')
           ShowConstructor x -> do
-              x' <- loop x
+              x' <- loop binders x
               return $ case x' of
                   Field (Union ktsY) (Syntax.fieldSelectionLabel -> kY) ->
                       case Dhall.Map.lookup kY ktsY of
@@ -621,62 +629,62 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
           Field r k@FieldSelection{fieldSelectionLabel = x}        -> do
               let singletonRecordLit v = RecordLit (Dhall.Map.singleton x v)
 
-              r' <- loop r
+              r' <- loop binders r
               case r' of
                   RecordLit kvs ->
                       case Dhall.Map.lookup x kvs of
                           Just v  -> pure $ recordFieldValue v
-                          Nothing -> Field <$> (RecordLit <$> traverse (Syntax.recordFieldExprs loop) kvs) <*> pure k
-                  Project r_ _ -> loop (Field r_ k)
+                          Nothing -> Field <$> (RecordLit <$> traverse (Syntax.recordFieldExprs (loop binders)) kvs) <*> pure k
+                  Project r_ _ -> loop binders (Field r_ k)
                   Prefer cs _ (RecordLit kvs) r_ -> case Dhall.Map.lookup x kvs of
                       Just v -> pure (Field (Prefer cs PreferFromSource (singletonRecordLit v) r_) k)
-                      Nothing -> loop (Field r_ k)
+                      Nothing -> loop binders (Field r_ k)
                   Prefer _ _ l (RecordLit kvs) -> case Dhall.Map.lookup x kvs of
                       Just v -> pure $ recordFieldValue v
-                      Nothing -> loop (Field l k)
+                      Nothing -> loop binders (Field l k)
                   Combine cs m (RecordLit kvs) r_ -> case Dhall.Map.lookup x kvs of
                       Just v -> pure (Field (Combine cs m (singletonRecordLit v) r_) k)
-                      Nothing -> loop (Field r_ k)
+                      Nothing -> loop binders (Field r_ k)
                   Combine cs m l (RecordLit kvs) -> case Dhall.Map.lookup x kvs of
                       Just v -> pure (Field (Combine cs m l (singletonRecordLit v)) k)
-                      Nothing -> loop (Field l k)
+                      Nothing -> loop binders (Field l k)
                   _ -> pure (Field r' k)
           Project x (Left fields)-> do
-              x' <- loop x
+              x' <- loop binders x
               let fieldsSet = Data.Set.fromList fields
               case x' of
                   RecordLit kvs ->
                       pure (RecordLit (Dhall.Map.restrictKeys kvs fieldsSet))
                   Project y _ ->
-                      loop (Project y (Left fields))
+                      loop binders (Project y (Left fields))
                   Prefer cs _ l (RecordLit rKvs) -> do
                       let rKs = Dhall.Map.keysSet rKvs
                       let l' = Project l (Left (Data.Set.toList (Data.Set.difference fieldsSet rKs)))
                       let r' = RecordLit (Dhall.Map.restrictKeys rKvs fieldsSet)
-                      loop (Prefer cs PreferFromSource l' r')
+                      loop binders (Prefer cs PreferFromSource l' r')
                   _ | null fields -> pure (RecordLit mempty)
                     | otherwise   -> pure (Project x' (Left (Data.Set.toList (Data.Set.fromList fields))))
           Project r (Right e1) -> do
-              e2 <- loop e1
+              e2 <- loop binders e1
 
               case e2 of
                   Record kts ->
-                      loop (Project r (Left (Data.Set.toList (Dhall.Map.keysSet kts))))
+                      loop binders (Project r (Left (Data.Set.toList (Dhall.Map.keysSet kts))))
                   _ -> do
-                      r' <- loop r
+                      r' <- loop binders r
                       pure (Project r' (Right e2))
           Assert t -> do
-              t' <- loop t
+              t' <- loop binders t
 
               pure (Assert t')
           Equivalent cs l r -> do
-              l' <- loop l
-              r' <- loop r
+              l' <- loop binders l
+              r' <- loop binders r
 
               pure (Equivalent cs l' r')
           With r ks v -> do
-              r' <- loop r
-              v' <- loop v
+              r' <- loop binders r
+              v' <- loop binders v
 
               case r' of
                   RecordLit kvs ->
@@ -689,7 +697,7 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                                           Nothing  -> RecordLit mempty
                                           Just val -> Syntax.recordFieldValue val
 
-                              e₂ <- loop (With e₁ (k₁ :| ks') v')
+                              e₂ <- loop binders (With e₁ (k₁ :| ks') v')
 
                               return (RecordLit (Dhall.Map.insert k₀ (Syntax.makeRecordField e₂) kvs))
                           WithQuestion :| _ -> do
@@ -699,7 +707,7 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                           WithQuestion :| [] -> do
                               return (Some v')
                           WithQuestion :| k : ks' -> do
-                              w <- loop (With t (k :| ks') v)
+                              w <- loop binders (With t (k :| ks') v)
                               return (Some w)
                           WithLabel _ :| _ ->
                               return (With r' ks v')
@@ -711,8 +719,8 @@ normalizeWithM ctx e0 = fmap (Syntax.renote . Syntax.denote) (loop (Syntax.denot
                               return (With r' ks v')
                   _ ->
                       return (With r' ks v')
-          Note _ e' -> loop e'
-          ImportAlt l _r -> loop l
+          Note _ e' -> loop binders e'
+          ImportAlt l _r -> loop binders l
           Embed a -> pure (Embed a)
 
 -- | Use this to wrap you embedded functions (see `normalizeWith`) to make them
