@@ -341,15 +341,24 @@ reports that error.
 would exceed a size limit. The `dhall` command uses that for
 `--max-output-size`.
 
-`--cse` (and the matching REPL flags) shrink pretty-printed normal forms by
-hoisting duplicated subexpressions into `let` bindings. By default the
-interpreter β-normalizes first, then runs CSE inside each lexical scope.
-`--cse-before-normalize` reverses that order. `--cse-min-size` ignores small
-duplicates (default: three syntax nodes). This pass is independent of
-`dhall format` / `dhall lint` and of `--check` on those subcommands: format
-and lint still compare the source text, while `--cse` only affects rendered
-eval output (`dhall`, `dhall normalize`, `dhall type`, the REPL, and LSP
-hovers or normalize-selection edits).
+`--cse` (and the same flags on `dhall repl`) rewrites text as it is printed.
+The command first builds the term it will show. `dhall`, `dhall normalize`,
+`dhall type`, and the REPL show a β-normal form. `dhall resolve` shows the
+import-resolved expression, still carrying `let`s. CSE then hoists duplicated
+subexpressions in that term into `let` bindings, one scope at a time. It does
+not β-normalize again. Normalization substitutes every `let`, so a second
+normalization would inline those bindings and restore the copies. Evaluation
+itself is unchanged: the pass runs only in the pretty-printer.
+
+`--cse-min-size` sets the minimum size of a duplicate (default 3), counting
+each expression node and each union alternative. `--cse-before-normalize`
+is accepted and ignored. Every print path skips CSE's own normalization
+step because the command has already produced the term to display.
+
+`dhall format`, `dhall lint`, and `--check` on those commands compare source
+text and do not run CSE. The evaluation benchmarks call `normalize` and
+`normalizeLoaded` and keep the resulting expression. They do not go through
+this pretty-printer, so they never run CSE.
 
 `alphaBetaNormalForIntegrityHash` produces the fully simplified form whose
 hash is the integrity hash:

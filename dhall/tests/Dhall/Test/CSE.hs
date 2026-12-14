@@ -35,34 +35,19 @@ getTests = do
 
 thresholdTests :: TestTree
 thresholdTests =
-    Tasty.HUnit.testCase "minimum node threshold" $ do
-        let inputFile = "./tests/Dhall/Test/CSE/threshold0A.dhall"
-
-        inputText <- Text.IO.readFile inputFile
-
-        (_, parsedInput) <- Core.throws (Parser.exprAndHeaderFromText mempty inputText)
-
-        let denotedInput = Core.denote parsedInput
-
-        let hugeThreshold =
-                Core.cse
-                    (Core.defaultCSEOptions { Core.cseMinNodes = 100 })
-                    denotedInput
-
-        let smallPairs =
-                Core.cse
-                    (Core.defaultCSEOptions { Core.cseMinNodes = 2 })
-                    denotedInput
-
-        Tasty.HUnit.assertEqual
-            "small duplicates should be ignored with a large threshold"
-            (format denotedInput)
-            (format hugeThreshold)
-
-        Tasty.HUnit.assertEqual
-            "identical leaves below the default threshold stay duplicated"
-            (format denotedInput)
-            (format smallPairs)
+    Tasty.testGroup "minimum size"
+        [ staysUnchanged "high threshold excludes a repeated union"
+            100 "[ < A | B | C >.A, < A | B | C >.B ]"
+        , staysUnchanged "default threshold excludes two-node expressions"
+            (Core.cseMinNodes Core.defaultCSEOptions) "[ Some 1, Some 1 ]"
+        ]
+  where
+    staysUnchanged name minSize source = Tasty.HUnit.testCase name $ do
+        (_, parsed) <- Core.throws (Parser.exprAndHeaderFromText mempty source)
+        let input = Core.denote parsed
+            opts = Core.defaultCSEOptions { Core.cseMinNodes = minSize }
+        Tasty.HUnit.assertEqual "CSE should leave the input unchanged"
+            (format input) (format (Core.cse opts input))
 
 format :: Core.Expr Void Core.Import -> Text
 format expr =
@@ -93,3 +78,5 @@ cseTest prefix =
         let message = "The CSE'd expression did not match the expected output"
 
         Tasty.HUnit.assertEqual message expectedText actualText
+        Tasty.HUnit.assertBool "CSE changed the expression's meaning"
+            (Core.judgmentallyEqual denotedInput actualExpression)

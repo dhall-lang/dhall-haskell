@@ -313,12 +313,12 @@ parseOptions =
                     (   Options.Applicative.long "cse-min-size"
                     <>  Options.Applicative.metavar "NODES"
                     <>  Options.Applicative.help
-                            "Minimum syntax-tree size for a duplicate to be hoisted (with --cse)"
+                            "Minimum size to hoist with --cse (counts expression nodes and union alternatives)"
                     )
                 )
             <*> switch
                     "cse-before-normalize"
-                    "Apply CSE before β-normalization (default: normalize first, then CSE)"
+                    "Ignored: CSE rewrites the printed term and does not normalize it again"
       where
         makeCSEOptions enabled minSize beforeNorm
             | enabled =
@@ -1015,7 +1015,13 @@ command (Options {..}) = do
                         OutputFile file_ ->
                             writeDocToFile
                                 file_
-                                (Dhall.Pretty.prettyCharacterSet characterSet annotatedExpression)
+                                ( Dhall.Pretty.prettyCharacterSet
+                                    characterSet
+                                    ( Dhall.Core.prettyWithCSE
+                                        (Dhall.Core.cseAfterNormalization cse)
+                                        annotatedExpression
+                                    )
+                                )
 
             let evalShared = do
                     let (normalForm, quoteCut) =
@@ -1218,10 +1224,14 @@ command (Options {..}) = do
                     Nothing ->
                         render System.IO.stdout characterSet inferredType
                     Just nbytes -> do
+                        let displayed =
+                                Dhall.Core.prettyWithCSE
+                                    (Dhall.Core.cseAfterNormalization cse)
+                                    inferredType
                         let doc =
                                 Dhall.Pretty.prettyCharacterSet
                                     characterSet
-                                    inferredType
+                                    displayed
                         case prettyBounded nbytes doc of
                             Truncated text -> do
                                 Data.Text.IO.hPutStrLn System.IO.stdout text

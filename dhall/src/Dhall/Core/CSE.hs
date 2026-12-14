@@ -1,11 +1,13 @@
 {-# LANGUAGE LambdaCase        #-}
+{-# LANGUAGE NamedFieldPuns    #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Common subexpression elimination for Dhall 'Expr's.
 --
---   Used by @dhall --cse@, the REPL, and the language server to shrink
---   repeated structure in pretty-printed output.
+--   @dhall --cse@, the REPL, and the language server apply this while
+--   printing a term the command has already produced.  That pass does not
+--   β-normalize again: normalization would substitute the new @let@s.
 
 module Dhall.Core.CSE
     ( CSEOptions (..)
@@ -18,6 +20,7 @@ module Dhall.Core.CSE
 
 import Data.Map.Strict (Map)
 import Data.HashSet    (HashSet)
+import Data.Monoid     (Sum (..))
 import Data.Text       (Text)
 import Data.Void       (Void)
 import Dhall.Normalize (normalize)
@@ -47,12 +50,13 @@ import qualified Lens.Micro      as Lens
 
 -- | Options controlling common subexpression elimination.
 data CSEOptions = CSEOptions
-    { -- | Minimum number of syntax nodes in a candidate (including the
-      --   root of the subtree).  Defaults to @3@.
+    { -- | Minimum size of a candidate, counting each expression node
+      --   and each union alternative.  Defaults to @3@.
       cseMinNodes :: !Int
-      -- | Run β-normalization before eliminating duplicates.  Defaults to
-      --   @True@ because duplicates in normal forms are more likely to be
-      --   structurally equal.
+      -- | When 'csePrepare' is called directly, run β-normalization before
+      --   eliminating duplicates.  Command-line, REPL, and LSP printing force
+      --   this to 'False': they CSE the term already produced for display and
+      --   do not normalize again.
     , cseNormalizeFirst :: !Bool
     }
     deriving (Eq, Show)
@@ -70,27 +74,31 @@ defaultCSEOptions =
     new top-level @let@ when there is no enclosing binder).
 -}
 cse :: forall a. Ord a => CSEOptions -> Expr Void a -> Expr Void a
-cse opts = transformScopes
+cse opts = transformScope
   where
-    transformScopes :: Expr Void a -> Expr Void a
-    transformScopes expr = case expr of
+    transformScope = eliminateInScope opts . prepare
+
+    -- Walk within one scope without running elimination on every subtree.
+    -- Only a binder's body is in a new scope; its value or type is not.
+    prepare :: Expr Void a -> Expr Void a
+    prepare expr = case expr of
         Let binding body ->
             Let
-                (Lens.over bindingExprs transformScopes binding)
-                (eliminateInScope opts (transformScopes body))
+                (Lens.over bindingExprs prepare binding)
+                (transformScope body)
 
         Lam cs fb body ->
             Lam cs
-                (Lens.over functionBindingExprs transformScopes fb)
-                (eliminateInScope opts (transformScopes body))
+                (Lens.over functionBindingExprs prepare fb)
+                (transformScope body)
 
         Pi cs x ty body ->
             Pi cs x
-                (transformScopes ty)
-                (eliminateInScope opts (transformScopes body))
+                (prepare ty)
+                (transformScope body)
 
         other ->
-            eliminateInScope opts (mapScopeChildren transformScopes other)
+            mapScopeChildren prepare other
 
 csePrepare :: Ord a => CSEOptions -> Expr Void a -> Expr Void a
 csePrepare opts expr =
@@ -118,7 +126,7 @@ cseAfterNormalization =
 
 eliminateInScope :: forall a. Ord a => CSEOptions -> Expr Void a -> Expr Void a
 eliminateInScope opts expr =
-    go freshNames candidates expr
+    go freshNames candidates [] expr
   where
     counts :: Map (Expr Void a) Int
     counts =
@@ -128,8 +136,7 @@ eliminateInScope opts expr =
             ]
 
     usedNames :: HashSet Text
-    usedNames =
-        HashSet.unions (fmap exprNames (foldScopeSubtrees (:[]) expr))
+    usedNames = foldScopeSubtrees exprNames expr
 
     reservedNames = usedNames `HashSet.union` reservedIdentifiers
 
@@ -140,35 +147,38 @@ eliminateInScope opts expr =
     minNodes = max 1 (cseMinNodes opts)
 
     candidates =
-        List.sortBy (Ord.comparing (Ord.Down . exprSize))
-            [ e
+        map snd $ List.sortOn (Ord.Down . fst)
+            [ (size, e)
             | (e, count) <- Map.toList counts
             , count >= 2
             , shouldExtract e
-            , exprSize e >= minNodes
+            , let size = exprSize e
+            , size >= minNodes
             ]
 
-    go :: [Text] -> [Expr Void a] -> Expr Void a -> Expr Void a
-    go _              []                 current = current
-    go []             _                  current = current
-    go (name : names) (candidate : rest) current =
-        if countInScope candidate current >= 2
-        then
-            let body =
-                    replaceInScope candidate (Var (V name 0)) current
-
-                newExpr = Let (makeBinding name candidate) body
-            in
-                go names rest newExpr
-        else
-            go (name : names) rest current
+    -- Keep generated bindings separate until this scope is finished.
+    -- Otherwise the next pass would stop at the very let we just added.
+    go :: [Text] -> [Expr Void a] -> [Binding Void a] -> Expr Void a -> Expr Void a
+    go (name : names) (candidate : rest) bindings current
+        | occurrences >= 2 =
+            go names rest
+                (makeBinding name candidate : map (Lens.over bindingExprs replace) bindings)
+                (replace current)
+        | otherwise =
+            go (name : names) rest bindings current
+      where
+        occurrences = countInScope candidate current
+            + sum [ countInScope candidate (value binding) | binding <- bindings ]
+        replace = replaceInScope candidate (Var (V name 0))
+    go _ _ bindings current = foldr Let current bindings
 
 -- ---------------------------------------------------------------------------
 -- Scope-bounded traversals
 -- ---------------------------------------------------------------------------
 
--- | Map a function over child expressions in the current scope (do not
---   descend into nested @let@/@λ@/@Π@ bodies).
+-- | Apply @f@ to each immediate child expression in the current scope.
+--   Nested @let@, @λ@, and @Π@ nodes are handed to @f@ whole, so @f@ can
+--   decide whether to enter the new scope.
 mapScopeChildren :: (Expr Void a -> Expr Void a) -> Expr Void a -> Expr Void a
 mapScopeChildren f = \case
     letBinding@Let {} ->
@@ -181,114 +191,105 @@ mapScopeChildren f = \case
         f piBinding
 
     App a b ->
-        App (mapScopeChildren f a) (mapScopeChildren f b)
+        App (f a) (f b)
 
-    Field e lbl ->
-        Field (mapScopeChildren f e) lbl
+    Field e label ->
+        Field (f e) label
 
     Annot e ty ->
-        Annot (mapScopeChildren f e) (mapScopeChildren f ty)
+        Annot (f e) (f ty)
 
     BoolAnd a b ->
-        BoolAnd (mapScopeChildren f a) (mapScopeChildren f b)
+        BoolAnd (f a) (f b)
 
     BoolOr a b ->
-        BoolOr (mapScopeChildren f a) (mapScopeChildren f b)
+        BoolOr (f a) (f b)
 
     BoolEQ a b ->
-        BoolEQ (mapScopeChildren f a) (mapScopeChildren f b)
+        BoolEQ (f a) (f b)
 
     BoolNE a b ->
-        BoolNE (mapScopeChildren f a) (mapScopeChildren f b)
+        BoolNE (f a) (f b)
 
     BoolIf c l r ->
-        BoolIf
-            (mapScopeChildren f c)
-            (mapScopeChildren f l)
-            (mapScopeChildren f r)
+        BoolIf (f c) (f l) (f r)
 
     TextAppend a b ->
-        TextAppend (mapScopeChildren f a) (mapScopeChildren f b)
+        TextAppend (f a) (f b)
 
     NaturalPlus a b ->
-        NaturalPlus (mapScopeChildren f a) (mapScopeChildren f b)
+        NaturalPlus (f a) (f b)
 
     NaturalTimes a b ->
-        NaturalTimes (mapScopeChildren f a) (mapScopeChildren f b)
+        NaturalTimes (f a) (f b)
 
     ListAppend a b ->
-        ListAppend (mapScopeChildren f a) (mapScopeChildren f b)
+        ListAppend (f a) (f b)
 
     Some e ->
-        Some (mapScopeChildren f e)
+        Some (f e)
 
     Combine cs lbl l r ->
-        Combine cs lbl (mapScopeChildren f l) (mapScopeChildren f r)
+        Combine cs lbl (f l) (f r)
 
     CombineTypes cs l r ->
-        CombineTypes cs (mapScopeChildren f l) (mapScopeChildren f r)
+        CombineTypes cs (f l) (f r)
 
     Prefer cs ann l r ->
-        Prefer cs ann (mapScopeChildren f l) (mapScopeChildren f r)
+        Prefer cs ann (f l) (f r)
 
     RecordCompletion r ty ->
-        RecordCompletion (mapScopeChildren f r) (mapScopeChildren f ty)
+        RecordCompletion (f r) (f ty)
 
     Merge h t u ->
-        Merge
-            (mapScopeChildren f h)
-            (mapScopeChildren f t)
-            (fmap (mapScopeChildren f) u)
+        Merge (f h) (f t) (fmap f u)
 
     ToMap r ty ->
-        ToMap (mapScopeChildren f r) (fmap (mapScopeChildren f) ty)
+        ToMap (f r) (fmap f ty)
 
     ShowConstructor e ->
-        ShowConstructor (mapScopeChildren f e)
+        ShowConstructor (f e)
 
     Project r fields ->
-        Project (mapScopeChildren f r) (fmap (mapScopeChildren f) fields)
+        Project (f r) (fmap f fields)
 
     Assert e ->
-        Assert (mapScopeChildren f e)
+        Assert (f e)
 
     Equivalent cs a b ->
-        Equivalent cs (mapScopeChildren f a) (mapScopeChildren f b)
+        Equivalent cs (f a) (f b)
 
-    With base components tail ->
-        With
-            (mapScopeChildren f base)
-            components
-            (mapScopeChildren f tail)
+    With base components replacement ->
+        With (f base) components (f replacement)
 
     ImportAlt l r ->
-        ImportAlt (mapScopeChildren f l) (mapScopeChildren f r)
+        ImportAlt (f l) (f r)
 
     Record fields ->
         Record
             ( DhallMap.mapWithKey
-                (const (Lens.over recordFieldExprs (mapScopeChildren f)))
+                (const (Lens.over recordFieldExprs f))
                 fields
             )
 
     RecordLit fields ->
         RecordLit
             ( DhallMap.mapWithKey
-                (const (Lens.over recordFieldExprs (mapScopeChildren f)))
+                (const (Lens.over recordFieldExprs f))
                 fields
             )
 
     Union fields ->
-        Union (fmap (fmap (mapScopeChildren f)) fields)
+        Union (fmap (fmap f) fields)
 
     ListLit ty elems ->
-        ListLit (fmap (mapScopeChildren f) ty) (fmap (mapScopeChildren f) elems)
+        ListLit (fmap f ty) (fmap f elems)
 
     TextLit chunks ->
-        TextLit (Lens.over chunkExprs (mapScopeChildren f) chunks)
+        TextLit (Lens.over chunkExprs f chunks)
 
     Note s e ->
-        Note s (mapScopeChildren f e)
+        Note s (f e)
 
     leaf ->
         leaf
@@ -297,24 +298,27 @@ mapScopeChildren f = \case
 foldScopeSubtrees :: Monoid m => (Expr Void a -> m) -> Expr Void a -> m
 foldScopeSubtrees visit expr =
     visit expr <> case expr of
-        Let binding body ->
-            Lens.foldMapOf bindingExprs visit binding
-                <> foldScopeSubtrees visit body
+        -- The binding value is in this scope.  The body is a new scope:
+        -- a shadowed name in there is a different variable, so it must
+        -- not be counted together with this scope.
+        Let Binding{ annotation, value } _ ->
+            foldMap (foldScopeSubtrees visit . snd) annotation
+                <> foldScopeSubtrees visit value
 
-        Lam _ fb _ ->
-            Lens.foldMapOf functionBindingExprs visit fb
+        Lam _ FunctionBinding{ functionBindingAnnotation } _ ->
+            foldScopeSubtrees visit functionBindingAnnotation
 
         Pi _ _ ty _ ->
             foldScopeSubtrees visit ty
 
         Record fields ->
             foldMap
-                (Lens.foldMapOf recordFieldExprs visit . snd)
+                (Lens.foldMapOf recordFieldExprs (foldScopeSubtrees visit) . snd)
                 (DhallMap.toList fields)
 
         RecordLit fields ->
             foldMap
-                (Lens.foldMapOf recordFieldExprs visit . snd)
+                (Lens.foldMapOf recordFieldExprs (foldScopeSubtrees visit) . snd)
                 (DhallMap.toList fields)
 
         Union fields ->
@@ -325,12 +329,12 @@ foldScopeSubtrees visit expr =
                 <> foldMap (foldScopeSubtrees visit) elems
 
         TextLit chunks ->
-            Lens.foldMapOf chunkExprs visit chunks
+            Lens.foldMapOf chunkExprs (foldScopeSubtrees visit) chunks
 
         App a b ->
             foldScopeSubtrees visit a <> foldScopeSubtrees visit b
 
-        Field e lbl ->
+        Field e _label ->
             foldScopeSubtrees visit e
 
         Annot e ty ->
@@ -401,8 +405,8 @@ foldScopeSubtrees visit expr =
         Equivalent _ a b ->
             foldScopeSubtrees visit a <> foldScopeSubtrees visit b
 
-        With base _ tail ->
-            foldScopeSubtrees visit base <> foldScopeSubtrees visit tail
+        With base _ replacement ->
+            foldScopeSubtrees visit base <> foldScopeSubtrees visit replacement
 
         ImportAlt l r ->
             foldScopeSubtrees visit l <> foldScopeSubtrees visit r
@@ -556,7 +560,7 @@ foldScopeSubtrees visit expr =
 
 countInScope :: Eq a => Expr Void a -> Expr Void a -> Int
 countInScope target expr =
-    length [ () | sub <- foldScopeSubtrees (:[]) expr, sub == target ]
+    getSum (foldScopeSubtrees (Sum . fromEnum . (== target)) expr)
 
 replaceInScope
     :: Eq a
@@ -565,18 +569,20 @@ replaceInScope old new expr
     | expr == old = new
     | otherwise   =
         case expr of
+            -- Do not replace inside a nested body.  The same syntax there
+            -- can refer to a different binder.
             Let binding body ->
                 Let
                     (Lens.over bindingExprs (replaceInScope old new) binding)
-                    (replaceInScope old new body)
+                    body
 
             Lam cs fb body ->
-                Lam cs fb (replaceInScope old new body)
+                Lam cs
+                    (Lens.over functionBindingExprs (replaceInScope old new) fb)
+                    body
 
             Pi cs x ty body ->
-                Pi cs x
-                    (replaceInScope old new ty)
-                    (replaceInScope old new body)
+                Pi cs x (replaceInScope old new ty) body
 
             other ->
                 mapScopeChildren (replaceInScope old new) other
@@ -638,8 +644,16 @@ shouldExtract = \case
     Embed _               -> False
     _                     -> True
 
+-- | Weight of an expression for the size threshold.
+--
+--   A union alternative with no payload is not a child 'Expr', so a bare
+--   node count would treat @< A | B | C >@ as one node and skip it.  Each
+--   alternative adds one, which matches the text that gets repeated.
 exprSize :: Expr Void a -> Int
-exprSize = length . Lens.foldMapOf (Lens.cosmosOf subExpressions) (:[])
+exprSize = getSum . Lens.foldMapOf (Lens.cosmosOf subExpressions) weight
+  where
+    weight (Union fields) = Sum (1 + DhallMap.size fields)
+    weight _ = Sum 1
 
 exprNames :: Expr s a -> HashSet Text
 exprNames = \case
