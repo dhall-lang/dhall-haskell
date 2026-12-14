@@ -392,7 +392,7 @@ ctxToContext (Ctx {..}) = loop types
       where
         ns = typesToNames ts
 
-        t' = Dhall.Core.renote (Eval.quoteInRun ns t)
+        t' = Dhall.Core.renote (Eval.quoteExpr ns t)
     loop TypesEmpty = Dhall.Context.empty
 
 typesToNames :: Types a -> Names
@@ -1474,7 +1474,7 @@ infer typer = loop
 
         eval vs e = Eval.evalInRun vs (Dhall.Core.denote e)
 
-        quote ns value = Dhall.Core.renote (Eval.quoteInRun ns value)
+        quote ns value = Dhall.Core.renote (Eval.quoteExpr ns value)
 
 {-| `typeOf` is the same as `typeWith` with an empty context, meaning that the
     expression must be closed (i.e. no free variables), otherwise type-checking

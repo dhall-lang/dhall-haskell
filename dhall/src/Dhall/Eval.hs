@@ -58,6 +58,7 @@ module Dhall.Eval (
   , quoteToGraph
   , quoteToGraphInRun
   , quoteGraph
+  , quoteExpr
   , envNames
   , countNames
   , conv
@@ -1896,6 +1897,29 @@ quoteGraph b env0 val0 = do
 quoteBounded
     :: forall a. Eq a => Int -> Names -> Val a -> (Expr Void a, Bool)
 quoteBounded budget env0 val0 =
+    quoteLimited budget env0 val0
+
+-- | Structural quote with no intern table and no 'StableName' memo.
+--
+--   This is for typechecker-internal types: the lambda rule, context
+--   recovery, and error messages. 'normalize' and the type returned to
+--   callers stay on 'quote', which keeps sharing.
+--
+--   A quote whose rendered estimate exceeds 'quoteExprBudget' bytes is
+--   abandoned and quoted through the graph instead, so a large shared type
+--   is not copied.
+quoteExpr :: Eq a => Names -> Val a -> Expr Void a
+quoteExpr env val =
+    let (expr, cut) = quoteLimited quoteExprBudget env val
+    in  if cut then quoteInRun env val else expr
+
+-- | Estimated syntax bytes before 'quoteExpr' falls back to the graph quote.
+quoteExprBudget :: Int
+quoteExprBudget = 2048
+
+quoteLimited
+    :: forall a. Eq a => Int -> Names -> Val a -> (Expr Void a, Bool)
+quoteLimited budget env0 val0 =
     State.evalState (go env0 val0) budget
   where
     -- Punctuation, spaces, and a typical bit of indentation.  Payload length
