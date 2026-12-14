@@ -74,19 +74,11 @@ import Dhall.Eval hiding
 import Dhall.Eval
     ( Names (..)
     )
-import Dhall.Core.DAG
-    ( NodeId (..)
-    )
 import Dhall.Core.NormalForm (CanonicalGraph (..))
 import qualified Dhall.Core.NormalForm as NormalForm
 import qualified Dhall.Bounded as Bounded
 import Dhall.Eval.Run
     ( EnvId (..)
-    , InferKey (..)
-    , freshEnvId
-    , insertInferMemo
-    , internBody
-    , lookupInferMemo
     )
 import Dhall.Pretty                      (Ann, UnescapedLabel (..))
 import Dhall.Src                         (Src)
@@ -393,7 +385,7 @@ contextToCtx context = loop (Dhall.Context.toList context)
         Ctx Empty TypesEmpty
 
     loop ((x, t):rest) =
-        Ctx (skip vs x) (TypesBind (freshEnvId ()) ts x (Eval.evalInRun vs (Dhall.Core.denote t)))
+        Ctx (skip vs x) (TypesBind (EnvId 0) ts x (Eval.evalInRun vs (Dhall.Core.denote t)))
       where
         Ctx vs ts = loop rest
 
@@ -417,17 +409,13 @@ data Types a
     = TypesEmpty
     | TypesBind {-# UNPACK #-} !EnvId !(Types a) {-# UNPACK #-} !Text (Val a)
 
-typesId :: Types a -> EnvId
-typesId TypesEmpty          = EnvId 0
-typesId (TypesBind i _ _ _) = i
-
 data Ctx a = Ctx { values :: !(Environment a), types :: !(Types a) }
 
 addType :: Text -> Val a -> Ctx a -> Ctx a
-addType x t (Ctx vs ts) = Ctx (skip vs x) (TypesBind (freshEnvId ()) ts x t)
+addType x t (Ctx vs ts) = Ctx (skip vs x) (TypesBind (EnvId 0) ts x t)
 
 addTypeValue :: Text -> Val a -> Val a -> Ctx a -> Ctx a
-addTypeValue x t v (Ctx vs ts) = Ctx (extend vs x v) (TypesBind (freshEnvId ()) ts x t)
+addTypeValue x t v (Ctx vs ts) = Ctx (extend vs x v) (TypesBind (EnvId 0) ts x t)
 
 fresh :: Ctx a -> Text -> Val a
 fresh Ctx{..} x = VVar x (Eval.countNames x (Eval.envNames values))
@@ -462,18 +450,7 @@ infer typer = loop
        * Two primes (`x''`): An `Expr` generated from `quote`ing a `Val`
     -}
     loop :: Ctx a -> Expr s a -> Either (TypeError s a) (Val a)
-    loop ctx@Ctx{..} expression =
-        let nid = internBody (Dhall.Core.denote expression)
-            key = InferKey
-                (unNodeId nid)
-                (unEnvId (envId values))
-                (unEnvId (typesId types))
-        in  case lookupInferMemo key of
-                Just v  -> Right v
-                Nothing ->
-                    case loop1 ctx expression of
-                        Left err -> Left err
-                        Right v  -> Right (insertInferMemo key v)
+    loop = loop1
 
     loop1 :: Ctx a -> Expr s a -> Either (TypeError s a) (Val a)
     loop1 ctx@Ctx{..} expression = case expression of
