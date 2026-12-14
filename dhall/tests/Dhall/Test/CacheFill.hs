@@ -41,6 +41,7 @@ getTests = return
         , testCase "Hash on successful right branch is ignored" hashOnRightIsIgnoredTest
         , testCase "Opportunistic fill normalizes unhashed Code" fillFromUnnormalizedImportTest
         , testCase "Matching fill returns the semantic-cache normal form" fillReturnsNormalizedTermTest
+        , testCase "semanticCacheRoundTrip" semanticCacheRoundTripTest
         ])
 
 -- | Isolate each test in a fresh semantic cache directory.
@@ -172,7 +173,7 @@ fillThenHitTest = withTempCache $ \cacheDir -> do
     assertBool
         "semantic cache bytes are DAG CBOR, not tree CBOR"
         (ByteString.isInfixOf "Dhall-DAG" cachedBytes)
-    case DAGCBOR.decodeGraph cachedBytes of
+    case DAGCBOR.decodeGraph cachedBytes :: Either String (Core.CoreGraph Void) of
         Left err -> assertFailure err
         Right _  -> pure ()
 
@@ -333,6 +334,13 @@ fillFromUnnormalizedImportTest = withTempCache $ \cacheDir -> do
 -- anonymous @∀(_ : A) → B@ types instead of the named binders from the
 -- normalized lambda.
 fillReturnsNormalizedTermTest :: IO ()
+semanticCacheRoundTripTest :: IO ()
+semanticCacheRoundTripTest = withTempCache $ \_cacheDir -> do
+    let expr = Core.NaturalLit 1 :: Core.Expr Void Void
+    Import.writeExpressionToSemanticCache expr
+    decoded <- Import.decodeSemanticCache (Import.hashExpression expr)
+    assertEqual "decoded cache entry" (Just expr) decoded
+
 fillReturnsNormalizedTermTest = withTempCache $ \_cacheDir -> do
     let source =
             "let f : Natural → Natural = λ(n : Natural) → n in f"

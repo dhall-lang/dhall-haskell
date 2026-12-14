@@ -45,7 +45,6 @@ import System.FilePath ((</>))
 import Test.Tasty   (TestTree)
 import Test.Tasty.HUnit ((@?=))
 
-import qualified Dhall.Binary        as Binary
 import qualified Data.Sequence       as Seq
 import qualified Dhall.Core          as Core
 import qualified Dhall.Core.DAG.CBOR as CBOR
@@ -156,7 +155,7 @@ tests =
 
         , HUnit.testCase "identified values: sharing on/off same CBOR" $ do
             let e = repeatedOpenPlus
-                bytes g = Binary.encodeExpression (toSharedExpr g :: Expr Void Void)
+                bytes g = CBOR.encodeGraph (g :: CoreGraph Void)
             bytes (normalizeGraph e) @?= bytes (normalizeGraphWith SharingOff e)
 
         , HUnit.testCase "identified values: ValId is unobservable in Show" $ do
@@ -235,11 +234,36 @@ tests =
             Core.hashExpressionGraph (fromPure e)
                 @?= Import.hashExpression e
 
-        , HUnit.testCase "canonical graph hash is not the legacy tree hash" $ do
-            let e = denote (normalize (repeatedPlus 4) :: Expr Void Void)
-                g = fromPure e
-            HUnit.assertBool "shared tree must not hash like its expansion"
-                (CBOR.hashGraph g /= CBOR.hashGraphLegacy g)
+        , HUnit.testCase "DAG CBOR: record field order is stable" $ do
+            let parse src = case Parser.exprFromText "record" src of
+                    Left err -> error (show err)
+                    Right e ->
+                        denote (fmap (\_ -> error "import" :: Void) e)
+                left = fromPure (parse "{ b = 1, a = 2 }")
+                right = fromPure (parse "{ a = 2, b = 1 }")
+                bytes = CBOR.encodeGraph left
+            CBOR.encodeGraph right @?= bytes
+            case CBOR.decodeGraph bytes :: Either String (CoreGraph Void) of
+                Left err -> HUnit.assertFailure err
+                Right decoded -> CBOR.encodeGraph decoded @?= bytes
+
+        , HUnit.testCase "DAG CBOR: shared sum stays 21 nodes" $ do
+            let g = fromPure (repeatedPlus 20)
+                bytes = CBOR.encodeGraph g
+            uniqueNodes (graphMetrics g) @?= 21
+            case CBOR.decodeGraph bytes :: Either String (CoreGraph Void) of
+                Left err -> HUnit.assertFailure err
+                Right decoded -> do
+                    nodeCount decoded @?= 21
+                    CBOR.encodeGraph decoded @?= bytes
+            let presented =
+                    Core.presentationExpr (Core.CanonicalGraph g)
+                printed = pretty presented
+            HUnit.assertBool "presentation stays compact"
+                (Text.length printed < 1000)
+            case TypeCheck.typeOf presented of
+                Left err -> HUnit.assertFailure (show err)
+                Right _ -> pure ()
 
         , HUnit.testCase "presentation of a repeated record is smaller and uses let" $ do
             let item =
@@ -276,13 +300,14 @@ legacyWhitelist =
     , "Dhall/Core/DAG/CBOR.hs"
     , "Dhall/Core/CSE.hs"
     , "Dhall/Import.hs"
+    , "Dhall/Main.hs"
     , "Dhall/TH.hs"
     , "Dhall/Marshal/Decode.hs"
     , "Dhall/Import/Headers.hs"
     ]
 
 legacyNames :: [Text.Text]
-legacyNames = ["normalizeToExprLegacy", "toSharedExpr", "hashGraphLegacy"]
+legacyNames = ["normalizeToExprLegacy", "toSharedExpr"]
 
 legacyHits :: FilePath -> IO [String]
 legacyHits root = do

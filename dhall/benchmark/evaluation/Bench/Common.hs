@@ -63,8 +63,9 @@ import Test.Tasty.Bench
 import qualified Data.ByteString.Lazy as ByteString
 import qualified Data.Text.IO as Text.IO
 import qualified Dhall
-import qualified Dhall.Binary as Binary
 import qualified Dhall.Core as Core
+import qualified Dhall.Core.DAG as DAG
+import qualified Dhall.Core.DAG.CBOR as DAGCBOR
 import qualified Dhall.Import as Import
 import qualified Dhall.Parser as Parser
 import qualified Dhall.TypeCheck as TypeCheck
@@ -127,7 +128,7 @@ resolveWithCache settings parsed =
         parsed
 
 -- | Resolve imports with the semantic disk cache disabled (as with
--- @dhall --no-cache@). Semisemantic cache (@dhall-haskell-v2/@) is still read.
+-- @dhall --no-cache@). Semisemantic cache (@dhall-haskell-v3/@) is still read.
 -- Used for Mode A timed @resolve@ benches.
 resolveWithoutCache :: Dhall.InputSettings -> ParsedExpr -> IO ResolvedExpr
 resolveWithoutCache settings parsed =
@@ -255,11 +256,14 @@ endToEndWarmBenchName :: String
 endToEndWarmBenchName = "warm"
 
 encodeNormalized :: ResolvedExpr -> ByteString.ByteString
-encodeNormalized = Binary.encodeExpression . Core.denote
+encodeNormalized =
+    ByteString.fromStrict . DAGCBOR.encodeGraph . DAG.fromExpr . Core.denote
 
 decodeNormalized :: ByteString.ByteString -> Core.Expr Void Void
-decodeNormalized =
-    either throw id . Binary.decodeExpression
+decodeNormalized bytes =
+    case DAGCBOR.decodeGraph (ByteString.toStrict bytes) of
+        Left err -> throw (userError err)
+        Right graph -> DAG.toSharedExpr graph
 
 data PipelineBench = PipelineBench
     { pbGroupLabel :: String

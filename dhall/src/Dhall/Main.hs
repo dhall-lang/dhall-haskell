@@ -106,7 +106,6 @@ import qualified Data.Map
 import qualified Data.Text
 import qualified Data.Text.IO
 import qualified Dhall
-import qualified Dhall.Binary
 import qualified Dhall.Core
 import qualified Dhall.Diff
 import qualified Dhall.DirectoryTree                as DirectoryTree
@@ -1393,7 +1392,9 @@ command (Options {..}) = do
         Encode {..} -> do
             expression <- getExpression file
 
-            let bytes = Dhall.Binary.encodeExpression (Dhall.Core.denote expression)
+            let bytes =
+                    Data.ByteString.Lazy.fromStrict
+                        (Dhall.Core.encodeGraph (Dhall.Core.fromExpr expression))
 
             if json
                 then do
@@ -1414,6 +1415,12 @@ command (Options {..}) = do
                     InputFile f   -> Data.ByteString.Lazy.readFile f
                     StandardInput -> Data.ByteString.Lazy.getContents
 
+            let decodeDag raw = case Dhall.Core.decodeGraph
+                    (Data.ByteString.Lazy.toStrict raw) of
+                    Left err -> fail err
+                    Right graph ->
+                        return (Dhall.Core.toSharedExpr graph :: Expr Void Import)
+
             expression <-
                 if json
                     then do
@@ -1425,9 +1432,9 @@ command (Options {..}) = do
 
                         let cborgBytes = Codec.CBOR.Write.toLazyByteString encoding
 
-                        Dhall.Core.throws (Dhall.Binary.decodeExpression cborgBytes)
+                        decodeDag cborgBytes
                     else
-                        Dhall.Core.throws (Dhall.Binary.decodeExpression bytes)
+                        decodeDag bytes
 
 
             if quiet

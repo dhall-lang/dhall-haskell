@@ -268,13 +268,10 @@ import qualified Dhall.Bounded                           as Bounded
 import qualified Prettyprinter                           as Pretty
 import Lens.Micro.Extras (view)
 
-import qualified Codec.CBOR.Write                            as Write
-import qualified Codec.Serialise
 import qualified Control.Exception                           as Exception
 import qualified Control.Monad.State.Strict                  as State
 import qualified Control.Monad.Trans.Maybe                   as Maybe
 import qualified Data.ByteString
-import qualified Data.ByteString.Lazy
 import qualified Data.IntMap.Lazy                            as LazyIntMap
 import qualified Data.List.NonEmpty                          as NonEmpty
 import qualified Data.Map                                     as Map
@@ -282,7 +279,6 @@ import qualified Data.Maybe                                  as Maybe
 import qualified Data.Text                                   as Text
 import qualified Data.Text.Encoding                          as Encoding
 import qualified Data.Text.IO
-import qualified Dhall.Binary
 import qualified Dhall.Context
 import qualified Dhall.Core                                  as Core
 import qualified Dhall.Crypto
@@ -544,10 +540,9 @@ decodeSemanticCache hash = do
         Nothing ->
             Nothing
         Just bytes ->
-            case Dhall.Binary.decodeExpression
-                    (Data.ByteString.Lazy.fromStrict bytes) of
+            case DAGCBOR.decodeGraph bytes of
                 Left _ -> Nothing
-                Right expr -> Just expr
+                Right decoded -> Just (DAG.toSharedExpr decoded)
 
 -- | Resolve imports relative to a directory, collecting every import error.
 --
@@ -1374,7 +1369,7 @@ writeCurrentImportType semisemanticHash = do
             case Dhall.Map.lookup (NonEmpty.head _stack) _importTypes of
                 Just typ ->
                     SemisemanticCachedType
-                        (encodeExpression (Core.denote typ :: Expr Void Void))
+                        (encodedGraph (Core.denote typ :: Expr Void Void))
                 Nothing ->
                     SemisemanticWellTyped
     zoom cacheWarning
@@ -1382,11 +1377,11 @@ writeCurrentImportType semisemanticHash = do
 
 decodeCachedType :: Data.ByteString.ByteString -> Maybe (Expr Src Void)
 decodeCachedType bytesStrict =
-    case Dhall.Binary.decodeExpression (Data.ByteString.Lazy.fromStrict bytesStrict) of
+    case DAGCBOR.decodeGraph bytesStrict of
         Left _ ->
             Nothing
-        Right expr ->
-            Just (Core.renote expr)
+        Right decoded ->
+            Just (Core.renote (DAG.toSharedExpr decoded))
 
 -- | Type-check this file from the types of its children and store the result.
 --
@@ -1434,9 +1429,8 @@ cachedImportType chained ImportSemantics { importSemantics = sem } = do
 -- 'TypecheckedOnly'. A tag-1 hit infers the type from the children and
 -- rewrites the entry as tag 3 when that type is available.
 --
--- Those entries live under @dhall-haskell-v2/@, not the older
--- @dhall-haskell/@ directory, because the keys and stored values are not
--- compatible with the previous cache format.
+-- Those entries live under @dhall-haskell-v3/@. The v2 directory stored
+-- tree CBOR and must not be read as a DAG payload.
 loadImportWithSemisemanticCache
   :: Chained -> StateT Status IO LoadResult
 loadImportWithSemisemanticCache
@@ -1625,7 +1619,7 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
                 App (Field locationType $ Core.makeFieldSelection "Environment")
                   (TextLit (Chunks [] (Core.pretty env)))
 
-    let edgeHash = Dhall.Crypto.sha256Hash (encodeExpression importSemantics)
+    let edgeHash = Dhall.Crypto.sha256Hash (encodedGraph importSemantics)
 
     zoom merkleHashCache (State.modify' (Dhall.Map.insert import_ edgeHash))
 
@@ -1640,7 +1634,7 @@ data SemisemanticPayload
     = SemisemanticWellTyped
     -- ^ Tag 1.  The file type-checks, and the type is not in the entry.
     | SemisemanticCachedType Data.ByteString.ByteString
-    -- ^ Tag 3.  CBOR of the denoted inferred type.  Tag 1 entries still decode.
+    -- ^ Tag 3.  DAG CBOR of the denoted inferred type.  Tag 1 entries still decode.
 
 semisemanticTypedTag :: Data.ByteString.ByteString
 semisemanticTypedTag = Data.ByteString.singleton 1
@@ -1670,12 +1664,11 @@ decodeSemisemanticPayload bytes =
 -- | Directory under @$XDG_CACHE_HOME@ (usually @~/.cache@) for Code imports
 -- without integrity checks.
 --
--- The older semisemantic cache used @dhall-haskell/@ and stored a full normal
--- form keyed by a hash of the fully resolved expression. This folder uses a
--- different key and a different payload, so the files must not be mixed. The
--- @-v2@ suffix is only a directory name to keep the two layouts apart.
+-- The older semisemantic cache used @dhall-haskell/@ and then
+-- @dhall-haskell-v2/@. v2 stored tree CBOR of the inferred type. This
+-- directory stores DAG CBOR, so the files must not be mixed.
 semisemanticCacheDirectory :: FilePath
-semisemanticCacheDirectory = "dhall-haskell-v2"
+semisemanticCacheDirectory = "dhall-haskell-v3"
 
 -- | Edge hash of a child import for building a parent's merkle key.
 --
@@ -2835,16 +2828,6 @@ loadWithStatus status semanticCacheMode expression =
     State.evalStateT
         (loadWith expression)
         status { _semanticCacheMode = semanticCacheMode }
-
-encodeExpression :: Expr Void Void -> Data.ByteString.ByteString
-encodeExpression expression = bytesStrict
-  where
-    intermediateExpression :: Expr Void Import
-    intermediateExpression = fmap absurd expression
-
-    encoding = Codec.Serialise.encode intermediateExpression
-
-    bytesStrict = Write.toStrictByteString encoding
 
 -- | Directory for DAG-CBOR semantic cache files. Distinct from the old
 --   tree-CBOR directory so the two encodings are never mixed.

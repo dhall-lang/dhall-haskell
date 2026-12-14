@@ -20,7 +20,6 @@ import qualified Data.ByteString.Lazy as Lazy
 import qualified Data.Text as Text
 import qualified Data.Text.IO as Text.IO
 import qualified Dhall
-import qualified Dhall.Binary as Binary
 import qualified Dhall.Core as Core
 import qualified Dhall.Core.DAG as DAG
 import qualified Dhall.Core.DAG.CBOR as DAGCBOR
@@ -46,7 +45,6 @@ graphMetricLabels =
     , "graph.metrics.unique_nodes"
     , "graph.metrics.hash_tree"
     , "graph.metrics.hash_graph"
-    , "graph.metrics.cbor_tree"
     , "graph.metrics.cbor_graph"
     ]
 
@@ -59,15 +57,12 @@ benchmarks mPattern = do
         if any (couldMatch mPattern) graphMetricLabels
             then do
                 let graph = DAG.fromExpr sharedTree
-                    treeBytes = Lazy.length (Binary.encodeExpression sharedTree)
                     graphBytes = Lazy.length (Lazy.fromStrict (DAGCBOR.encodeGraph graph))
                 let presented = Core.presentationExpr (Core.CanonicalGraph graph)
                 say $ "graph.metrics depth " <> show graphMetricsDepth
                     <> " unique " <> show (DAG.uniqueNodes (DAG.graphMetrics graph))
-                    <> " tree_bytes " <> show treeBytes
                     <> " graph_bytes " <> show graphBytes
                     <> " present_len " <> show (Text.length (Core.pretty presented))
-                    <> " full_len " <> show (Text.length (Core.pretty sharedTree))
                 pure [graphMetricsBenchGroup]
             else pure []
     dagout <- dagoutBenchmarks mPattern
@@ -80,11 +75,8 @@ graphMetricsBenchGroup =
             (nf (DAG.uniqueNodes . graphMetricsOfSharedTree) graphMetricsDepth)
         , bench "hash_tree" (nf Import.hashExpression sharedTree)
         , bench "hash_graph" (nf (Core.hashExpressionGraph . DAG.fromExpr) sharedTree)
-        , bench "hash_legacy" (nf (DAGCBOR.hashGraphLegacy . DAG.fromExpr) sharedTree)
         , bench "present_bytes"
             (nf (Text.length . Core.pretty . Core.presentationExpr . Core.CanonicalGraph . DAG.fromExpr) sharedTree)
-        , bench "full_bytes" (nf (Text.length . Core.pretty) sharedTree)
-        , bench "cbor_tree" (nf (Lazy.length . Binary.encodeExpression) sharedTree)
         , bench "cbor_graph"
             (nf (Lazy.length . Lazy.fromStrict . DAGCBOR.encodeGraph . DAG.fromExpr) sharedTree)
         ]
@@ -112,7 +104,6 @@ dagoutRowLabels :: String -> [String]
 dagoutRowLabels prefix =
     [ prefix <> ".hash_tree"
     , prefix <> ".hash_from_expr"
-    , prefix <> ".cbor_tree"
     , prefix <> ".cbor_graph"
     ]
 
@@ -122,16 +113,13 @@ loadDagout label load = do
     normal <- timed (label <> ": normalize") $
         pure (Core.denote (Core.normalize resolved))
     let graph = DAG.fromExpr normal
-        treeBytes = Lazy.length (Binary.encodeExpression normal)
         graphBytes = Lazy.length (Lazy.fromStrict (DAGCBOR.encodeGraph graph))
     say $ label
         <> " unique " <> show (DAG.uniqueNodes (DAG.graphMetrics graph))
-        <> " tree_bytes " <> show treeBytes
         <> " graph_bytes " <> show graphBytes
     pure $ bgroup label
         [ bench "hash_tree" (nf Import.hashExpression normal)
         , bench "hash_from_expr" (nf (Core.hashExpressionGraph . DAG.fromExpr) normal)
-        , bench "cbor_tree" (nf (Lazy.length . Binary.encodeExpression) normal)
         , bench "cbor_graph"
             (nf (Lazy.length . Lazy.fromStrict . DAGCBOR.encodeGraph . DAG.fromExpr) normal)
         ]

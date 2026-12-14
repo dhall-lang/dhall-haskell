@@ -79,8 +79,8 @@
   of keeping a separate `_manager` field.
 * Faster disk cache for local imports without integrity checks. Cache keys
   hash this file's syntax plus hashes of its imports, instead of hashing the
-  fully resolved tree. Entries go in `dhall-haskell-v2/` so they are not mixed
-  with older `dhall-haskell/` files. Entries store the inferred type, or a
+  fully resolved tree. Entries go in `dhall-haskell-v3/` so they are not mixed
+  with older `dhall-haskell/` or `dhall-haskell-v2/` files. Entries store the inferred type as DAG CBOR, or a
   one-byte "already type-checked" marker when the type is not available.
   Starting-context and substitution hashes are computed once per import run.
 * Fast-path `shiftSubstitutions` when a binder cannot capture a substitution,

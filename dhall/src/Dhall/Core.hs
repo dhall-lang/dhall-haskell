@@ -93,7 +93,6 @@ module Dhall.Core (
     , DAGCBOR.encodeGraph
     , DAGCBOR.decodeGraph
     , DAGCBOR.hashGraph
-    , DAGCBOR.hashGraphLegacy
     -- * Evaluation
     , Eval.EvalConfig(..)
     , Eval.EvalStats(..)
