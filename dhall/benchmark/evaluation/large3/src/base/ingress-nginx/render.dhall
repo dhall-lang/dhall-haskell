@@ -1,6 +1,6 @@
 let Kubernetes/List = ../../util/kubernetes-list.dhall
 
-let Kubernetes/TypesUnion = ../../../../k8s/dhall-kubernetes/1.17/typesUnion.dhall
+let Kubernetes/TypesUnion = ../../../../k8s/frozen/1.17/typesUnion.dhall
 
 let Configuration/global = ../../configuration/global.dhall
 
