@@ -93,6 +93,26 @@ tests =
             semanticallyPreserved e actual
             cse actual @?= actual
 
+        , HUnit.testCase "does not insert a let into a sibling binder" $ do
+            let e = parse
+                    "{ a = \\(x : Text) ->\
+                    \    { left = \"a long label before ${x}\"\
+                    \    , right = \"a long label before ${x}\"\
+                    \    }\
+                    \, b = \\(y : Text) -> y\
+                    \}"
+                actual = cse e
+            semanticallyPreserved e actual
+
+        , HUnit.testCase "lifts an outer variable past a same-named binder" $ do
+            let e = parse
+                    "\\(x : Natural) -> \\(x : Natural) ->\
+                    \  [ x@1 + x@1 + x@1 + x@1, x@1 + x@1 + x@1 + x@1 ]"
+                actual = cseWith aggressive e
+            semanticallyPreserved e actual
+            HUnit.assertBool "introduces a let"
+                ("let" `Data.Text.isInfixOf` pretty actual)
+
         , HUnit.testCase "lambda annotation is not lost" $ do
             let e = Lam AutoInferCharSet (makeFunctionBinding "x" Natural)
                         (NaturalPlus (Var (V "x" 0)) (NaturalLit 1))

@@ -18,6 +18,7 @@ module Dhall.Core.CSE
     , cseGraphWith
     ) where
 
+import Control.Monad    (when)
 import Control.Monad.ST (runST)
 import Data.Hashable    (Hashable)
 import Data.List        (sortOn)
@@ -34,7 +35,6 @@ import Dhall.Core.DAG
     , childIds
     , freeze
     , intern
-    , internFrom
     , lookupNode
     , newBuilder
     , nodeCount
@@ -241,6 +241,7 @@ occurrenceCounts g = runST $ do
     edges <- newSTRef (HashMap.empty :: HashMap.HashMap CtxKey (HashMap.HashMap CtxKey Int))
     caps <- newSTRef (HashMap.empty :: HashMap.HashMap CtxKey (NodeId, Cap))
     seen <- newSTRef (HashSet.empty :: HashSet.HashSet CtxKey)
+    nextBid <- newSTRef (0 :: Int)
 
     let internEnv binds = do
             m <- readSTRef envTable
@@ -255,7 +256,12 @@ occurrenceCounts g = runST $ do
         addEdge parent child = modifySTRef' edges $
             HashMap.insertWith (HashMap.unionWith (+)) child (HashMap.singleton parent 1)
 
-        visit binds next nid = do
+        freshBid = do
+            i <- readSTRef nextBid
+            writeSTRef nextBid (i + 1)
+            return i
+
+        visit binds nid = do
             eid <- internEnv binds
             let key = (unNodeId nid, eid)
             already <- HashSet.member key <$> readSTRef seen
@@ -267,27 +273,30 @@ occurrenceCounts g = runST $ do
                 modifySTRef' caps (HashMap.insert key (nid, cap))
                 case lookupNode g nid of
                     CLam x t b -> do
-                        tK <- visit binds next t
+                        tK <- visit binds t
                         addEdge key tK
-                        bK <- visit ((x, next) : binds) (next + 1) b
+                        bid <- freshBid
+                        bK <- visit ((x, bid) : binds) b
                         addEdge key bK
                     CPi x a b -> do
-                        aK <- visit binds next a
+                        aK <- visit binds a
                         addEdge key aK
-                        bK <- visit ((x, next) : binds) (next + 1) b
+                        bid <- freshBid
+                        bK <- visit ((x, bid) : binds) b
                         addEdge key bK
                     CLet x mA v b -> do
-                        mapM_ (\t -> visit binds next t >>= addEdge key) mA
-                        vK <- visit binds next v
+                        mapM_ (\t -> visit binds t >>= addEdge key) mA
+                        vK <- visit binds v
                         addEdge key vK
-                        bK <- visit ((x, next) : binds) (next + 1) b
+                        bid <- freshBid
+                        bK <- visit ((x, bid) : binds) b
                         addEdge key bK
                     node ->
-                        mapM_ (\c -> visit binds next c >>= addEdge key)
+                        mapM_ (\c -> visit binds c >>= addEdge key)
                             (childIds node)
                 return key
 
-    rootKey <- visit [] 0 (rootId g)
+    rootKey <- visit [] (rootId g)
     edgeMap <- readSTRef edges
     capMap <- readSTRef caps
 
@@ -317,42 +326,153 @@ occurrenceCounts g = runST $ do
 extractOne :: Eq a => CoreGraph a -> Text -> NodeId -> Cap -> CoreGraph a
 extractOne g name target cap = runST $ do
     b <- newBuilder SharingOn
-    rhs <- internFrom b g target
+    rhsRef <- newSTRef Nothing
+    nextBid <- newSTRef (0 :: Int)
+    envTable <- newSTRef (HashMap.empty :: HashMap.HashMap Binds Int)
+    nextEnv <- newSTRef (0 :: Int)
+    outputs <- newSTRef (HashMap.empty :: HashMap.HashMap CtxKey NodeId)
     let fv = freeVarsOf g
-        wrapIf bid body =
-            if innermostBound cap == Just bid
-            then intern b (CLet name Nothing rhs body)
-            else return body
-        go binds next nid = do
-            let cap' = map (resolveVar binds) (fv nid)
-            if nid == target && cap' == cap then
-                intern b (CVar (V name 0))
-            else
-                case lookupNode g nid of
-                    CLam x t bodyN -> do
-                        t' <- go binds next t
-                        let bid = next
-                        body' <- go ((x, bid) : binds) (next + 1) bodyN
-                        body'' <- wrapIf bid body'
-                        intern b (CLam x t' body'')
-                    CPi x a bodyN -> do
-                        a' <- go binds next a
-                        let bid = next
-                        body' <- go ((x, bid) : binds) (next + 1) bodyN
-                        body'' <- wrapIf bid body'
-                        intern b (CPi x a' body'')
-                    CLet x mA v bodyN -> do
-                        mA' <- traverse (go binds next) mA
-                        v' <- go binds next v
-                        let bid = next
-                        body' <- go ((x, bid) : binds) (next + 1) bodyN
-                        body'' <- wrapIf bid body'
-                        intern b (CLet x mA' v' body'')
+
+        freshBid = do
+            i <- readSTRef nextBid
+            writeSTRef nextBid (i + 1)
+            return i
+
+        internEnv binds = do
+            m <- readSTRef envTable
+            case HashMap.lookup binds m of
+                Just i -> return i
+                Nothing -> do
+                    i <- readSTRef nextEnv
+                    writeSTRef nextEnv (i + 1)
+                    writeSTRef envTable (HashMap.insert binds i m)
+                    return i
+
+        -- The let is inserted immediately inside the capturing binder, so a
+        -- free variable copied from a deeper occurrence has to be reindexed.
+        rebase binds0 nid0 = do
+            memo <- newSTRef (HashMap.empty :: HashMap.HashMap Word32 NodeId)
+            let insertion = case innermostBound cap of
+                    Nothing -> []
+                    Just bid -> dropWhile (\(_, i) -> i /= bid) binds0
+                walk local nid = do
+                    let k = unNodeId nid
+                    m <- readSTRef memo
+                    case HashMap.lookup k m of
+                        Just r -> return r
+                        Nothing -> do
+                            r <- emit local nid
+                            modifySTRef' memo (HashMap.insert k r)
+                            return r
+                emit local nid = case lookupNode g nid of
+                    CVar (V x n) ->
+                        intern b (CVar (V x (shift local x n)))
+                    CLam x t body -> do
+                        t' <- walk local t
+                        body' <- walk ((x, ()) : local) body
+                        intern b (CLam x t' body')
+                    CPi x a body -> do
+                        a' <- walk local a
+                        body' <- walk ((x, ()) : local) body
+                        intern b (CPi x a' body')
+                    CLet x mA v body -> do
+                        mA' <- traverse (walk local) mA
+                        v' <- walk local v
+                        body' <- walk ((x, ()) : local) body
+                        intern b (CLet x mA' v' body')
                     node -> do
-                        node' <- traverseIds (go binds next) node
+                        node' <- traverseIds (walk local) node
                         intern b node'
-    root' <- go [] 0 (rootId g)
+                shift local x n =
+                    let locals = length [ () | (y, _) <- local, y == x ]
+                    in if n < locals
+                        then n
+                        else locals + place (n - locals)
+                  where
+                    place residual =
+                        case resolveVar binds0 (V x residual) of
+                            RBound bid ->
+                                length
+                                    [ ()
+                                    | (y, _) <- takeWhile (\(_, i) -> i /= bid) insertion
+                                    , y == x
+                                    ]
+                            RFree _ k ->
+                                length [ () | (y, _) <- insertion, y == x ] + k
+            walk [] nid0
+
+        ensureRhs binds = do
+            existing <- readSTRef rhsRef
+            case existing of
+                Just _ -> return ()
+                Nothing -> do
+                    rhs <- rebase binds target
+                    writeSTRef rhsRef (Just rhs)
+
+        wrapIf bid body = do
+            rhs <- readSTRef rhsRef
+            case rhs of
+                Just r | innermostBound cap == Just bid ->
+                    intern b (CLet name Nothing r body)
+                _ -> return body
+
+        go binds nid = do
+            eid <- internEnv binds
+            let key = (unNodeId nid, eid)
+            cached <- HashMap.lookup key <$> readSTRef outputs
+            case cached of
+                Just r -> return r
+                Nothing -> do
+                    let cap' = map (resolveVar binds) (fv nid)
+                        replaced = nid == target && cap' == cap
+                    when replaced (ensureRhs binds)
+                    nodeId <- case lookupNode g nid of
+                        CLam x t bodyN -> do
+                            t' <- go binds t
+                            bid <- freshBid
+                            body' <- go ((x, bid) : binds) bodyN
+                            if replaced
+                                then intern b (CVar (V name 0))
+                                else do
+                                    body'' <- wrapIf bid body'
+                                    intern b (CLam x t' body'')
+                        CPi x a bodyN -> do
+                            a' <- go binds a
+                            bid <- freshBid
+                            body' <- go ((x, bid) : binds) bodyN
+                            if replaced
+                                then intern b (CVar (V name 0))
+                                else do
+                                    body'' <- wrapIf bid body'
+                                    intern b (CPi x a' body'')
+                        CLet x mA v bodyN -> do
+                            mA' <- traverse (go binds) mA
+                            v' <- go binds v
+                            bid <- freshBid
+                            body' <- go ((x, bid) : binds) bodyN
+                            if replaced
+                                then intern b (CVar (V name 0))
+                                else do
+                                    body'' <- wrapIf bid body'
+                                    intern b (CLet x mA' v' body'')
+                        node ->
+                            if replaced
+                                then do
+                                    mapM_ (go binds) (childIds node)
+                                    intern b (CVar (V name 0))
+                                else do
+                                    node' <- traverseIds (go binds) node
+                                    intern b node'
+                    modifySTRef' outputs (HashMap.insert key nodeId)
+                    return nodeId
+
+    root' <- go [] (rootId g)
     root'' <- if isClosedCap cap
-        then intern b (CLet name Nothing rhs root')
+        then do
+            built <- readSTRef rhsRef
+            rhs <- case built of
+                Just rhs -> return rhs
+                Nothing  -> rebase [] target
+            intern b (CLet name Nothing rhs root')
         else return root'
     freeze b root''
