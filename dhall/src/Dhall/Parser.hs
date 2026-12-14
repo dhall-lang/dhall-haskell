@@ -1,6 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards   #-}
-{-# LANGUAGE BangPatterns #-}
 
 -- | This module contains Dhall's parsing logic
 
@@ -20,16 +19,24 @@ module Dhall.Parser (
     , SourcedException(..)
     , ParseError(..)
     , Parser(..)
+
+    -- * Alternative implementations (for benchmarks and tests)
+    , lexTokenCount
+    , megaparsecExprAndHeaderFromText
+    , happyExprAndHeaderFromText
     ) where
 
 import Control.Applicative (many)
 import Control.Exception   (Exception)
+import Data.List           (intercalate)
+import Data.List.NonEmpty  (NonEmpty (..))
 import Data.Text           (Text)
 import Data.Void           (Void)
 import Dhall.Src           (Src (..))
 import Dhall.Syntax
 import Text.Megaparsec     (ParseErrorBundle (..), PosState (..))
 
+import qualified Data.Set              as Set
 import qualified Data.Text             as Text
 import qualified Dhall.Core            as Core
 import qualified Text.Megaparsec
@@ -37,7 +44,10 @@ import qualified Text.Megaparsec.Error as Megaparsec.Error
 
 import Dhall.Parser.Combinators
 import Dhall.Parser.Expression
-import Dhall.Parser.Token       hiding (text)
+import Dhall.Parser.Token       (whitespace)
+import Dhall.Parser.Grammar     (ParseFailure (..), parseExprAndHeader)
+
+import qualified Dhall.Parser.Lexer as Lexer
 
 -- | Parser for a top-level Dhall expression
 expr :: Parser (Expr Src Import)
@@ -121,6 +131,13 @@ exprFromText
   -> Either ParseError (Expr Src Import)
 exprFromText delta text = fmap snd (exprAndHeaderFromText delta text)
 
+-- | Lex an expression and count its tokens. Used to time lexing alone.
+lexTokenCount :: String -> Text -> Maybe Int
+lexTokenCount delta text =
+    case Lexer.lexTokenCount delta text of
+        Left _  -> Nothing
+        Right n -> Just n
+
 -- | A header corresponds to the leading comment at the top of a Dhall file.
 --
 -- The header includes comment characters but is stripped of leading spaces and
@@ -155,14 +172,69 @@ exprAndHeaderFromText
               --   used in parsing error messages
     -> Text   -- ^ Input expression to parse
     -> Either ParseError (Header, Expr Src Import)
-exprAndHeaderFromText delta text = case result of
+exprAndHeaderFromText delta text =
+    case parseExprAndHeader delta text of
+        Right (header, e) ->
+            Right (createHeader header, e)
+        Left failure ->
+            -- Rerun the Megaparsec parser for its more informative error
+            -- messages.  The two parsers should agree on which inputs are
+            -- valid, but if Megaparsec does accept the input, report the
+            -- failure of the generated parser rather than masking it.
+            case megaparsecExprAndHeaderFromText delta text of
+                Left err -> Left err
+                Right _  -> Left (fromParseFailure delta text failure)
+
+-- | `exprAndHeaderFromText` implemented by the character-level Megaparsec
+-- parser in "Dhall.Parser.Expression".
+megaparsecExprAndHeaderFromText
+    :: String
+    -> Text
+    -> Either ParseError (Header, Expr Src Import)
+megaparsecExprAndHeaderFromText delta text = case result of
     Left errInfo   -> Left (ParseError { unwrap = nudgeEofEmptyLine errInfo, input = text })
     Right (txt, r) -> Right (createHeader txt, r)
   where
     parser = do
-        (!bytes, _) <- Text.Megaparsec.match (many shebang *> whitespace)
+        (bytes, _) <- Text.Megaparsec.match (many shebang *> whitespace)
         r <- expr
         Text.Megaparsec.eof
         return (bytes, r)
 
     result = Text.Megaparsec.parse (unParser parser) delta text
+
+-- | `exprAndHeaderFromText` implemented by the Alex lexer and Happy parser
+-- in "Dhall.Parser.Grammar", without falling back to Megaparsec for errors.
+happyExprAndHeaderFromText
+    :: String
+    -> Text
+    -> Either ParseError (Header, Expr Src Import)
+happyExprAndHeaderFromText delta text =
+    case parseExprAndHeader delta text of
+        Right (header, e) -> Right (createHeader header, e)
+        Left failure      -> Left (fromParseFailure delta text failure)
+
+fromParseFailure :: String -> Text -> ParseFailure -> ParseError
+fromParseFailure delta text failure =
+    ParseError { unwrap = nudgeEofEmptyLine bundle, input = text }
+  where
+    bundle =
+        ParseErrorBundle
+            { bundleErrors =
+                Megaparsec.Error.FancyError
+                    (failureOffset failure)
+                    (Set.singleton (Megaparsec.Error.ErrorFail message))
+                :| []
+            , bundlePosState =
+                PosState
+                    { pstateInput      = text
+                    , pstateOffset     = 0
+                    , pstateSourcePos  = Text.Megaparsec.initialPos delta
+                    , pstateTabWidth   = Text.Megaparsec.defaultTabWidth
+                    , pstateLinePrefix = ""
+                    }
+            }
+
+    message = case failureExpected failure of
+        []       -> failureMessage failure
+        expected -> failureMessage failure ++ "\nexpecting " ++ intercalate ", " expected

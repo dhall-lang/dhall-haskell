@@ -2,7 +2,7 @@
 
 module Main (main) where
 
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeDirectory)
 
 import qualified GHC.IO.Encoding
 import qualified System.Directory
@@ -35,6 +35,16 @@ main = do
           , "in  { name = \"Simon\", favoriteFont = Font.`Comic Sans` } : Person"
           ]
 
+        -- Alex and Happy write Lexer.hs and Grammar.hs into the build
+        -- directory, next to the library's .hi files.  Doctest compiles the
+        -- sources under @src@ as home modules, so the generated files have to
+        -- be on the include path.  The include path must not be the build
+        -- directory itself: GHC 8.10 then loads those .hi files and the
+        -- examples can no longer see unexported names.
+        exe <- System.Environment.getExecutablePath
+        generated <- generatedInclude (takeDirectory exe)
+        parserSrc <- isolatedParserSources generated
+
         Test.DocTest.doctest $
             [ "-DWITH_HTTP"
             , "-DUSE_HTTP_CLIENT_TLS"
@@ -51,9 +61,48 @@ main = do
 
             -- , src
             , "-i" <> src
+            , "-i" <> parserSrc
 #if __GLASGOW_HASKELL__ >= 806
             , src </> "Dhall/Deriving.hs"
 #endif
             , src </> "Dhall/Tags.hs"
             , src </> "Dhall/Tutorial.hs"
             ]
+
+-- | Directory that contains @Dhall/Parser/Grammar.hs@, walking up from the
+-- test executable the way both Stack and Cabal lay out a package build.
+generatedInclude :: FilePath -> IO FilePath
+generatedInclude = go
+  where
+    go dir = do
+        let candidates = [dir, dir </> "build"]
+        found <- firstExisting candidates
+        case found of
+            Just include -> return include
+            Nothing
+                | parent == dir ->
+                    fail "Could not find generated Dhall/Parser/Grammar.hs"
+                | otherwise ->
+                    go parent
+              where
+                parent = takeDirectory dir
+
+    firstExisting [] = return Nothing
+    firstExisting (dir : rest) = do
+        exists <- System.Directory.doesFileExist
+            (dir </> "Dhall" </> "Parser" </> "Grammar.hs")
+        if exists then return (Just dir) else firstExisting rest
+
+-- | Copy the generated parser modules into a directory that contains nothing
+-- else, and return that directory.
+isolatedParserSources :: FilePath -> IO FilePath
+isolatedParserSources buildDir = do
+    let dest = "dhall-parser-src" </> "Dhall" </> "Parser"
+    System.Directory.createDirectoryIfMissing True dest
+    System.Directory.copyFile
+        (buildDir </> "Dhall" </> "Parser" </> "Grammar.hs")
+        (dest </> "Grammar.hs")
+    System.Directory.copyFile
+        (buildDir </> "Dhall" </> "Parser" </> "Lexer.hs")
+        (dest </> "Lexer.hs")
+    System.Directory.makeAbsolute "dhall-parser-src"
