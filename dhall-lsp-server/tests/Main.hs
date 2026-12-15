@@ -140,18 +140,51 @@ hoveringSpec dir =
         liftIO $ do
           hoverText limitHover `shouldBe` "Natural"
           hoverText importedHover `shouldBe` "Natural"
-    -- defaultOutputBytes is 16KiB.  LargeType.dhall's type prints at about 63KB.
-    it "truncates a type longer than the output cap"
+    -- LargeType.dhall's type prints at about 63KB, past the 16KiB cap, but it
+    -- is the same record nested inside itself.  CSE fits the whole type under
+    -- the cap, so the hover is that compact type and is not cut off.
+    it "compacts a duplicated type under the output cap"
       $ runSession "dhall-lsp-server" fullLatestClientCaps dir
       $ do
         docId <- openDoc "LargeType.dhall" "dhall"
         hover <- getHover docId (Position 49 6)
         liftIO $ do
           let text = hoverContents hover
-          T.isPrefixOf "{ l :" text `shouldBe` True
+          T.isInfixOf "let _T" text `shouldBe` True
+          T.isInfixOf "{ l :" text `shouldBe` True
+          T.isInfixOf "Natural" text `shouldBe` True
+          T.isSuffixOf "…" text `shouldBe` False
+          (T.length text < 16 * 1024) `shouldBe` True
+    -- Each field has a distinct name and the field type is a builtin, so CSE
+    -- has nothing to hoist.  The rendered type is still past the 16KiB cap.
+    it "truncates a wide type that CSE does not shrink"
+      $ runSession "dhall-lsp-server" fullLatestClientCaps dir
+      $ do
+        docId <- openDoc "Types.dhall" "dhall"
+        let field i =
+                "f"
+                    <> T.justifyRight 4 '0' (T.pack (show i))
+                    <> " = \"\""
+            src =
+                "let x = { "
+                    <> T.intercalate ", " (map field [0 .. 1999 :: Int])
+                    <> " }\nin x\n"
+            replacement =
+#if MIN_VERSION_lsp_types(2,2,0)
+                TextDocumentContentChangeEvent
+                    (InR (TextDocumentContentChangeWholeDocument src))
+#else
+                TextDocumentContentChangeEvent (InR (#text .== src))
+#endif
+        changeDoc docId [replacement]
+        hover <- getHover docId (Position 0 4)
+        liftIO $ do
+          let text = hoverContents hover
+          T.take 14 text `shouldBe` "{ f0000 : Text"
+          T.isInfixOf "let " text `shouldBe` False
           T.isSuffixOf "…" text `shouldBe` True
-          (T.length text <= 16 * 1024 + 1) `shouldBe` True
-          (T.length text >= 16 * 1024 - 64) `shouldBe` True
+          T.length text `shouldSatisfy`
+              (\n -> n <= 16 * 1024 + 1 && n >= 16 * 1024 - 64)
     -- A trailing syntax error must not take down hover for the part of the
     -- document that still matches the last good parse.
     it "reports types on hover while the document has a syntax error"

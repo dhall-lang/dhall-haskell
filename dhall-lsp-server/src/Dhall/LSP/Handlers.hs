@@ -370,10 +370,11 @@ rangesOverlap (Range left1 right1) (Range left2 right2) =
 typeToHover
     :: Int
     -> Maybe Core.CSEOptions
+    -> Bool
     -> Maybe Src
     -> Expr Src Void
     -> Hover
-typeToHover maxOutputSize cseOpts mSrc typ = Hover{ _contents, _range }
+typeToHover maxOutputSize cseOpts quoteCut mSrc typ = Hover{ _contents, _range }
   where
     _range = fmap (rangeToJSON . rangeFromDhall) mSrc
     displayed =
@@ -382,8 +383,17 @@ typeToHover maxOutputSize cseOpts mSrc typ = Hover{ _contents, _range }
         case Bounded.prettyBounded
                 maxOutputSize
                 (Pretty.prettyCharacterSet Pretty.Unicode displayed) of
-            Bounded.Complete text -> text
+            Bounded.Complete text
+                | quoteCut -> markCutoff text
+                | otherwise -> text
             Bounded.Truncated text -> text
+    -- Quoting can stop on a prefix whose layout is shorter than the cap.
+    -- The ellipsis is what says the type continues.
+    markCutoff text
+        | Text.isSuffixOf "…" text = text
+        | Text.length text >= maxOutputSize =
+            Text.take (max 0 (maxOutputSize - 1)) text <> "…"
+        | otherwise = text <> "…"
     _contents = InL (mkPlainText rendered)
 
 -- | The source text covered by a range.
@@ -422,13 +432,20 @@ hoverFromExpr
     prefixCtxs
     expr =
     let ctx = resumeTypingContext prefixNames prevKeys currentKeys prefixValues prefixCtxs expr
-    in case typeAtExprWithContextBounded (Just maxOutputSize) ctx pos expr of
-        Right (Just src, typ, _)
+        -- CSE runs on the inferred type.  A quote budget here would compact
+        -- a prefix of that type and could hide the rest without an ellipsis.
+        -- The cap is applied to the rendered text instead.  With CSE off,
+        -- quoting still stops early and the cutoff is shown.
+        quoteBudget = case cseOpts of
+            Just _ -> Nothing
+            Nothing -> Just maxOutputSize
+    in case typeAtExprWithContextBounded quoteBudget ctx pos expr of
+        Right (Just src, typ, cut)
             | let range_ = rangeFromDhall src
             , sliceInRange fromText range_ == sliceInRange current range_ ->
-                Just (typeToHover maxOutputSize cseOpts (Just src) typ)
-        Right (Nothing, typ, _) ->
-            Just (typeToHover maxOutputSize cseOpts Nothing typ)
+                Just (typeToHover maxOutputSize cseOpts cut (Just src) typ)
+        Right (Nothing, typ, cut) ->
+            Just (typeToHover maxOutputSize cseOpts cut Nothing typ)
         _ ->
             Nothing
 
