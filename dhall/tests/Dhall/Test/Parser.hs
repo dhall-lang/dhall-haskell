@@ -203,6 +203,14 @@ errorLocationTests =
             "{ if = True }"
             "quote it as `if`"
         , messageContains
+            "showConstructor as a record label"
+            "{ showConstructor = 1 }"
+            "quote it as `showConstructor`"
+        , messageContains
+            "let binding missing space before the next let"
+            "let x = 3let y = x in y"
+            "Whitespace is required after 3"
+        , messageContains
             "#2402 keyword field after comma"
             "{ a = 1, assert = 2 }"
             "quote it as `assert`"
@@ -571,6 +579,10 @@ differentialSnippets =
         , "< A | A >"
         , "T::{ a = 1 }.b"
         , "showConstructor x"
+        , "let showConstructor = 1 in showConstructor"
+        , "{ showConstructor = 1 }"
+        , "x.showConstructor"
+        , "{ `showConstructor` = 1 }"
         , "let x : T = 1 let y = 2 in let z = 3 in x"
         , "λ(x : T) → ∀(y : U) → x"
         , "\\(x : T) -> forall (y : U) -> x"

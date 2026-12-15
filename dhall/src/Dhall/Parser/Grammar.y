@@ -38,6 +38,9 @@ import qualified Dhall.Map
 %lexer { lexer } { Tok { tokKind = TkEOF } }
 %error { parseError }
 %errorhandlertype explist
+-- Shift/reduce on ':' and '->' after an operator expression.  Shifting is the
+-- intended resolution: the operator expression extends into the annotation or
+-- the function type.
 %expect 2
 
 %token
@@ -360,7 +363,8 @@ failAt o msg = P $ \_ -> PFail o msg []
 requireSpace :: Tok -> P ()
 requireSpace t
     | spaceAfter t = returnP ()
-    | otherwise    = failAt (tokEnd t) "whitespace required"
+    | otherwise    =
+        failAt (tokEnd t) ("Whitespace is required after " ++ Text.unpack (tokText t))
 {-# INLINE requireSpace #-}
 
 ------------------------------------------------------------------------------
@@ -435,7 +439,7 @@ labelOf t = case tokKind t of
     TkLabel x     -> x
     TkBuiltin _ x -> x
     TkSome        -> "Some"
-    _             -> ""
+    _             -> badTok "labelOf"
 
 charSet :: Tok -> CharacterSet
 charSet t = case tokKind t of
@@ -446,46 +450,49 @@ charSet t = case tokKind t of
     TkCombine cs      -> cs
     TkCombineTypes cs -> cs
     TkPrefer cs       -> cs
-    _                 -> ASCII
+    _                 -> badTok "charSet"
 
 naturalValue :: Tok -> Natural
 naturalValue t = case tokKind t of
     TkNatural n -> n
-    _           -> 0
+    _           -> badTok "naturalValue"
 
 naturalOf, integerOf, doubleOf, bytesOf, temporalOf, builtinOf :: Tok -> Expr Src Import
 naturalOf t = NaturalLit (naturalValue t)
 integerOf t = case tokKind t of
     TkInteger n -> IntegerLit n
-    _           -> IntegerLit 0
+    _           -> badTok "integerOf"
 doubleOf t = case tokKind t of
     TkDouble d -> DoubleLit (DhallDouble d)
-    _          -> DoubleLit (DhallDouble 0)
+    _          -> badTok "doubleOf"
 bytesOf t = case tokKind t of
     TkBytes b -> BytesLit b
-    _         -> BytesLit mempty
+    _         -> badTok "bytesOf"
 temporalOf t = case tokKind t of
     TkTemporal e -> e
-    _            -> Bool
+    _            -> badTok "temporalOf"
 builtinOf t = case tokKind t of
     TkBuiltin e _ -> e
-    _             -> Bool
+    _             -> badTok "builtinOf"
 
 chunksOf :: Tok -> Chunks Src Import
 chunksOf t = case tokKind t of
     TkText c -> c
-    _        -> Chunks [] ""
+    _        -> badTok "chunksOf"
 
 importTypeOf :: Tok -> ImportType
 importTypeOf t = case tokKind t of
     TkLocal i -> i
     TkEnv i   -> i
-    _         -> Missing
+    _         -> badTok "importTypeOf"
 
 urlOf :: Tok -> URL
 urlOf t = case tokKind t of
     TkUrl u -> u
-    _       -> error "Dhall.Parser.Grammar.urlOf: not a URL token"
+    _       -> badTok "urlOf"
+
+badTok :: String -> a
+badTok name = error ("Dhall.Parser.Grammar." ++ name ++ ": unexpected token")
 
 ------------------------------------------------------------------------------
 -- Expressions

@@ -1,5 +1,7 @@
 1.42.4
 
+* Unquoted `showConstructor` is a keyword, so it is no longer a variable, binder,
+  or field name. Quote it as `` `showConstructor` ``.
 * Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`
   (`--log-NF`) flags to `dhall`, along with `LogFlags`, `LogPhase`, `logFlags`,
   and `reportLog` in `Dhall` and `Dhall.Import`, to log import resolution,
