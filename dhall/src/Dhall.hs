@@ -443,6 +443,8 @@ resolveAndTypecheckWithSettings
 resolveAndTypecheckWithSettings settings expression = do
     (resolved, _, status) <- resolveKeeping settings False False expression
 
+    logTypecheckIfEnabled settings
+
     typed <-
         State.evalStateT
             (Dhall.Import.typecheckLoaded expression resolved)
@@ -538,6 +540,8 @@ inputWithSettings settings decoder@Decoder{..} text = do
 
     expectLoaded decoder parsed resolved status
 
+    logTypecheckIfEnabled settings
+
     logNFIfEnabled settings
 
     let normalized = normalizeResolved settings status shared resolved
@@ -617,6 +621,8 @@ inputExprWithSettings settings text = do
 
     typecheckLoadedSettings parsed resolved status
 
+    logTypecheckIfEnabled settings
+
     logNFIfEnabled settings
 
     pure (normalizeResolved settings status shared resolved)
@@ -636,6 +642,8 @@ interpretExprWithSettings settings parsed = do
 
     typecheckLoadedSettings parsed resolved status
 
+    logTypecheckIfEnabled settings
+
     logNFIfEnabled settings
 
     pure (normalizeResolved settings status shared resolved)
@@ -654,6 +662,8 @@ fromExprWithSettings settings decoder@Decoder{..} expression = do
 
     expectLoaded decoder expression resolved status
 
+    logTypecheckIfEnabled settings
+
     logNFIfEnabled settings
 
     let normalized = normalizeResolved settings status shared resolved
@@ -661,6 +671,12 @@ fromExprWithSettings settings decoder@Decoder{..} expression = do
     case extract normalized of
         Success x -> return x
         Failure e -> Control.Exception.throwIO e
+
+logTypecheckIfEnabled :: InputSettings -> IO ()
+logTypecheckIfEnabled settings =
+    when (_logTypecheck (view logFlags settings)) $
+        view reportLog settings LogTypecheck
+            ("Typechecking " <> Data.Text.pack (view sourceName settings))
 
 logNFIfEnabled :: InputSettings -> IO ()
 logNFIfEnabled settings =

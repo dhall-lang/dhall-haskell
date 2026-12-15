@@ -155,6 +155,7 @@ module Dhall.Import (
     , typecheckLoaded
     , loadRelativeToAndTypecheck
     , loadRelativeToTypecheckAndNormalize
+    , loadRelativeToTypecheckAndNormalizeWith
     , reportWarning
     , LogFlags(..)
     , defaultLogFlags
@@ -1177,7 +1178,6 @@ typecheckLoaded
     -> Expr Src Void
     -> StateT Status IO (Either (TypeError Src Void) (Expr Src Void))
 typecheckLoaded parsed inlined = do
-    logWhen _logTypecheck LogTypecheck "Typechecking expression"
     Status { _startingContext } <- State.get
     checked <- typecheckWithAlreadyCheckedImports _startingContext parsed
     case checked of
@@ -2758,15 +2758,38 @@ loadRelativeToTypecheckAndNormalize
     -> SemanticCacheMode
     -> Expr Src Import
     -> IO (Expr Src Void, Either (TypeError Src Void) (Expr Src Void))
-loadRelativeToTypecheckAndNormalize parentDirectory mode expression = do
+loadRelativeToTypecheckAndNormalize parentDirectory mode expression =
+    loadRelativeToTypecheckAndNormalizeWith
+        parentDirectory
+        mode
+        defaultLogFlags
+        ""
+        expression
+
+-- | 'loadRelativeToTypecheckAndNormalize', logging the root type-check and
+--   normal form under the given flags.  @source@ is the name in those lines.
+--   Per-import lines still come from import resolution.
+loadRelativeToTypecheckAndNormalizeWith
+    :: FilePath
+    -> SemanticCacheMode
+    -> LogFlags
+    -> Text
+    -> Expr Src Import
+    -> IO (Expr Src Void, Either (TypeError Src Void) (Expr Src Void))
+loadRelativeToTypecheckAndNormalizeWith parentDirectory mode flags source expression = do
     let status =
-            makeEmptyStatus defaultNewManager defaultOriginHeaders parentDirectory
+            (makeEmptyStatus defaultNewManager defaultOriginHeaders parentDirectory)
+                { _logFlags = flags }
     ((resolved, shared), status') <-
         State.runStateT
             (loadWithShared expression)
             status { _semanticCacheMode = mode }
+    when (_logTypecheck flags) $
+        _reportLog status' LogTypecheck ("Typechecking " <> source)
     inferred <-
         State.evalStateT (typecheckLoaded expression resolved) status'
+    when (_logNF flags) $
+        _reportLog status' LogNF ("Normalizing " <> source)
     normalized <-
         Exception.evaluate (normalizeLoaded status' shared :: Expr Src Void)
     pure (normalized, inferred)

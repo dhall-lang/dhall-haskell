@@ -1030,6 +1030,8 @@ command (Options {..}) = do
 
             case maxEvaluationTime of
                 Nothing -> do
+                    when (Dhall.Import.Types._logTypecheck logFlags) $
+                        Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
                     inferredType <-
                         Dhall.Core.throws
                             =<< State.evalStateT
@@ -1060,6 +1062,8 @@ command (Options {..}) = do
                 Just seconds -> do
                     outcome <-
                         runLimited Nothing (Just (secondsToMicros seconds)) $ do
+                            when (Dhall.Import.Types._logTypecheck logFlags) $
+                                Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
                             inferredType <-
                                 Dhall.Core.throws
                                     =<< State.evalStateT
@@ -1206,6 +1210,8 @@ command (Options {..}) = do
                                         Dhall.TypeCheck.emptyTypingContext
                                         resolvedExpression)
                     _ -> do
+                        when (Dhall.Import.Types._logTypecheck logFlags) $
+                            Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
                         inferredType <-
                             Dhall.Core.throws
                                 =<< State.evalStateT
@@ -1352,6 +1358,8 @@ command (Options {..}) = do
                                     import_
                                     importSemantics
                             Nothing -> do
+                                when (Dhall.Import.Types._logTypecheck logFlags) $
+                                    Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
                                 _ <-
                                     Dhall.Core.throws
                                         =<< State.evalStateT
@@ -1370,6 +1378,8 @@ command (Options {..}) = do
                                         )
                                     )
                     Nothing -> do
+                        when (Dhall.Import.Types._logTypecheck logFlags) $
+                            Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
                         _ <-
                             Dhall.Core.throws
                                 =<< State.evalStateT
@@ -1521,6 +1531,9 @@ command (Options {..}) = do
             (resolvedExpression, sharedExpression, status) <-
                 resolve file UseSemanticCache expression
 
+            when (Dhall.Import.Types._logTypecheck logFlags) $
+                Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
+
             _ <-
                 Dhall.Core.throws
                     =<< State.evalStateT
@@ -1566,6 +1579,9 @@ command (Options {..}) = do
             (resolvedExpression, sharedExpression, status) <-
                 resolve file UseSemanticCache expression
 
+            when (Dhall.Import.Types._logTypecheck logFlags) $
+                Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
+
             _ <-
                 Dhall.Core.throws
                     =<< State.evalStateT
@@ -1581,7 +1597,11 @@ command (Options {..}) = do
             DirectoryTree.toDirectoryTree directoryTreeOptions path normalizedExpression
 
         Dhall.Main.Schemas{..} ->
-            Dhall.Schemas.schemasCommand Dhall.Schemas.Schemas{ input = file, ..}
+            Dhall.Schemas.schemasCommand Dhall.Schemas.Schemas
+                { input = file
+                , logFlags = logFlags
+                , ..
+                }
 
         SyntaxTree {..} -> do
             expression <- getExpression file
