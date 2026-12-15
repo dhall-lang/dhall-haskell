@@ -174,11 +174,6 @@ data Options = Options
     }
 
 -- | The subcommands for the @dhall@ executable
--- | Describe an input source for log messages
-describeInput :: Input -> Data.Text.Text
-describeInput StandardInput = "STDIN"
-describeInput (InputFile path) = Data.Text.pack path
-
 data Mode
     = Default
           { file :: Input
@@ -222,6 +217,11 @@ data Mode
         { packageOptions :: Endo Dhall.Package.Options
         , packageFiles :: NonEmpty FilePath
         }
+
+-- | Describe an input source for log messages
+describeInput :: Input -> Data.Text.Text
+describeInput StandardInput = "STDIN"
+describeInput (InputFile path) = Data.Text.pack path
 
 -- | This specifies how to resolve transitive dependencies
 data ResolveMode

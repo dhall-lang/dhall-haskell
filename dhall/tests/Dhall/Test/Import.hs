@@ -5,8 +5,16 @@
 module Dhall.Test.Import where
 
 import Control.Exception (Exception, SomeException)
+import Data.Foldable     (for_)
 import qualified Data.IORef as IORef
 import Data.Text         (Text)
+import Dhall.Main        (Options (logFlags), parserInfoOptions)
+import Options.Applicative
+    ( ParserResult (..)
+    , defaultPrefs
+    , execParserPure
+    , renderFailure
+    )
 import Data.Void         (Void)
 #if __GLASGOW_HASKELL__ >= 906
 import Data.Default      (def)
@@ -801,6 +809,7 @@ logFlagsTests =
             Tasty.HUnit.assertBool
                 ("header secret leaked in " ++ show events)
                 (all (\(_, m) -> not ("topsecret" `Text.isInfixOf` m)) events)
+        , loggingFlagsAreIndependent
         ]
   where
     runWithLogs dir flags code = do
@@ -811,6 +820,75 @@ logFlagsTests =
                     { Import._logFlags = flags
                     , Import._reportLog = \p m -> IORef.modifyIORef' logRef ((p, m) :)
                     }
-        resolved <- State.evalStateT (Import.loadWith parsed) status
-        _ <- State.evalStateT (Import.typecheckLoaded parsed resolved) status
+        (resolved, status') <- State.runStateT (Import.loadWith parsed) status
+        _ <- State.evalStateT (Import.typecheckLoaded parsed resolved) status'
         fmap reverse (IORef.readIORef logRef)
+
+loggingFlagsAreIndependent :: TestTree
+loggingFlagsAreIndependent =
+    Tasty.HUnit.testCase "logging flags enable individual or all phases" $ do
+        case execParserPure defaultPrefs parserInfoOptions [] of
+            Success opts ->
+                Tasty.HUnit.assertEqual "default" Import.defaultLogFlags (logFlags opts)
+            other ->
+                Tasty.HUnit.assertFailure ("expected success, got " <> showResult other)
+
+        for_ ["-v", "--verbose"] $ \flag ->
+            case execParserPure defaultPrefs parserInfoOptions [flag] of
+                Success opts ->
+                    Tasty.HUnit.assertEqual flag (Import.LogFlags True True True) (logFlags opts)
+                other ->
+                    Tasty.HUnit.assertFailure (flag <> " failed: " <> showResult other)
+
+        case execParserPure defaultPrefs parserInfoOptions ["--log-import"] of
+            Success opts ->
+                Tasty.HUnit.assertEqual
+                    "--log-import"
+                    Import.defaultLogFlags { Import._logImport = True }
+                    (logFlags opts)
+            other ->
+                Tasty.HUnit.assertFailure ("--log-import failed: " <> showResult other)
+
+        case execParserPure defaultPrefs parserInfoOptions ["--log-typecheck"] of
+            Success opts ->
+                Tasty.HUnit.assertEqual
+                    "--log-typecheck"
+                    Import.defaultLogFlags { Import._logTypecheck = True }
+                    (logFlags opts)
+            other ->
+                Tasty.HUnit.assertFailure ("--log-typecheck failed: " <> showResult other)
+
+        for_ ["--log-nf", "--log-NF"] $ \flag ->
+            case execParserPure defaultPrefs parserInfoOptions [flag] of
+                Success opts ->
+                    Tasty.HUnit.assertEqual
+                        flag
+                        Import.defaultLogFlags { Import._logNF = True }
+                        (logFlags opts)
+                other ->
+                    Tasty.HUnit.assertFailure (flag <> " failed: " <> showResult other)
+
+        case execParserPure defaultPrefs parserInfoOptions ["--log-import", "--log-nf"] of
+            Success opts ->
+                Tasty.HUnit.assertEqual
+                    "combined flags"
+                    (Import.LogFlags True False True)
+                    (logFlags opts)
+            other ->
+                Tasty.HUnit.assertFailure ("combined flags failed: " <> showResult other)
+
+        case execParserPure defaultPrefs parserInfoOptions ["--help"] of
+            Failure failure -> do
+                let (msg, _) = renderFailure failure "dhall"
+                Tasty.HUnit.assertBool "usage should list -v,--verbose" ("-v,--verbose" `isInfix` msg)
+                Tasty.HUnit.assertBool "usage should list --log-import" ("--log-import" `isInfix` msg)
+                Tasty.HUnit.assertBool "usage should list --log-typecheck" ("--log-typecheck" `isInfix` msg)
+                Tasty.HUnit.assertBool "usage should list --log-nf" ("--log-nf" `isInfix` msg)
+            other ->
+                Tasty.HUnit.assertFailure ("expected help failure, got " <> showResult other)
+  where
+    isInfix needle haystack = Text.isInfixOf (Text.pack needle) (Text.pack haystack)
+
+    showResult Success{} = "Success"
+    showResult Failure{} = "Failure"
+    showResult CompletionInvoked{} = "CompletionInvoked"
