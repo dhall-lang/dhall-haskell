@@ -1345,14 +1345,7 @@ command (Options {..}) = do
                         maybeSemantics <-
                             Dhall.Import.lookupCachedImportSemantics status import_
                         case maybeSemantics of
-                            Just importSemantics -> do
-                                when
-                                    (Dhall.Import.Types._logNF logFlags
-                                        && case Dhall.Import.importNormalizationStatus importSemantics of
-                                            Dhall.Import.AlreadyNormalized -> False
-                                            Dhall.Import.TypecheckedOnly -> True)
-                                    (Dhall.Util.printLog Dhall.Util.LogNF
-                                        ("Normalizing " <> Dhall.Import.prettyImport import_))
+                            Just importSemantics ->
                                 Dhall.Import.alphaBetaNormalForIntegrityHash
                                     status
                                     Nothing

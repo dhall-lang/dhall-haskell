@@ -29,6 +29,7 @@ module Dhall.Freeze
     , freezeRemoteImportWithManager
     ) where
 
+import Control.Monad       (when)
 import Data.Foldable       (for_)
 import Data.List.NonEmpty  (NonEmpty)
 import Data.Void           (Void)
@@ -243,7 +244,10 @@ freezeImportWithSettings settings directory import_ = do
                     customNormalizer
                     unprotectedImport
                     importSemantics
-            Nothing ->
+            Nothing -> do
+                when (Dhall.Import._logNF (Dhall.Import._logFlags status')) $
+                    Dhall.Import._reportLog status' Dhall.Import.LogNF
+                        ("Normalizing " <> Dhall.Import.prettyImport unprotectedImport)
                 integrityHashFallback customNormalizer expression
 
     -- The semantic cache product is the encoded αβ-normal form.  Unhashed

@@ -2845,6 +2845,7 @@ alphaBetaNormalForIntegrityHash _ _ _ ImportSemantics
     } =
         pure (Core.alphaNormalize importSemantics)
 alphaBetaNormalForIntegrityHash status Nothing import_ ImportSemantics { importSemantics } = do
+    logHashNF status import_
     body <- lookupSharedBody status import_
     case body of
         Just twin ->
@@ -2853,9 +2854,17 @@ alphaBetaNormalForIntegrityHash status Nothing import_ ImportSemantics { importS
         Nothing ->
             Exception.evaluate
                 (Core.alphaNormalize (Core.normalize importSemantics))
-alphaBetaNormalForIntegrityHash _ customNormalizer _ ImportSemantics { importSemantics } =
+alphaBetaNormalForIntegrityHash status customNormalizer import_ ImportSemantics { importSemantics } = do
+    logHashNF status import_
     Exception.evaluate
         (Core.alphaNormalize (Core.normalizeWith customNormalizer importSemantics))
+
+-- | Log normalization of an import that is not already in normal form.
+logHashNF :: Status -> Import -> IO ()
+logHashNF Status { _logFlags = LogFlags { _logNF = True }, _reportLog } import_ =
+    _reportLog LogNF ("Normalizing " <> prettyImport import_)
+logHashNF _ _ =
+    pure ()
 
 -- | The twin body of an import loaded with 'loadWithShared'.
 lookupSharedBody :: Status -> Import -> IO (Maybe (Expr Src ImportRef))
