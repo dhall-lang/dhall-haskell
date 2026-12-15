@@ -1377,6 +1377,7 @@ decodeCachedType bytesStrict =
 storeCompositionalImportType :: Expr Src Import -> StateT Status IO ()
 storeCompositionalImportType parsedImport = do
     Status { _startingContext, _stack } <- State.get
+    logWhen _logTypecheck LogTypecheck ("Typechecking " <> prettyChained (NonEmpty.head _stack))
     checked <- typecheckWithAlreadyCheckedImports _startingContext parsedImport
     case checked of
         Just (Right inferred) ->
@@ -1496,7 +1497,9 @@ loadImportWithSemisemanticCache
                             finishTypecheckedImport parsedImport resolvedExpr twinExpr
 
                 Just SemisemanticWellTyped -> do
-                    logWhen _logImport LogImport ("Semisemantic cache hit (typecheck skipped): " <> prettyChained import_)
+                    -- A tag-1 hit stored no type.  `recomputeWellTypedHit`
+                    -- may still type-check this file from its children.
+                    logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
                     recomputeWellTypedHit
                         semisemanticHash
                         parsedImport
