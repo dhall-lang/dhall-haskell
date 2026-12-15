@@ -50,6 +50,10 @@ module Dhall.Core (
     , denote
     , renote
     , shallowDenote
+    , CSEOptions (..)
+    , defaultCSEOptions
+    , cse
+    , prettyWithCSE
     , freeIn
 
     -- * Pretty-printing
@@ -82,6 +86,12 @@ module Dhall.Core (
 import Control.Exception      (Exception)
 import Control.Monad.IO.Class (MonadIO (..))
 import Data.Text              (Text)
+import Dhall.Core.CSE
+    ( CSEOptions (..)
+    , cse
+    , defaultCSEOptions
+    , prettyWithCSE
+    )
 import Dhall.Normalize
 import Dhall.Pretty.Internal
 import Dhall.Src              (Src (..))

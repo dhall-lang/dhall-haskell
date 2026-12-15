@@ -48,7 +48,8 @@ import Dhall.Bounded
     )
 import Dhall.Import                        (hashExpressionToCode)
 import Dhall.Parser                        (Parser (..))
-import Dhall.Pretty                        (CharacterSet (..))
+import Dhall.Pretty                        (Ann, CharacterSet (..))
+import Prettyprinter                       (Doc)
 import Dhall.Src                           (Src)
 import System.Console.Haskeline            (Interrupt (..))
 import System.Console.Haskeline.Completion (Completion, simpleCompletion)
@@ -100,6 +101,7 @@ data ReplLimits = ReplLimits
     { replMaxOutputSize     :: Maybe Int
     , replMaxAllocation     :: Maybe Int64
     , replMaxEvaluationTime :: Maybe Int
+    , replCSE               :: Maybe Dhall.Core.CSEOptions
     }
 
 -- | No limits (the default when flags are omitted).
@@ -109,6 +111,7 @@ noReplLimits =
         { replMaxOutputSize = Nothing
         , replMaxAllocation = Nothing
         , replMaxEvaluationTime = Nothing
+        , replCSE = Nothing
         }
 
 -- | Implementation of the @dhall repl@ subcommand
@@ -262,7 +265,7 @@ evalUnlimited src = do
   let (ctx', expr) =
           Dhall.bindAlreadyChecked "it" exprType loaded (envContext env)
 
-  normalized <-
+  (normalized, quoteCut) <-
     normalizeForOutput expr
 
   modify ( \e ->
@@ -270,7 +273,7 @@ evalUnlimited src = do
       , envContext = ctx'
       } )
 
-  output normalized
+  output quoteCut normalized
 
 
 
@@ -281,14 +284,8 @@ typeOf src = do
 
   env <- get
 
-  case replMaxOutputSize (replLimits env) of
-    Nothing -> do
-      exprType <-
-        typeCheck loaded
-
-      output exprType
-
-    Just nbytes -> do
+  case (replMaxOutputSize (replLimits env), replCSE (replLimits env)) of
+    (Just nbytes, Nothing) -> do
       let wrap = if explain env then Dhall.detailed else id
 
       when (Dhall._logTypecheck (envLogFlags env)) $
@@ -299,7 +296,13 @@ typeOf src = do
           Left  e -> liftIO (wrap (throwIO e))
           Right a -> return a
 
-      outputBounded nbytes quoteCut exprType
+      outputWithoutSpacing quoteCut exprType
+
+    _ -> do
+      exprType <-
+        typeCheck loaded
+
+      output False exprType
 
 
 normalize
@@ -315,22 +318,22 @@ normalize e = do
 
 normalizeForOutput
   :: ( MonadIO m, MonadState Env m )
-  => Dhall.Expr Dhall.Src Void -> m (Dhall.Expr Dhall.Src Void)
+  => Dhall.Expr Dhall.Src Void -> m (Dhall.Expr Dhall.Src Void, Bool)
 normalizeForOutput e = do
   env <- get
 
   when (Dhall._logNF (envLogFlags env)) $
       Util.printLog Util.LogNF "Normalizing REPL input"
 
-  case replMaxOutputSize (replLimits env) of
-    Nothing ->
-      return (Dhall.normalizeWithContext (envContext env) e)
+  let limits = replLimits env
+  -- CSE rewrites the printed term, so the byte budget is applied to that
+  -- text rather than to the unreduced quote.
+  case (replMaxOutputSize limits, replCSE limits) of
+    (Just nbytes, Nothing) ->
+      return (Dhall.normalizeWithContextBounded nbytes (envContext env) e)
 
-    Just nbytes -> do
-      let (normalized, _cut) =
-              Dhall.normalizeWithContextBounded nbytes (envContext env) e
-
-      return normalized
+    _ ->
+      return (Dhall.normalizeWithContext (envContext env) e, False)
 
 
 typeCheck
@@ -405,7 +408,7 @@ addBinding string = do
           }
     )
 
-  output (Expr.Annot (Expr.Var (Dhall.V variable 0)) bindingType)
+  output False (Expr.Annot (Expr.Var (Dhall.V variable 0)) bindingType)
 
 clearBindings :: (MonadFail m, MonadState Env m) => String -> m ()
 clearBindings _ = modify adapt
@@ -530,7 +533,7 @@ saveBinding (Left file) = do
               let label = Dhall.Pretty.Internal.docToStrictText doc
 
               liftIO (System.IO.hPutStr handle $ ":let " <> Text.unpack label <> " = ")
-              outputWithoutSpacing expr)
+              outputWithoutSpacing False expr)
             (env { outputHandle = Just handle })
 
   liftIO (System.IO.withFile file System.IO.WriteMode handler)
@@ -543,13 +546,13 @@ saveBinding (Right (file, src)) = do
 
   _ <- typeCheck loadedExpression
 
-  normalizedExpression <- normalizeForOutput loadedExpression
+  (normalizedExpression, quoteCut) <- normalizeForOutput loadedExpression
 
   env <- get
 
   let handler handle =
           State.evalStateT
-            (output normalizedExpression)
+            (output quoteCut normalizedExpression)
             (env { outputHandle = Just handle })
 
   liftIO (System.IO.withFile file System.IO.WriteMode handler)
@@ -781,60 +784,53 @@ writeOutputHandle txt = do
     Nothing     -> pure ()
 
 output
-  :: (Pretty.Pretty a, MonadState Env m, MonadIO m)
-  => Dhall.Expr Src a -> m ()
-output expr = do
+  :: (Pretty.Pretty a, Ord a, MonadState Env m, MonadIO m)
+  => Bool -> Dhall.Expr Src a -> m ()
+output quoteCut expr = do
   writeOutputHandle "" -- Visual spacing
 
-  outputWithoutSpacing expr
+  outputWithoutSpacing quoteCut expr
 
   writeOutputHandle "" -- Visual spacing
 
 outputWithoutSpacing
-  :: (Pretty.Pretty a, MonadState Env m, MonadIO m)
-  => Dhall.Expr Src a -> m ()
-outputWithoutSpacing expr = do
-  Env { characterSet, outputHandle, replLimits = ReplLimits { replMaxOutputSize } } <- get
+  :: (Pretty.Pretty a, Ord a, MonadState Env m, MonadIO m)
+  => Bool -> Dhall.Expr Src a -> m ()
+outputWithoutSpacing quoteCut expr = do
+  Env { characterSet, outputHandle, replLimits = ReplLimits { replMaxOutputSize, replCSE } } <- get
+
+  let displayed = Dhall.Core.prettyWithCSE replCSE expr
+      doc = Dhall.Pretty.prettyCharacterSet characterSet displayed
 
   case replMaxOutputSize of
     Nothing ->
-      renderExpr characterSet outputHandle expr
+      renderDoc outputHandle doc
 
     Just nbytes ->
-      outputBounded nbytes False expr
+      case prettyBounded nbytes doc of
+        Truncated text -> do
+          writeOutputHandle text
+          writeOutputHandle "Error: output exceeded --max-output-size\n"
 
-outputBounded
-  :: (Pretty.Pretty a, MonadIO m, MonadState Env m)
-  => Int -> Bool -> Dhall.Expr Src a -> m ()
-outputBounded nbytes quoteCut expr = do
-  Env { characterSet, outputHandle } <- get
+        Complete _
+          | quoteCut -> do
+              renderDoc outputHandle doc
+              writeOutputHandle "Error: output exceeded --max-output-size\n"
+          | otherwise ->
+              renderDoc outputHandle doc
 
-  let doc = Dhall.Pretty.prettyCharacterSet characterSet expr
-
-  case prettyBounded nbytes doc of
-    Truncated text -> do
-      writeOutputHandle text
-      writeOutputHandle "Error: output exceeded --max-output-size\n"
-
-    Complete _ ->
-      if quoteCut
-        then do
-            renderExpr characterSet outputHandle expr
-            writeOutputHandle "Error: output exceeded --max-output-size\n"
-        else
-            renderExpr characterSet outputHandle expr
-
-renderExpr
-  :: (Pretty.Pretty a, MonadIO m)
-  => CharacterSet -> Maybe System.IO.Handle -> Dhall.Expr Src a -> m ()
-renderExpr characterSet outputHandle expr =
+renderDoc
+  :: MonadIO m
+  => Maybe System.IO.Handle
+  -> Doc Ann
+  -> m ()
+renderDoc outputHandle doc =
   case outputHandle of
     Nothing ->
       pure ()
 
     Just handle -> do
-      let stream =
-              Dhall.Pretty.layout (Dhall.Pretty.prettyCharacterSet characterSet expr)
+      let stream = Dhall.Pretty.layout doc
 
       supportsANSI <- liftIO (System.Console.ANSI.hSupportsANSI handle)
       let ansiStream =

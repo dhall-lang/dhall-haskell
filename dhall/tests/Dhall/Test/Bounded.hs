@@ -55,6 +55,18 @@ limitsAreIndependentFlags = testCase "output, allocation, and time are separate 
             maxEvaluationTime opts @?= Just 30
         other -> assertFailure ("expected success, got " <> showResult other)
 
+    case execParserPure defaultPrefs parserInfoOptions ["--cse"] of
+        Success opts ->
+            cse opts @?= Just Core.defaultCSEOptions
+        other ->
+            assertFailure ("--cse failed: " <> showResult other)
+
+    case execParserPure defaultPrefs parserInfoOptions ["--cse", "--cse-min-size=100"] of
+        Success opts ->
+            cse opts @?= Just Core.defaultCSEOptions { Core.cseMinNodes = 100 }
+        other ->
+            assertFailure ("--cse-min-size failed: " <> showResult other)
+
     for_ ["--max-output-size", "--max-allocation", "--max-evaluation-time"] $ \flag ->
         case execParserPure defaultPrefs parserInfoOptions [flag] of
             Failure _ -> return ()

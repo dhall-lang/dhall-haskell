@@ -58,6 +58,8 @@ defaultOutputBytes = 16 * 1024
 data ServerConfig = ServerConfig
   { chosenCharacterSet :: ChooseCharacterSet
   , maxOutputSize :: Int
+  , cseEnabled :: Bool
+  , cseMinSize :: Int
   , noRemote :: Bool
   -- ^ When 'True', reject http and https imports used as code, as Text, or
   --   as Bytes, including integrity-checked cache hits. as Location, local
@@ -75,6 +77,8 @@ instance Default ServerConfig where
   def = ServerConfig
     { chosenCharacterSet = AutoInferCharSet
     , maxOutputSize = defaultOutputBytes
+    , cseEnabled = True
+    , cseMinSize = 3
     , noRemote = False
     , logImport = True
     , logTypecheck = True
@@ -95,6 +99,8 @@ instance FromJSON ServerConfig where
         flip (withObject "vscode-dhall-lsp-server") section $ \o -> ServerConfig
           <$> o .:? "character-set" .!= AutoInferCharSet
           <*> o .:? "maxOutputSize" .!= defaultOutputBytes
+          <*> o .:? "cseEnabled" .!= True
+          <*> o .:? "cseMinSize" .!= 3
           <*> o .:? "noRemote" .!= False
           <*> o .:? "logImport" .!= True
           <*> o .:? "logTypecheck" .!= True

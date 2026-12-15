@@ -18,7 +18,12 @@ module Dhall.LSP.Backend.Diagnostics
   )
 where
 
-import Dhall.Core      (Expr (Embed, Note), subExpressions)
+import Dhall.Core
+    ( CSEOptions
+    , Expr (Embed, Note)
+    , prettyWithCSE
+    , subExpressions
+    )
 import Dhall.Parser    (SourcedException (..), Src (..), unwrap)
 import Dhall.TypeCheck
     ( DetailedTypeError (..)
@@ -58,8 +63,8 @@ data Diagnosis = Diagnosis {
 
 
 -- | Give a short diagnosis for a given error that can be shown to the end user.
-diagnose :: DhallError -> [Diagnosis]
-diagnose (ErrorInternal e) = [Diagnosis { .. }]
+diagnose :: Maybe CSEOptions -> DhallError -> [Diagnosis]
+diagnose _ (ErrorInternal e) = [Diagnosis { .. }]
   where
     doctor = "Dhall"
     range = Nothing
@@ -67,13 +72,13 @@ diagnose (ErrorInternal e) = [Diagnosis { .. }]
       "An internal error has occurred while trying to process the Dhall file: "
         <> tshow e
 
-diagnose (ErrorImportSourced (SourcedException src e)) = [Diagnosis { .. }]
+diagnose _ (ErrorImportSourced (SourcedException src e)) = [Diagnosis { .. }]
   where
     doctor = "Dhall.Import"
     range = Just (rangeFromDhall src)
     diagnosis = clipUserText (tshow e)
 
-diagnose (ErrorTypecheck (TypeError _ expr message)) = [Diagnosis { .. }]
+diagnose cseOpts (ErrorTypecheck (TypeError _ expr message)) = [Diagnosis { .. }]
   where
     doctor = "Dhall.TypeCheck"
 
@@ -82,11 +87,11 @@ diagnose (ErrorTypecheck (TypeError _ expr message)) = [Diagnosis { .. }]
     diagnosis =
         "Error: "
             <> Pretty.Text.renderStrict (Dhall.Pretty.layout short)
-            <> assertionSides message
+            <> assertionSides cseOpts message
 
     ErrorMessages{..} = TypeCheck.prettyTypeMessage message
 
-diagnose (ErrorParse e) =
+diagnose _ (ErrorParse e) =
   [ Diagnosis { .. } | (diagnosis, range) <- zip diagnoses (map Just ranges) ]
   where
     doctor = "Dhall.Parser"
@@ -116,27 +121,27 @@ diagnose (ErrorParse e) =
 --   For a value mismatch the short type error is only a diff.  For a
 --   type mismatch the short message names neither type.  A cut side
 --   tells the user to run Explain error.
-assertionSides :: Pretty a => TypeMessage Src a -> Text
-assertionSides (TypeCheck.AssertionFailed left right) =
-    clippedPair left right
-assertionSides (TypeCheck.EquivalenceTypeMismatch _ tyL _ tyR) =
-    clippedPair tyL tyR
-assertionSides _ =
+assertionSides :: (Eq a, Pretty a) => Maybe CSEOptions -> TypeMessage Src a -> Text
+assertionSides cseOpts (TypeCheck.AssertionFailed left right) =
+    clippedPair cseOpts left right
+assertionSides cseOpts (TypeCheck.EquivalenceTypeMismatch _ tyL _ tyR) =
+    clippedPair cseOpts tyL tyR
+assertionSides _ _ =
     ""
 
-clippedPair :: Pretty a => Expr Src a -> Expr Src a -> Text
-clippedPair left right =
-    let (leftText, leftCut) = clipSide left
-        (rightText, rightCut) = clipSide right
+clippedPair :: (Eq a, Pretty a) => Maybe CSEOptions -> Expr Src a -> Expr Src a -> Text
+clippedPair cseOpts left right =
+    let (leftText, leftCut) = clipSide cseOpts left
+        (rightText, rightCut) = clipSide cseOpts right
         clipped =
             if leftCut || rightCut
                 then "\n\nRun Explain error to see the rest."
                 else ""
     in "\n\n" <> leftText <> "\n\n" <> rightText <> clipped
 
-clipSide :: Pretty a => Expr Src a -> (Text, Bool)
-clipSide expr =
-    case Bounded.prettyBounded sideBytes (Dhall.Pretty.prettyCharacterSet Dhall.Pretty.Unicode expr) of
+clipSide :: (Eq a, Pretty a) => Maybe CSEOptions -> Expr Src a -> (Text, Bool)
+clipSide cseOpts expr =
+    case Bounded.prettyBounded sideBytes (Dhall.Pretty.prettyCharacterSet Dhall.Pretty.Unicode (prettyWithCSE cseOpts expr)) of
         Bounded.Complete text ->
             (text, False)
         Bounded.Truncated text ->
@@ -148,8 +153,8 @@ clipSide expr =
 --   is available return @Nothing@ instead.
 --
 --   The text is capped at the given number of characters.
-explain :: Int -> DhallError -> Maybe Diagnosis
-explain limit (ErrorTypecheck e@(TypeError _ expr _)) = Just
+explain :: Maybe CSEOptions -> Int -> DhallError -> Maybe Diagnosis
+explain _ limit (ErrorTypecheck e@(TypeError _ expr _)) = Just
   (Diagnosis { .. })
   where
     doctor = "Dhall.TypeCheck"
@@ -160,15 +165,15 @@ explain limit (ErrorTypecheck e@(TypeError _ expr _)) = Just
                 text
             Bounded.Truncated text ->
                 text
-explain limit (ErrorParse err) =
-    case diagnose (ErrorParse err) of
+explain cseOpts limit (ErrorParse err) =
+    case diagnose cseOpts (ErrorParse err) of
         [] ->
             Nothing
         ds@(Diagnosis _ range_ _ : _) ->
             Just (Diagnosis "Dhall.Parser" range_ (Text.take limit body))
           where
             body = Text.intercalate "\n\n" [ text | Diagnosis _ _ text <- ds ]
-explain _ _ = Nothing
+explain _ _ _ = Nothing
 
 
 -- Given an annotated AST return the note at the top-most node.

@@ -393,6 +393,7 @@ Library
         Exposed-Modules:
           Dhall.Deriving
     Other-Modules:
+        Dhall.Core.CSE
         Dhall.DirectoryTree.Types
         Dhall.Eval
         Dhall.Import.Types
@@ -463,6 +464,7 @@ Test-Suite tasty
     Other-Modules:
         Dhall.Test.Bounded
         Dhall.Test.CacheFill
+        Dhall.Test.CSE
         Dhall.Test.DelayedNormalization
         Dhall.Test.Dhall
         Dhall.Test.Diff
@@ -551,6 +553,17 @@ Benchmark deep-nested-large-record
     Import: common
     Type: exitcode-stdio-1.0
     Hs-Source-Dirs: benchmark/deep-nested-large-record
+    Main-Is: Main.hs
+    Build-Depends:
+        dhall                                         ,
+        tasty-bench               >= 0.4      && < 0.6,
+    Default-Language: Haskell2010
+    GHC-Options: -rtsopts -threaded
+
+Benchmark cse
+    Import: common
+    Type: exitcode-stdio-1.0
+    Hs-Source-Dirs: benchmark/cse
     Main-Is: Main.hs
     Build-Depends:
         dhall                                         ,

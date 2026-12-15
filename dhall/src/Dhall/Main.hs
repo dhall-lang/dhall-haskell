@@ -30,7 +30,7 @@ import Data.Char           (isPrint)
 import Data.Foldable       (for_)
 import Data.Int            (Int64)
 import Data.List.NonEmpty  (NonEmpty (..), nonEmpty)
-import Data.Maybe          (fromMaybe)
+import Data.Maybe          (fromMaybe, isJust)
 import Data.Monoid         (Endo (..))
 import Data.Text           (Text)
 import Data.Void           (Void)
@@ -170,6 +170,7 @@ data Options = Options
     , maxOutputSize      :: Maybe Int
     , maxAllocation      :: Maybe Int64
     , maxEvaluationTime  :: Maybe Int
+    , cse                :: Maybe Dhall.Core.CSEOptions
     }
 
 -- | The subcommands for the @dhall@ executable
@@ -263,6 +264,7 @@ parseOptions =
     <*> parseMaxOutputSize
     <*> parseMaxAllocation
     <*> parseMaxEvaluationTime
+    <*> parseCSE
   where
     switch name description =
         Options.Applicative.switch
@@ -301,6 +303,31 @@ parseOptions =
                         "Stop type-checking, normalization, and rendering after this many seconds (also applies to dhall type and dhall repl)"
                 )
             )
+
+    parseCSE =
+        makeCSEOptions
+            <$> switch "cse" "Eliminate common subexpressions in rendered output"
+            <*> Options.Applicative.optional
+                ( Options.Applicative.option
+                    Options.Applicative.auto
+                    (   Options.Applicative.long "cse-min-size"
+                    <>  Options.Applicative.metavar "NODES"
+                    <>  Options.Applicative.help
+                            "Minimum size to hoist with --cse (expression nodes, union alternatives, or the printed length of a text or bytes literal)"
+                    )
+                )
+      where
+        makeCSEOptions enabled minSize
+            | enabled =
+                Just
+                    Dhall.Core.defaultCSEOptions
+                        { Dhall.Core.cseMinNodes =
+                            fromMaybe
+                                (Dhall.Core.cseMinNodes Dhall.Core.defaultCSEOptions)
+                                minSize
+                        }
+            | otherwise =
+                Nothing
 
     parseCensor = fmap f (switch "censor" "Hide source code in error messages")
       where
@@ -895,9 +922,11 @@ command (Options {..}) = do
             Pretty.renderIO h ansiStream
             Data.Text.IO.hPutStrLn h ""
 
-    let render :: Pretty a => Handle -> CharacterSet -> Expr Src a -> IO ()
+    let render :: (Pretty a, Ord a) => Handle -> CharacterSet -> Expr Src a -> IO ()
         render h characterSet expression = do
-            let doc = Dhall.Pretty.prettyCharacterSet characterSet expression
+            let displayed =
+                    Dhall.Core.prettyWithCSE cse expression
+            let doc = Dhall.Pretty.prettyCharacterSet characterSet displayed
 
             renderDoc h doc
 
@@ -938,52 +967,62 @@ command (Options {..}) = do
                 -- large normal form they are the slow part, and normalization
                 -- itself can finish inside the budget.
                 produce inferredType evaluated quoteCut = do
-                    normalizedExpression <-
-                        case maxOutputSize of
-                            Nothing ->
-                                return evaluated
-                            Just nbytes -> do
-                                let doc =
-                                        Dhall.Pretty.prettyCharacterSet
-                                            characterSet
-                                            evaluated
-                                case prettyBounded nbytes doc of
-                                    Truncated text -> do
-                                        Data.Text.IO.hPutStrLn System.IO.stdout text
-                                        System.IO.hPutStrLn System.IO.stderr
-                                            "Error: normal form exceeded --max-output-size"
-                                        Exit.exitFailure
-                                    Complete text
-                                        | quoteCut -> do
-                                            Data.Text.IO.hPutStrLn System.IO.stdout text
-                                            System.IO.hPutStrLn System.IO.stderr
-                                                "Error: normal form exceeded --max-output-size"
-                                            Exit.exitFailure
-                                        | otherwise ->
-                                            return evaluated
-
                     let alphaNormalizedExpression =
                             if alpha
-                            then Dhall.Core.alphaNormalize normalizedExpression
-                            else normalizedExpression
+                            then Dhall.Core.alphaNormalize evaluated
+                            else evaluated
 
-                    let annotatedExpression =
+                        annotatedExpression =
                             if annotate
                             then Annot alphaNormalizedExpression inferredType
                             else alphaNormalizedExpression
 
-                    case output of
-                        StandardOutput ->
-                            render System.IO.stdout characterSet annotatedExpression
-                        OutputFile file_ ->
-                            writeDocToFile
-                                file_
-                                (Dhall.Pretty.prettyCharacterSet characterSet annotatedExpression)
+                        displayed =
+                            Dhall.Core.prettyWithCSE cse annotatedExpression
+
+                        doc =
+                            Dhall.Pretty.prettyCharacterSet
+                                characterSet
+                                displayed
+
+                        refuse text = do
+                            Data.Text.IO.hPutStrLn System.IO.stdout text
+                            System.IO.hPutStrLn System.IO.stderr
+                                "Error: normal form exceeded --max-output-size"
+                            Exit.exitFailure
+
+                        emit = case output of
+                            StandardOutput ->
+                                renderDoc System.IO.stdout doc
+                            OutputFile file_ ->
+                                writeDocToFile file_ doc
+
+                    case maxOutputSize of
+                        Nothing ->
+                            emit
+                        Just nbytes ->
+                            case prettyBounded nbytes doc of
+                                Truncated text ->
+                                    refuse text
+                                Complete _
+                                    | quoteCut -> do
+                                        _ <- emit
+                                        System.IO.hPutStrLn System.IO.stderr
+                                            "Error: normal form exceeded --max-output-size"
+                                        Exit.exitFailure
+                                    | otherwise ->
+                                        emit
 
             let evalShared = do
-                    let (normalForm, quoteCut) =
+                    -- With CSE the byte budget applies to the final document,
+                    -- after alpha-normalization and any annotation.  Quoting
+                    -- stops early only when CSE is off, where that quote is
+                    -- the document.
+                    let quoteLimit =
+                            if isJust cse then Nothing else maxOutputSize
+                        (normalForm, quoteCut) =
                             Dhall.Import.normalizeLoadedCapped
-                                maxOutputSize
+                                quoteLimit
                                 status
                                 sharedExpression
                     forced <- Control.Exception.evaluate (force normalForm)
@@ -1146,18 +1185,8 @@ command (Options {..}) = do
                         "Error: evaluation exceeded --max-evaluation-time"
                     Exit.exitFailure
 
-                inferType = case maxOutputSize of
-                    Nothing -> do
-                        inferredType <-
-                            Dhall.Core.throws
-                                =<< State.evalStateT
-                                    (Dhall.Import.typecheckLoaded
-                                        expression
-                                        resolvedExpression
-                                    )
-                                    status
-                        return (inferredType, False)
-                    Just nbytes -> do
+                inferType = case (maxOutputSize, cse) of
+                    (Just nbytes, Nothing) -> do
                         when (Dhall.Import.Types._logTypecheck logFlags) $
                             Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
                         checked <-
@@ -1176,35 +1205,44 @@ command (Options {..}) = do
                                         nbytes
                                         Dhall.TypeCheck.emptyTypingContext
                                         resolvedExpression)
+                    _ -> do
+                        inferredType <-
+                            Dhall.Core.throws
+                                =<< State.evalStateT
+                                    (Dhall.Import.typecheckLoaded
+                                        expression
+                                        resolvedExpression
+                                    )
+                                    status
+                        return (inferredType, False)
 
-                printType (inferredType, quoteCut) = case maxOutputSize of
-                    Nothing ->
-                        render System.IO.stdout characterSet inferredType
-                    Just nbytes -> do
-                        let doc =
-                                Dhall.Pretty.prettyCharacterSet
-                                    characterSet
-                                    inferredType
-                        case prettyBounded nbytes doc of
-                            Truncated text -> do
-                                Data.Text.IO.hPutStrLn System.IO.stdout text
-                                System.IO.hPutStrLn System.IO.stderr
-                                    "Error: type exceeded --max-output-size"
-                                Exit.exitFailure
-                            Complete _
-                                | quoteCut -> do
-                                    render
-                                        System.IO.stdout
-                                        characterSet
-                                        inferredType
+                printType (inferredType, quoteCut) = do
+                    let displayed =
+                            Dhall.Core.prettyWithCSE cse inferredType
+                        doc =
+                            Dhall.Pretty.prettyCharacterSet
+                                characterSet
+                                displayed
+                        refuse = do
+                            renderDoc System.IO.stdout doc
+                            System.IO.hPutStrLn System.IO.stderr
+                                "Error: type exceeded --max-output-size"
+                            Exit.exitFailure
+                    case maxOutputSize of
+                        Nothing ->
+                            renderDoc System.IO.stdout doc
+                        Just nbytes ->
+                            case prettyBounded nbytes doc of
+                                Truncated text -> do
+                                    Data.Text.IO.hPutStrLn System.IO.stdout text
                                     System.IO.hPutStrLn System.IO.stderr
                                         "Error: type exceeded --max-output-size"
                                     Exit.exitFailure
-                                | otherwise ->
-                                    render
-                                        System.IO.stdout
-                                        characterSet
-                                        inferredType
+                                Complete _
+                                    | quoteCut ->
+                                        refuse
+                                    | otherwise ->
+                                        renderDoc System.IO.stdout doc
 
                 produce = do
                     inferred <- inferType
@@ -1240,10 +1278,14 @@ command (Options {..}) = do
                     { replMaxOutputSize = maxOutputSize
                     , replMaxAllocation = maxAllocation
                     , replMaxEvaluationTime = maxEvaluationTime
+                    , replCSE = cse
                     }
                 remoteImportMode
                 logFlags
 
+        -- Each side is rendered as its own diff skeleton.  CSE would rename
+        -- shared pieces independently and report changes that are not in the
+        -- expressions, so this command ignores @--cse@.
         Diff {..} -> do
             let diffSettings =
                       set Dhall.logFlags logFlags
@@ -1469,10 +1511,14 @@ command (Options {..}) = do
             if quiet
                 then return ()
                 else do
-                    let doc =
+                    let decoded =
+                            Dhall.Core.prettyWithCSE
+                                cse
+                                (Dhall.Core.renote expression :: Expr Src Import)
+                        doc =
                             Dhall.Pretty.prettyCharacterSet
                                 (chooseCharsetOrUseDefault Unicode chosenCharacterSet) -- default to Unicode
-                                (Dhall.Core.renote expression :: Expr Src Import)
+                                decoded
 
                     renderDoc System.IO.stdout doc
 
