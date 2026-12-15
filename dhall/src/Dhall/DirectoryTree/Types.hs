@@ -293,6 +293,9 @@ otherExecuteMode = 0o001
 intersectFileModes :: FileMode -> FileMode -> FileMode
 intersectFileModes = (.&.)
 #else
+nullFileMode, ownerReadMode, ownerWriteMode, ownerExecuteMode,
+  groupReadMode, groupWriteMode, groupExecuteMode,
+  otherReadMode, otherWriteMode, otherExecuteMode :: FileMode
 nullFileMode = Posix.nullFileMode
 ownerReadMode = Posix.ownerReadMode
 ownerWriteMode = Posix.ownerWriteMode
@@ -303,6 +306,8 @@ groupExecuteMode = Posix.groupExecuteMode
 otherReadMode = Posix.otherReadMode
 otherWriteMode = Posix.otherWriteMode
 otherExecuteMode = Posix.otherExecuteMode
+
+intersectFileModes :: FileMode -> FileMode -> FileMode
 intersectFileModes = Posix.intersectFileModes
 #endif
 
