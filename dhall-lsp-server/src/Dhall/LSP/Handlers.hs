@@ -141,6 +141,7 @@ import qualified Data.IORef                       as IORef
 import qualified Data.Map.Strict                  as Map
 import qualified Dhall
 import qualified Dhall.Bounded                   as Bounded
+import qualified Dhall.Util                      as Util
 import qualified Dhall.Core                       as Core
 import qualified Dhall.Import                     as Import
 import qualified Dhall.Map                        as Dhall.Map
@@ -174,10 +175,7 @@ remoteImportModeFromConfig = do
             else Import.AllowRemoteImports
 
 formatLogMessage :: Dhall.LogPhase -> Text -> Text
-formatLogMessage phase msg = case phase of
-    Dhall.LogImport    -> "[import] " <> msg
-    Dhall.LogTypecheck -> "[typecheck] " <> msg
-    Dhall.LogNF        -> "[NF] " <> msg
+formatLogMessage phase msg = Util.logPrefix phase <> msg
 
 sendLogMessage :: Text -> LspT ServerConfig IO ()
 sendLogMessage _message = do
@@ -315,6 +313,7 @@ tryLoadForTyping settings uri_ parsed = do
             negative <- use negativeImports
             remoteImportMode <- remoteImportModeFromConfig
             settings' <- settingsWithLogging settings
+            logWithSettings settings' Dhall.LogImport ("Resolving imports for " <> getUri uri_)
             loaded <- liftIO $ loadCollected settings' remoteImportMode fileIdentifier parsed cache negative
             case loaded of
                 Left _ ->

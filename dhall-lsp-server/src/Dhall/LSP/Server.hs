@@ -57,6 +57,7 @@ import qualified Data.IORef                       as IORef
 import qualified Data.Map.Strict                  as Map
 import qualified Data.Text                        as Text
 import qualified Dhall
+import qualified Dhall.Util                       as Util
 import qualified Language.LSP.Logging             as LSP
 import qualified Language.LSP.Server              as LSP
 import qualified System.Exit                      as Exit
@@ -235,11 +236,7 @@ withLogger k = \case
 
     formatPhaseMsg :: Dhall.LogPhase -> Text.Text -> String
     formatPhaseMsg phase msg =
-      let prefix = case phase of
-            Dhall.LogImport    -> "[import] "
-            Dhall.LogTypecheck -> "[typecheck] "
-            Dhall.LogNF        -> "[NF] "
-      in "[Info] " <> prefix <> Text.unpack msg
+      "[Info] " <> Text.unpack (Util.logPrefix phase <> msg)
 
 -- Tells the LSP client to notify us about file changes. Handled behind the
 -- scenes by haskell-lsp (in Language.Haskell.LSP.VFS); we don't handle the

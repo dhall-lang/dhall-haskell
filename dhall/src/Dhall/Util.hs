@@ -12,6 +12,7 @@ module Dhall.Util
     , _WARNING
     , printWarning
     , LogPhase(..)
+    , logPrefix
     , printLog
     , Censor(..)
     , Input(..)
@@ -140,14 +141,16 @@ data LogPhase
     -- ^ Normalization to normal form
     deriving (Eq, Ord, Show)
 
+-- | Bracketed phase tag shared by the CLI and the LSP server.
+logPrefix :: LogPhase -> Text
+logPrefix LogImport    = "[import] "
+logPrefix LogTypecheck = "[typecheck] "
+logPrefix LogNF        = "[NF] "
+
 -- | Output a progress log message on stderr and flush immediately.
 printLog :: (MonadIO m) => LogPhase -> Text -> m ()
 printLog phase message = liftIO $ do
-    let prefix = case phase of
-            LogImport    -> "[import] "
-            LogTypecheck -> "[typecheck] "
-            LogNF        -> "[NF] "
-    Data.Text.IO.hPutStrLn IO.stderr (prefix <> message)
+    Data.Text.IO.hPutStrLn IO.stderr (logPrefix phase <> message)
     IO.hFlush IO.stderr
 
 get

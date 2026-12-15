@@ -155,6 +155,7 @@ module Dhall.Import (
     , typecheckLoaded
     , loadRelativeToAndTypecheck
     , loadRelativeToTypecheckAndNormalize
+    , loadRelativeToTypecheckAndNormalizeWith
     , reportWarning
     , LogFlags(..)
     , defaultLogFlags
@@ -1177,7 +1178,6 @@ typecheckLoaded
     -> Expr Src Void
     -> StateT Status IO (Either (TypeError Src Void) (Expr Src Void))
 typecheckLoaded parsed inlined = do
-    logWhen _logTypecheck LogTypecheck "Typechecking expression"
     Status { _startingContext } <- State.get
     checked <- typecheckWithAlreadyCheckedImports _startingContext parsed
     case checked of
@@ -1377,6 +1377,7 @@ decodeCachedType bytesStrict =
 storeCompositionalImportType :: Expr Src Import -> StateT Status IO ()
 storeCompositionalImportType parsedImport = do
     Status { _startingContext, _stack } <- State.get
+    logWhen _logTypecheck LogTypecheck ("Typechecking " <> prettyChained (NonEmpty.head _stack))
     checked <- typecheckWithAlreadyCheckedImports _startingContext parsedImport
     case checked of
         Just (Right inferred) ->
@@ -1496,7 +1497,9 @@ loadImportWithSemisemanticCache
                             finishTypecheckedImport parsedImport resolvedExpr twinExpr
 
                 Just SemisemanticWellTyped -> do
-                    logWhen _logImport LogImport ("Semisemantic cache hit (typecheck skipped): " <> prettyChained import_)
+                    -- A tag-1 hit stored no type.  `recomputeWellTypedHit`
+                    -- may still type-check this file from its children.
+                    logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
                     recomputeWellTypedHit
                         semisemanticHash
                         parsedImport
@@ -2755,15 +2758,38 @@ loadRelativeToTypecheckAndNormalize
     -> SemanticCacheMode
     -> Expr Src Import
     -> IO (Expr Src Void, Either (TypeError Src Void) (Expr Src Void))
-loadRelativeToTypecheckAndNormalize parentDirectory mode expression = do
+loadRelativeToTypecheckAndNormalize parentDirectory mode expression =
+    loadRelativeToTypecheckAndNormalizeWith
+        parentDirectory
+        mode
+        defaultLogFlags
+        ""
+        expression
+
+-- | 'loadRelativeToTypecheckAndNormalize', logging the root type-check and
+--   normal form under the given flags.  @source@ is the name in those lines.
+--   Per-import lines still come from import resolution.
+loadRelativeToTypecheckAndNormalizeWith
+    :: FilePath
+    -> SemanticCacheMode
+    -> LogFlags
+    -> Text
+    -> Expr Src Import
+    -> IO (Expr Src Void, Either (TypeError Src Void) (Expr Src Void))
+loadRelativeToTypecheckAndNormalizeWith parentDirectory mode flags source expression = do
     let status =
-            makeEmptyStatus defaultNewManager defaultOriginHeaders parentDirectory
+            (makeEmptyStatus defaultNewManager defaultOriginHeaders parentDirectory)
+                { _logFlags = flags }
     ((resolved, shared), status') <-
         State.runStateT
             (loadWithShared expression)
             status { _semanticCacheMode = mode }
+    when (_logTypecheck flags) $
+        _reportLog status' LogTypecheck ("Typechecking " <> source)
     inferred <-
         State.evalStateT (typecheckLoaded expression resolved) status'
+    when (_logNF flags) $
+        _reportLog status' LogNF ("Normalizing " <> source)
     normalized <-
         Exception.evaluate (normalizeLoaded status' shared :: Expr Src Void)
     pure (normalized, inferred)
@@ -2842,6 +2868,7 @@ alphaBetaNormalForIntegrityHash _ _ _ ImportSemantics
     } =
         pure (Core.alphaNormalize importSemantics)
 alphaBetaNormalForIntegrityHash status Nothing import_ ImportSemantics { importSemantics } = do
+    logHashNF status import_
     body <- lookupSharedBody status import_
     case body of
         Just twin ->
@@ -2850,9 +2877,17 @@ alphaBetaNormalForIntegrityHash status Nothing import_ ImportSemantics { importS
         Nothing ->
             Exception.evaluate
                 (Core.alphaNormalize (Core.normalize importSemantics))
-alphaBetaNormalForIntegrityHash _ customNormalizer _ ImportSemantics { importSemantics } =
+alphaBetaNormalForIntegrityHash status customNormalizer import_ ImportSemantics { importSemantics } = do
+    logHashNF status import_
     Exception.evaluate
         (Core.alphaNormalize (Core.normalizeWith customNormalizer importSemantics))
+
+-- | Log normalization of an import that is not already in normal form.
+logHashNF :: Status -> Import -> IO ()
+logHashNF Status { _logFlags = LogFlags { _logNF = True }, _reportLog } import_ =
+    _reportLog LogNF ("Normalizing " <> prettyImport import_)
+logHashNF _ _ =
+    pure ()
 
 -- | The twin body of an import loaded with 'loadWithShared'.
 lookupSharedBody :: Status -> Import -> IO (Maybe (Expr Src ImportRef))

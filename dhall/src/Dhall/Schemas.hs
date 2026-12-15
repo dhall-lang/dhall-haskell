@@ -17,6 +17,7 @@ module Dhall.Schemas
 import Control.Applicative (empty)
 import Control.Exception   (Exception)
 import Data.Text           (Text)
+import qualified Data.Text as Text
 import Data.Void           (Void)
 import Dhall.Crypto        (SHA256Digest)
 import Dhall.Map           (Map)
@@ -61,6 +62,7 @@ data Schemas = Schemas
     , input              :: Input
     , outputMode         :: OutputMode
     , schemas            :: Text
+    , logFlags           :: Import.LogFlags
     }
 
 -- | Implementation of the @dhall rewrite-with-schemas@ subcommand
@@ -76,7 +78,13 @@ schemasCommand Schemas{..} = do
 
     schemasRecord <- Core.throws (Parser.exprFromText "(schemas)" schemas)
 
-    schemasExpression <- rewriteWithSchemas schemasRecord expression
+    schemasExpression <-
+        rewriteWithSchemasLogging
+            logFlags
+            "(schemas)"
+            (Text.pack inputName)
+            schemasRecord
+            expression
 
     let docStream =
             Dhall.Pretty.layout
@@ -147,11 +155,36 @@ rewriteWithSchemas
     -> Expr Src Import
     -- ^ Expression to simplify using the supplied schemas
     -> IO (Expr Src Import)
-rewriteWithSchemas _schemas expression = do
+rewriteWithSchemas _schemas expression =
+    rewriteWithSchemasLogging
+        Import.defaultLogFlags
+        "(schemas)"
+        "(input)"
+        _schemas
+        expression
+
+rewriteWithSchemasLogging
+    :: Import.LogFlags
+    -> Text
+    -> Text
+    -> Expr Src Import
+    -> Expr Src Import
+    -> IO (Expr Src Import)
+rewriteWithSchemasLogging flags schemasName inputName _schemas expression = do
     (normalizedSchemas, schemasType) <-
-        Import.loadRelativeToTypecheckAndNormalize "." Import.UseSemanticCache _schemas
+        Import.loadRelativeToTypecheckAndNormalizeWith
+            "."
+            Import.UseSemanticCache
+            flags
+            schemasName
+            _schemas
     (normalizedExpression, expressionType) <-
-        Import.loadRelativeToTypecheckAndNormalize "." Import.UseSemanticCache expression
+        Import.loadRelativeToTypecheckAndNormalizeWith
+            "."
+            Import.UseSemanticCache
+            flags
+            inputName
+            expression
 
     _ <- Core.throws schemasType
     _ <- Core.throws expressionType

@@ -29,6 +29,7 @@ module Dhall.Freeze
     , freezeRemoteImportWithManager
     ) where
 
+import Control.Monad       (when)
 import Data.Foldable       (for_)
 import Data.List.NonEmpty  (NonEmpty)
 import Data.Void           (Void)
@@ -213,6 +214,9 @@ freezeImportWithSettings settings directory import_ = do
                     State.runStateT
                         (Dhall.Import.loadWithShared (Embed unprotectedImport))
                         status
+                when (Dhall.Import._logTypecheck (Dhall.Import._logFlags status')) $
+                    Dhall.Import._reportLog status' Dhall.Import.LogTypecheck
+                        ("Typechecking " <> Dhall.Import.prettyImport unprotectedImport)
                 inferred <-
                     State.evalStateT
                         (Dhall.Import.typecheckLoaded
@@ -228,6 +232,9 @@ freezeImportWithSettings settings directory import_ = do
                     State.runStateT
                         (Dhall.Import.loadWith (Embed unprotectedImport))
                         status
+                when (Dhall.Import._logTypecheck (Dhall.Import._logFlags status')) $
+                    Dhall.Import._reportLog status' Dhall.Import.LogTypecheck
+                        ("Typechecking " <> Dhall.Import.prettyImport unprotectedImport)
                 case Dhall.TypeCheck.typeWith (view Dhall.startingContext settings) loaded of
                     Left exception -> Exception.throwIO exception
                     Right _ -> return (loaded, status')
@@ -243,7 +250,10 @@ freezeImportWithSettings settings directory import_ = do
                     customNormalizer
                     unprotectedImport
                     importSemantics
-            Nothing ->
+            Nothing -> do
+                when (Dhall.Import._logNF (Dhall.Import._logFlags status')) $
+                    Dhall.Import._reportLog status' Dhall.Import.LogNF
+                        ("Normalizing " <> Dhall.Import.prettyImport unprotectedImport)
                 integrityHashFallback customNormalizer expression
 
     -- The semantic cache product is the encoded αβ-normal form.  Unhashed
