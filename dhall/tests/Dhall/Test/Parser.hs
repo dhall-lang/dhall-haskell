@@ -85,7 +85,18 @@ internalTests =
     Tasty.testGroup "internal"
         [ notesInLetInLet
         , errorLocationTests
+        , megaparsecParserImplementation
         ]
+
+megaparsecParserImplementation :: TestTree
+megaparsecParserImplementation =
+    Tasty.HUnit.testCase "exprFromTextWith MegaparsecParser" $ do
+        let snippet = "let x = 1 in x"
+        case Parser.exprFromTextWith Parser.MegaparsecParser "(input)" snippet of
+            Left err ->
+                Tasty.HUnit.assertFailure (show err)
+            Right _ ->
+                return ()
 
 errorLocationTests :: TestTree
 errorLocationTests =

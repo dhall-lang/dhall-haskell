@@ -20,8 +20,11 @@ module Dhall.Util
     , OutputMode(..)
     , Output(..)
     , getExpression
+    , getExpressionWith
     , getExpressionAndHeader
+    , getExpressionAndHeaderWith
     , getExpressionAndHeaderFromStdinText
+    , getExpressionAndHeaderFromStdinTextWith
     , Header(..)
     , CheckFailed(..)
     , MultipleCheckFailed(..)
@@ -273,19 +276,48 @@ handleMultipleChecksFailed command modified f xs = post =<< mapM f xs
 
 -- | Convenient utility for retrieving an expression
 getExpression :: Censor -> Input -> IO (Expr Src Import)
-getExpression censor = get Dhall.Parser.exprFromText censor . Input_
+getExpression = getExpressionWith Dhall.Parser.HappyParser
+
+-- | Like 'getExpression', using the given parser implementation
+getExpressionWith
+    :: Dhall.Parser.ParserImplementation
+    -> Censor
+    -> Input
+    -> IO (Expr Src Import)
+getExpressionWith backend censor =
+    get (Dhall.Parser.exprFromTextWith backend) censor . Input_
 
 -- | Convenient utility for retrieving an expression along with its header
 getExpressionAndHeader :: Censor -> Input -> IO (Header, Expr Src Import)
-getExpressionAndHeader censor =
-    get Dhall.Parser.exprAndHeaderFromText censor . Input_
+getExpressionAndHeader = getExpressionAndHeaderWith Dhall.Parser.HappyParser
+
+-- | Like 'getExpressionAndHeader', using the given parser implementation
+getExpressionAndHeaderWith
+    :: Dhall.Parser.ParserImplementation
+    -> Censor
+    -> Input
+    -> IO (Header, Expr Src Import)
+getExpressionAndHeaderWith backend censor =
+    get (Dhall.Parser.exprAndHeaderFromTextWith backend) censor . Input_
 
 -- | Convenient utility for retrieving an expression along with its header from
 -- | text already read from STDIN (so it's not re-read)
 getExpressionAndHeaderFromStdinText
     :: Censor -> String -> Text -> IO (Header, Expr Src Import)
-getExpressionAndHeaderFromStdinText censor inputName =
-    get Dhall.Parser.exprAndHeaderFromText censor . StdinText inputName
+getExpressionAndHeaderFromStdinText =
+    getExpressionAndHeaderFromStdinTextWith Dhall.Parser.HappyParser
+
+-- | Like 'getExpressionAndHeaderFromStdinText', using the given parser
+--   implementation
+getExpressionAndHeaderFromStdinTextWith
+    :: Dhall.Parser.ParserImplementation
+    -> Censor
+    -> String
+    -> Text
+    -> IO (Header, Expr Src Import)
+getExpressionAndHeaderFromStdinTextWith backend censor inputName =
+    get (Dhall.Parser.exprAndHeaderFromTextWith backend) censor
+        . StdinText inputName
 
 {-| Convenient utility to output an expression either to a file
     or to stdout.

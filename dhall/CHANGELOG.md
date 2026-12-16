@@ -1,5 +1,12 @@
 1.42.4
 
+* `ParserImplementation` selects the Happy/Alex parser (`HappyParser`, the
+  default) or the legacy character-level Megaparsec parser (`MegaparsecParser`).
+  `exprFromTextWith` and `exprAndHeaderFromTextWith` take that choice.
+  `EvaluateSettings` and import `Status` carry it so import resolution uses the
+  same parser. `MegaparsecParser` does not run the Alex lexer or the Happy
+  parser. The default path still uses Megaparsec only for diagnostics when Happy
+  rejects the input.
 * Unquoted `showConstructor` is a keyword, so it is no longer a variable, binder,
   or field name. Quote it as `` `showConstructor` ``.
 * Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`

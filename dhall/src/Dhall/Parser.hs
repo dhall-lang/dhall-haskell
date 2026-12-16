@@ -6,7 +6,9 @@
 module Dhall.Parser (
     -- * Utilities
       exprFromText
+    , exprFromTextWith
     , exprAndHeaderFromText
+    , exprAndHeaderFromTextWith
     , censor
     , createHeader
 
@@ -19,6 +21,7 @@ module Dhall.Parser (
     , SourcedException(..)
     , ParseError(..)
     , Parser(..)
+    , ParserImplementation(..)
 
     -- * Alternative implementations (for benchmarks and tests)
     , lexTokenCount
@@ -123,13 +126,32 @@ skipTrailingBlankLines txt off
 
 instance Exception ParseError
 
+-- | Which parser implements 'exprFromText' and 'exprAndHeaderFromText'.
+data ParserImplementation
+    = HappyParser
+    -- ^ Alex lexer and Happy parser.  On failure, Megaparsec is still
+    --   run so error messages stay informative.
+    | MegaparsecParser
+    -- ^ Character-level Megaparsec parser.  Neither the Alex lexer nor
+    --   the Happy parser is used.
+    deriving (Eq, Show)
+
 -- | Parse an expression from `Text.Text` containing a Dhall program
 exprFromText
   :: String -- ^ User-friendly name describing the input expression,
             --   used in parsing error messages
   -> Text   -- ^ Input expression to parse
   -> Either ParseError (Expr Src Import)
-exprFromText delta text = fmap snd (exprAndHeaderFromText delta text)
+exprFromText = exprFromTextWith HappyParser
+
+-- | Like 'exprFromText', using the given parser implementation
+exprFromTextWith
+    :: ParserImplementation
+    -> String
+    -> Text
+    -> Either ParseError (Expr Src Import)
+exprFromTextWith backend delta text =
+    fmap snd (exprAndHeaderFromTextWith backend delta text)
 
 -- | Lex an expression and count its tokens. Used to time lexing alone.
 lexTokenCount :: String -> Text -> Maybe Int
@@ -172,7 +194,20 @@ exprAndHeaderFromText
               --   used in parsing error messages
     -> Text   -- ^ Input expression to parse
     -> Either ParseError (Header, Expr Src Import)
-exprAndHeaderFromText delta text =
+exprAndHeaderFromText = exprAndHeaderFromTextWith HappyParser
+
+-- | Like 'exprAndHeaderFromText', using the given parser implementation.
+--
+-- 'MegaparsecParser' is a fully character-level parse: it does not run the
+-- Alex lexer or the Happy parser.
+exprAndHeaderFromTextWith
+    :: ParserImplementation
+    -> String
+    -> Text
+    -> Either ParseError (Header, Expr Src Import)
+exprAndHeaderFromTextWith MegaparsecParser delta text =
+    megaparsecExprAndHeaderFromText delta text
+exprAndHeaderFromTextWith HappyParser delta text =
     case parseExprAndHeader delta text of
         Right (header, e) ->
             Right (createHeader header, e)
