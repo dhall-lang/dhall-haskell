@@ -611,42 +611,67 @@ data Pend a = Pend
     , pBind :: !(Binding Void a)
     }
 
+-- | Full decomposition search stays on for a term of at most this many nodes.
+--   A larger term is searched only at a local repeated frame. Catalog terms
+--   sit under the limit, so they still take the full search.
+factorSearchLimit :: Int
+factorSearchLimit = 2000
+
 factorTop :: Eq a => Expr Void a -> Expr Void a
 factorTop e =
-    let (e1, pend, _) = State.evalState (factor [] e) (0 :: Int)
+    let deep = nodeCount e <= factorSearchLimit
+        (e1, pend, _) = State.evalState (factor deep [] e) (0 :: Int)
         (e2, rest) = install RootScope pend e1
     in  if null rest then e2 else internalError "let escaped its scope"
 
+nodeCount :: Expr s a -> Int
+nodeCount e = 1 + sum (map nodeCount (kids e))
+
+-- | The immediate node is a repeated frame. Only heads that compare in
+--   constant time: a variable applied to its own application, or the same
+--   literal operand of a binary operator. A large term has already been
+--   through Share, so a repeated body is a variable.
+localIter :: Expr s a -> Bool
+localIter = \case
+    App (Var v) (App (Var w) _) -> v == w
+    NaturalPlus (NaturalPlus _ (NaturalLit b)) (NaturalLit d) -> b == d
+    NaturalPlus (NaturalLit b) (NaturalPlus (NaturalLit d) _) -> b == d
+    NaturalTimes (NaturalTimes _ (NaturalLit b)) (NaturalLit d) -> b == d
+    NaturalTimes (NaturalLit b) (NaturalTimes (NaturalLit d) _) -> b == d
+    _ -> False
+
 factor
     :: Eq a
-    => [(Text, Expr Void a)]
+    => Bool
+    -> [(Text, Expr Void a)]
     -> Expr Void a
     -> State.State Int (Expr Void a, [(Scope, Pend a)], ())
-factor env e = case e of
-    Let {} -> factorLets env e
+factor deep env e = case e of
+    Let {} -> factorLets deep env e
     Lam cs fb body -> do
-        (a, pa, _) <- factor env (functionBindingAnnotation fb)
+        (a, pa, _) <- factor deep env (functionBindingAnnotation fb)
         let x = functionBindingVariable fb
-        (b, pb, _) <- factor ((x, a) : env) body
+        (b, pb, _) <- factor deep ((x, a) : env) body
         let (b', rest) = install (InBinder x) pb b
         pure (Lam cs fb { functionBindingAnnotation = a } b', pa ++ rest, ())
     Pi cs x a b -> do
-        (a', pa, _) <- factor env a
-        (b', pb, _) <- factor ((x, a') : env) b
+        (a', pa, _) <- factor deep env a
+        (b', pb, _) <- factor deep ((x, a') : env) b
         let (b'', rest) = install (InBinder x) pb b'
         pure (Pi cs x a' b'', pa ++ rest, ())
     _ -> do
-        m <- tryCommit env e
+        m <- if deep || localIter e then tryCommit deep env e else pure Nothing
         case m of
             Just r  -> pure r
-            Nothing -> factorKids env e
+            Nothing -> factorKids deep env e
 
 factorLets
     :: Eq a
-    => [(Text, Expr Void a)]
+    => Bool
+    -> [(Text, Expr Void a)]
     -> Expr Void a
     -> State.State Int (Expr Void a, [(Scope, Pend a)], ())
-factorLets env e = do
+factorLets deep env e = do
     let (lets, core) = peelLets e
         openNs = openLets env lets
         (opens, closeds) = partition (\b -> variable b `elem` openNs) lets
@@ -654,34 +679,36 @@ factorLets env e = do
     if null opens
         then walk lets core
         else do
-            m <- tryCommit env view
+            m <- if deep || localIter view then tryCommit deep env view else pure Nothing
             case m of
                 Just (spine, pend, _) -> pure (rewrap closeds spine, pend, ())
                 Nothing               -> walk lets core
   where
-    walk [] core = factor env core
+    walk [] core = factor deep env core
     walk (b : bs) core = do
-        (v, pv, _) <- factor env (value b)
+        (v, pv, _) <- factor deep env (value b)
         (rest, pr, _) <- walk bs core
         pure (Let b { value = v } rest, pv ++ pr, ())
 
 factorKids
     :: Eq a
-    => [(Text, Expr Void a)]
+    => Bool
+    -> [(Text, Expr Void a)]
     -> Expr Void a
     -> State.State Int (Expr Void a, [(Scope, Pend a)], ())
-factorKids env e = do
-    stepped <- mapM (factor env) (kids e)
+factorKids deep env e = do
+    stepped <- mapM (factor deep env) (kids e)
     let ks = map (\(x, _, _) -> x) stepped
         ps = concatMap (\(_, p, _) -> p) stepped
     pure (replaceKids e ks, ps, ())
 
 tryCommit
     :: Eq a
-    => [(Text, Expr Void a)]
+    => Bool
+    -> [(Text, Expr Void a)]
     -> Expr Void a
     -> State.State Int (Maybe (Expr Void a, [(Scope, Pend a)], ()))
-tryCommit env e
+tryCommit deep env e
     | isSkeleton e = pure Nothing
     | otherwise = case bestDec e of
         Nothing -> pure Nothing
@@ -692,8 +719,8 @@ tryCommit env e
                 f <- freshName "_f"
                 pos <- nextPos
                 let bodyExpr = fill holeName (var y) (dCtx dec)
-                (s1, ps, _) <- factor env (dSeed dec)
-                (b1, pb, _) <- factor ((y, ty) : env) bodyExpr
+                (s1, ps, _) <- factor deep env (dSeed dec)
+                (b1, pb, _) <- factor deep ((y, ty) : env) bodyExpr
                 let lam = Lam mempty (makeFunctionBinding y ty) b1
                     spine = apps (var f) (dN dec) s1
                     built = Let (makeBinding f lam) spine
@@ -756,26 +783,31 @@ install scope pend e =
     in  (wrapLets block core, rest)
 
 reorder :: [Pend a] -> [Binding Void a]
-reorder ps = map pBind (go [] ps)
+reorder ps = map pBind (go Set.empty [])
   where
-    go acc [] = reverse acc
-    go acc rest =
-        let ready = filter (\p -> all (done acc) (localDeps p)) rest
-        in  case ready of
+    -- Free names of each right-hand side, computed once. Ordering used to
+    -- walk every right-hand side once per sibling per pass.
+    frees = [ (p, freeNames (value (pBind p))) | p <- ps ]
+    nameSet = Set.fromList (map (variable . pBind) ps)
+
+    go done acc
+        | length ps == Set.size done = reverse acc
+        | otherwise =
+            case
+                [ p
+                | (p, fs) <- frees
+                , let self = variable (pBind p)
+                , Set.notMember self done
+                , Set.null
+                    (Set.intersection fs (Set.difference nameSet (Set.insert self done)))
+                ]
+            of
                 [] -> internalError "cyclic factor block"
-                _  ->
-                    let pick = minimumBy (\x y -> compare (pPos x) (pPos y)) ready
-                    in  go (pick : acc) (filter (\p -> variable (pBind p) /= variable (pBind pick)) rest)
-
-    names = map (variable . pBind) ps
-
-    localDeps p =
-        [ q | q <- ps, variable (pBind q) `elem` names
-        , variable (pBind q) /= variable (pBind p)
-        , mentions (variable (pBind q)) (value (pBind p))
-        ]
-
-    done acc q = variable (pBind q) `elem` map (variable . pBind) acc
+                rs ->
+                    let pick = minimumBy (\x y -> compare (pPos x) (pPos y)) rs
+                    in  go
+                            (Set.insert (variable (pBind pick)) done)
+                            (pick : acc)
 
 wrapLets :: [Binding s a] -> Expr s a -> Expr s a
 wrapLets bs e = foldr Let e bs
@@ -788,17 +820,37 @@ peelLets (Let b e) = first (b :) (peelLets e)
 peelLets e         = ([], e)
 
 openLets :: [(Text, Expr s a)] -> [Binding s a] -> [Text]
-openLets env lets = Set.toList (loop Set.empty)
+openLets env lets = Set.toList (grow Set.empty)
   where
-    envNames = map fst env
-    loop known =
-        let known' = Set.fromList
-                [ variable b
-                | b <- lets
-                , any (\n -> mentions n (value b)) envNames
-                    || any (\n -> mentions n (value b)) (Set.toList known)
-                ]
-        in  if known' == known then known else loop known'
+    envSet = Set.fromList (map fst env)
+    frees = [ (variable b, freeNames (value b)) | b <- lets ]
+    grow known =
+        let known' =
+                Set.fromList
+                    [ n
+                    | (n, fs) <- frees
+                    , overlaps fs envSet || overlaps fs known
+                    ]
+        in  if known' == known then known else grow known'
+    overlaps a b = not (Set.null (Set.intersection a b))
+
+-- | Names free in an expression. A binder removes its own name from the body.
+freeNames :: Expr s a -> Set.Set Text
+freeNames = go
+  where
+    go (Var (V n _)) = Set.singleton n
+    go (Lam _ fb b) =
+        Set.union (go (functionBindingAnnotation fb)) (bound (functionBindingVariable fb) b)
+    go (Pi _ x a b) = Set.union (go a) (bound x b)
+    go (Let b body) =
+        Set.unions
+            [ go (value b)
+            , maybe Set.empty (go . snd) (annotation b)
+            , bound (variable b) body
+            ]
+    go e = Set.unions (map go (kids e))
+
+    bound x e = Set.delete x (go e)
 
 eliminate :: Eq a => [Binding Void a] -> Expr Void a -> Expr Void a
 eliminate [] core = core
