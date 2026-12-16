@@ -73,17 +73,25 @@ Ink is a structural size, not a pretty-printed width. Name length and
 layout must not decide whether two expressions have the same normal form.
 
 - A variable costs 1.
-- A literal costs `1 + max(1, ⌈log₂(1 + |payload|)⌉)`. `Bytes` uses its
-  byte length and `Text` its character length, each plus 1, instead of a
-  bit length.
+- A `Bool` literal costs 2. A `Natural` or `Integer` literal whose payload
+  is `v` costs `1 + max(1, ⌈log₂(1 + |v|)⌉)`.
+- A `Double` literal costs 4. That cost is a constant, not the length of
+  `show`. Two copies are kept. One copy is not.
+- A `Date`, `Time`, or `TimeZone` literal costs 1, the same as any other
+  childless constructor.
+- A chunk-free `Text` literal costs 1 plus its character length. A `Text`
+  literal with interpolations costs 1, plus the character length of every
+  literal chunk, plus the ink of each interpolated expression. There is
+  no extra node per chunk. A `Bytes` literal costs 1 plus its byte length.
 - Any other constructor costs 1 plus the ink of its rendered children.
 - `let x = u in b` costs `1 + ‖u‖ + ‖b‖`.
 - `λ(y : A) → b` costs `1 + ‖A‖ + ‖b‖`.
 
 Rendered children are defined in stage 1: a child that stage 1 keeps
 contributes a variable, cost 1, and an inlined child contributes its own
-rendered ink. Payload bits of a literal are part of the leaf, so a large
-`Text` or `Bytes` value is eligible to be shared.
+rendered ink. The character length of a `Text` and the byte length of a
+`Bytes` value are part of the leaf, so a large text or byte string is
+eligible to be shared.
 
 ### Stage 1: share repeated nominal subterms
 
@@ -561,10 +569,12 @@ function. In either case:
 `‖t‖` is the ink of `t`. A variable costs 1. A nullary constructor (`Type`,
 `Bool`, `Natural`, and the other builtin constants) costs 1.
 A `Bool` literal costs 2. A `Natural` or `Integer` literal whose payload is
-`v` costs `1 + max(1, ⌈log₂(1 + |v|)⌉)`. A `Text` literal costs 1 plus its
-character length, and a `Bytes` literal costs 1 plus its byte length,
-counting interpolated chunks as constructors around those lengths. Every
-other constructor costs 1 plus the ink of its rendered children:
+`v` costs `1 + max(1, ⌈log₂(1 + |v|)⌉)`. A `Double` literal costs 4.
+A `Date`, `Time`, or `TimeZone` literal costs 1.
+A chunk-free `Text` literal costs 1 plus its character length. With
+interpolations, add the ink of each interpolated expression and do not add
+a further node per chunk. A `Bytes` literal costs 1 plus its byte length.
+Every other constructor costs 1 plus the ink of its rendered children:
 
 
     ──────────
@@ -575,8 +585,12 @@ other constructor costs 1 plus the ink of its rendered children:
     ‖φ‖ = 1
 
 
-    ────────────────────────────────────────────────────  ; v a numeric payload
+    ────────────────────────────────────────────────────  ; v a Natural or Integer
     ‖v‖ = 1 + max(1, ⌈log₂(1 + |v|)⌉)
+
+
+    ──────────────
+    ‖Double‖ = 4
 
 
     ‖tᵢ‖ = nᵢ
@@ -677,6 +691,11 @@ child contributes its own rendered ink.
 `x` here means the body of that binder. Every occurrence of `u` lies under
 every binder in `FV(u)`, and those binders are nested, so the innermost one
 exists and covers every occurrence.
+
+A variable that no binder in `t` binds is not a binder identity. It is not
+a member of `FV(u)`. A duplicated subterm that mentions only such variables
+has empty `FV` and is bound at the root, and the right-hand side may still
+mention them.
 
 ### Stage 1
 
@@ -1251,6 +1270,25 @@ written out.
 let b = 0x"ffffff" in [b, b]
 ```
 
+**S23. Nested binders that disagree are not one node.** `λ(x) → λ(y) → x`
+and `λ(x) → λ(y) → y` are not α-equal, and neither are
+`∀(a : Type) → ∀(list : Type) → a → list → list` and
+`∀(a : Type) → ∀(list : Type) → list → a → list`. Each occurs once, so
+no `let` is introduced. Sharing inside one of them must not rewrite the
+other. S14 is the case that does merge: the two functions are α-equal.
+
+```dhall
+-- source and NFLB
+[ λ(x : Natural) → λ(y : Natural) → x
+, λ(x : Natural) → λ(y : Natural) → y
+]
+
+-- source and NFLB
+[ ∀(a : Type) → ∀(list : Type) → a → list → list
+, ∀(a : Type) → ∀(list : Type) → list → a → list
+]
+```
+
 ### Stage 1, where a repeated subterm still produces today's normal form
 
 **N1. Two copies of `True`.** Treat `True` as a literal of ink 2. Two
@@ -1501,6 +1539,56 @@ stays large when each body is large.
 ```
 
 which normalizes to `(((x + 6) + 5) + 4)`, already fully substituted.
+
+**T12. An independent stage-1 let and stage-2 let share one block.** The
+long step iterated twice on `0` is the T1 tower. `[0, 1]` does not occur
+in that tower, and the step does not mention the pair, so neither binding
+refers to the other. The block is ordered by first preorder occurrence in
+`α(NF)`, not by which pass created the binding. The pair-first source
+binds `p` first. The tower-first source binds the step first, after the
+literals the step depends on.
+
+```dhall
+-- source A, pair first
+[ [0, 1]
+, let f = λ(y : Natural) → (((((y + 4) + 5) + 6) + 7) + 8) + 9
+  in  f (f 0)
+, [0, 1]
+, let f = λ(y : Natural) → (((((y + 4) + 5) + 6) + 7) + 8) + 9
+  in  f (f 0)
+]
+
+-- NFLB of A
+let p = [0, 1]
+let n4 = 4
+let n5 = 5
+let n6 = 6
+let n7 = 7
+let n8 = 8
+let n9 = 9
+let step = λ(y : Natural) → (((((y + n4) + n5) + n6) + n7) + n8) + n9
+in  [p, step (step 0), p, step (step 0)]
+
+-- source B, tower first
+[ let f = λ(y : Natural) → (((((y + 4) + 5) + 6) + 7) + 8) + 9
+  in  f (f 0)
+, [0, 1]
+, let f = λ(y : Natural) → (((((y + 4) + 5) + 6) + 7) + 8) + 9
+  in  f (f 0)
+, [0, 1]
+]
+
+-- NFLB of B
+let n4 = 4
+let n5 = 5
+let n6 = 6
+let n7 = 7
+let n8 = 8
+let n9 = 9
+let step = λ(y : Natural) → (((((y + n4) + n5) + n6) + n7) + n8) + n9
+let p = [0, 1]
+in  [step (step 0), p, step (step 0), p]
+```
 
 **T11. A neutral argument does not block builtin reduction inside a step
 that does compute.** `y + 0` normalizes to `y` before any iteration is
