@@ -41,6 +41,8 @@ module Dhall
     , LogPhase(..)
     , logFlags
     , reportLog
+    , ParserImplementation(..)
+    , parserImplementation
     , defaultInputSettings
     , InputSettings
     , defaultEvaluateSettings
@@ -84,7 +86,7 @@ import Dhall.Import
     , Status
     , defaultLogFlags
     )
-import Dhall.Parser           (Src (..))
+import Dhall.Parser           (ParserImplementation (..), Src (..))
 import Dhall.Syntax           (Expr (..), Import)
 import Dhall.TypeCheck        (DetailedTypeError (..), TypeError)
 import GHC.Generics
@@ -154,6 +156,7 @@ data EvaluateSettings = EvaluateSettings
   , _remoteImportMode  :: Dhall.Import.RemoteImportMode
   , _reportWarning     :: Text -> IO ()
   , _logFlags          :: LogFlags
+  , _parserImplementation :: ParserImplementation
   , _reportLog         :: LogPhase -> Text -> IO ()
   }
 
@@ -170,6 +173,7 @@ defaultEvaluateSettings = EvaluateSettings
   , _remoteImportMode = Dhall.Import.AllowRemoteImports
   , _reportWarning    = Dhall.Util.printWarning
   , _logFlags         = defaultLogFlags
+  , _parserImplementation = HappyParser
   , _reportLog        = Dhall.Util.printLog
   }
 
@@ -247,6 +251,14 @@ reportLog =
     evaluateSettings
         . lens _reportLog (\s x -> s { _reportLog = x })
 
+-- | Access the parser implementation used for source text, including imports.
+parserImplementation
+  :: (HasEvaluateSettings s)
+  => Lens' s ParserImplementation
+parserImplementation =
+    evaluateSettings
+        . lens _parserImplementation (\s x -> s { _parserImplementation = x })
+
 -- | @since 1.16
 class HasEvaluateSettings s where
   evaluateSettings :: Lens' s EvaluateSettings
@@ -261,7 +273,12 @@ instance HasEvaluateSettings EvaluateSettings where
 -- | Parse an expression, using the supplied `InputSettings`
 parseWithSettings :: MonadThrow m => InputSettings -> Text -> m (Expr Src Import)
 parseWithSettings settings text =
-    either throwM return (Dhall.Parser.exprFromText (view sourceName settings) text)
+    either throwM return
+        ( Dhall.Parser.exprFromTextWith
+            (view parserImplementation settings)
+            (view sourceName settings)
+            text
+        )
 
 -- | Type-check an expression, using the supplied `InputSettings`
 typecheckWithSettings :: MonadThrow m => InputSettings -> Expr Src Void -> m ()
@@ -479,13 +496,14 @@ emptyStatusWithSettings EvaluateSettings{..} rootDir =
         transform (Dhall.Import.emptyStatusWithManager _newManager rootDir)
     where
         transform =
-               Lens.set Dhall.Import.substitutions    _substitutions
-            .  Lens.set Dhall.Import.normalizer       _normalizer
-            .  Lens.set Dhall.Import.startingContext  _startingContext
-            .  Lens.set Dhall.Import.remoteImportMode _remoteImportMode
-            .  Lens.set Dhall.Import.reportWarning    _reportWarning
-            .  Lens.set Dhall.Import.logFlags         _logFlags
-            .  Lens.set Dhall.Import.reportLog        _reportLog
+               Lens.set Dhall.Import.substitutions          _substitutions
+            .  Lens.set Dhall.Import.normalizer             _normalizer
+            .  Lens.set Dhall.Import.startingContext        _startingContext
+            .  Lens.set Dhall.Import.remoteImportMode       _remoteImportMode
+            .  Lens.set Dhall.Import.reportWarning          _reportWarning
+            .  Lens.set Dhall.Import.logFlags               _logFlags
+            .  Lens.set Dhall.Import.parserImplementation   _parserImplementation
+            .  Lens.set Dhall.Import.reportLog              _reportLog
 
 -- | Normalize an expression, using the supplied `InputSettings`
 normalizeWithSettings :: InputSettings -> Expr Src Void -> Expr Src Void

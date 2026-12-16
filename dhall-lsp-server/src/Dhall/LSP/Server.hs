@@ -12,6 +12,7 @@ module Dhall.LSP.Server (
     ) where
 
 import Colog.Core                    (LogAction, WithSeverity)
+import Control.Monad                 (when)
 import Control.Monad.IO.Class        (liftIO)
 import Data.Aeson                    (fromJSON)
 import Data.Default
@@ -30,6 +31,7 @@ import Dhall.LSP.Handlers
     , hoverHandler
     , initializedHandler
     , setTraceHandler
+    , refreshAfterParserChange
     , textDocumentChangeHandler
     , workspaceChangeConfigurationHandler
     )
@@ -87,6 +89,9 @@ runWith baseSettings = withLogger $ \ioLogger fileLog -> do
   chains <- IORef.newIORef Map.empty
   origins <- IORef.newIORef Map.empty
   importCache <- IORef.newIORef emptyCache
+  -- Last 'megaparsec' value applied to the import cache.  The first client
+  -- config is compared with the default, which is off.
+  parserChoice <- IORef.newIORef False
   state <-
       MVar.newMVar
           (initialState importCache errorStore documentStore envRef negative bodies chains origins)
@@ -96,7 +101,13 @@ runWith baseSettings = withLogger $ \ioLogger fileLog -> do
 #if MIN_VERSION_lsp(2,2,0)
   let configSection = "dhall"
 
-  let onConfigChange _newConfig = return ()
+  -- The library stores the new config before this runs, so a recheck sees it.
+  let onConfigChange newConfig = do
+          let useMegaparsec = megaparsec newConfig
+          previous <- liftIO $ IORef.atomicModifyIORef' parserChoice $ \old ->
+              (useMegaparsec, old)
+          when (previous /= useMegaparsec) $
+              refreshAfterParserChange settings
 
   let parseConfig = parseServerConfig
 #else

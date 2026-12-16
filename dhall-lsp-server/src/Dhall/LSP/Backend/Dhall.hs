@@ -31,7 +31,7 @@ module Dhall.LSP.Backend.Dhall (
  ) where
 
 import Dhall.Core   (Expr, Import)
-import Dhall.Parser (Src)
+import Dhall.Parser (ParserImplementation, Src)
 
 import Control.Exception                (SomeException, catch, throwIO, toException, try)
 import Control.Lens                     (set, view)
@@ -186,14 +186,21 @@ data DhallError = ErrorInternal SomeException
                 | ErrorTypecheck (Dhall.TypeError Src Void)
                 | ErrorParse Dhall.ParseError
 
--- | Parse a Dhall expression.
-parse :: Text -> Either DhallError (Expr Src Dhall.Import)
-parse = fmap snd . parseWithHeader
+-- | Parse a Dhall expression using the given parser implementation.
+parse
+    :: ParserImplementation
+    -> Text
+    -> Either DhallError (Expr Src Dhall.Import)
+parse backend = fmap snd . parseWithHeader backend
 
 -- | Parse a Dhall expression along with its "header", i.e. whitespace and
 --   comments prefixing the actual code.
-parseWithHeader :: Text -> Either DhallError (Dhall.Header, Expr Src Dhall.Import)
-parseWithHeader = first ErrorParse . Dhall.exprAndHeaderFromText ""
+parseWithHeader
+    :: ParserImplementation
+    -> Text
+    -> Either DhallError (Dhall.Header, Expr Src Dhall.Import)
+parseWithHeader backend =
+    first ErrorParse . Dhall.exprAndHeaderFromTextWith backend ""
 
 -- | Resolve all imports in an expression.
 load
@@ -210,6 +217,7 @@ load settings remoteImportMode (FileIdentifier chained) expr cache@Cache { cache
           .  set Import.normalizer      (view Dhall.normalizer settings)
           .  set Import.startingContext (view Dhall.startingContext settings)
           .  set Import.logFlags        (view Dhall.logFlags settings)
+          .  set Import.parserImplementation (view Dhall.parserImplementation settings)
           .  set Import.reportLog       (view Dhall.reportLog settings)
           $ Import.emptyStatusWithManager (view Dhall.newManager settings) ""
 
@@ -267,6 +275,7 @@ loadCollected settings remoteImportMode (FileIdentifier chained) expr cache@Cach
           .  set Import.normalizer      (view Dhall.normalizer settings)
           .  set Import.startingContext (view Dhall.startingContext settings)
           .  set Import.logFlags        (view Dhall.logFlags settings)
+          .  set Import.parserImplementation (view Dhall.parserImplementation settings)
           .  set Import.reportLog       (view Dhall.reportLog settings)
           $ Import.emptyStatusWithManager (view Dhall.newManager settings) ""
 

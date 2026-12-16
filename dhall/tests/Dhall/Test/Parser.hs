@@ -85,7 +85,27 @@ internalTests =
     Tasty.testGroup "internal"
         [ notesInLetInLet
         , errorLocationTests
+        , megaparsecParserImplementation
         ]
+
+-- | `let x = 3let` is accepted by the character-level Megaparsec parser and
+--   rejected by Happy.  `exprFromText` reports Happy's rejection even when
+--   Megaparsec would accept the input, so this distinguishes the two choices.
+megaparsecParserImplementation :: TestTree
+megaparsecParserImplementation =
+    Tasty.HUnit.testCase "exprFromTextWith selects MegaparsecParser" $ do
+        let snippet = "let x = 3let y = x in y"
+        case Parser.exprFromTextWith Parser.HappyParser "(input)" snippet of
+            Left _ ->
+                return ()
+            Right _ ->
+                Tasty.HUnit.assertFailure
+                    "HappyParser accepted input that only Megaparsec accepts"
+        case Parser.exprFromTextWith Parser.MegaparsecParser "(input)" snippet of
+            Left err ->
+                Tasty.HUnit.assertFailure (show err)
+            Right _ ->
+                return ()
 
 errorLocationTests :: TestTree
 errorLocationTests =

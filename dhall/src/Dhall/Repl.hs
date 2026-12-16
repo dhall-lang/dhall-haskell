@@ -117,7 +117,13 @@ noReplLimits =
 -- | Implementation of the @dhall repl@ subcommand
 repl :: CharacterSet -> Bool -> ReplLimits -> Dhall.RemoteImportMode -> IO ()
 repl characterSet explain limits remoteImportMode =
-    replWithLogFlags characterSet explain limits remoteImportMode Dhall.defaultLogFlags
+    replWithLogFlags
+        characterSet
+        explain
+        limits
+        remoteImportMode
+        Dhall.defaultLogFlags
+        Dhall.HappyParser
 
 -- | Implementation of the @dhall repl@ subcommand with progress logging flags
 replWithLogFlags
@@ -126,8 +132,9 @@ replWithLogFlags
     -> ReplLimits
     -> Dhall.RemoteImportMode
     -> Dhall.LogFlags
+    -> Dhall.ParserImplementation
     -> IO ()
-replWithLogFlags characterSet explain limits remoteImportMode logFlags =
+replWithLogFlags characterSet explain limits remoteImportMode logFlags parserImplementation =
     if explain then Dhall.detailed io else io
   where
     io =
@@ -148,6 +155,7 @@ replWithLogFlags characterSet explain limits remoteImportMode logFlags =
             , replLimits = limits
             , envRemoteImportMode = remoteImportMode
             , envLogFlags = logFlags
+            , envParserImplementation = parserImplementation
             })
 
     banner = pure . \case
@@ -169,6 +177,7 @@ data Env = Env
   , replLimits           :: ReplLimits
   , envRemoteImportMode  :: Dhall.RemoteImportMode
   , envLogFlags          :: Dhall.LogFlags
+  , envParserImplementation :: Dhall.ParserImplementation
   }
 
 
@@ -184,6 +193,7 @@ emptyEnv =
     , replLimits = noReplLimits
     , envRemoteImportMode = Dhall.AllowRemoteImports
     , envLogFlags = Dhall.defaultLogFlags
+    , envParserImplementation = Dhall.HappyParser
     }
 
 
@@ -196,8 +206,9 @@ data Binding = Binding
 parseAndLoad
   :: (MonadIO m, MonadState Env m) => String -> m ( Dhall.Expr Dhall.Src Void)
 parseAndLoad src = do
+  Env { envParserImplementation } <- get
   parsed <-
-    case Dhall.exprFromText "(input)" (Text.pack src <> "\n") of
+    case Dhall.exprFromTextWith envParserImplementation "(input)" (Text.pack src <> "\n") of
       Left e ->
         liftIO ( throwIO e )
 
@@ -212,11 +223,12 @@ loadHere
     => Dhall.Expr Dhall.Src Dhall.Import
     -> m (Dhall.Expr Dhall.Src Void)
 loadHere expression = do
-    Env { envRemoteImportMode, envLogFlags } <- get
+    Env { envRemoteImportMode, envLogFlags, envParserImplementation } <- get
     let status =
             (Dhall.emptyStatus ".")
                 { Dhall._remoteImportMode = envRemoteImportMode
                 , Dhall._logFlags = envLogFlags
+                , Dhall._parserImplementation = envParserImplementation
                 }
     liftIO (State.evalStateT (Dhall.loadWith expression) status)
 

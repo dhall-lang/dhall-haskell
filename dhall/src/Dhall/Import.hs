@@ -161,6 +161,8 @@ module Dhall.Import (
     , defaultLogFlags
     , LogPhase(..)
     , logFlags
+    , ParserImplementation(..)
+    , parserImplementation
     , reportLog
     , chainImport
     , dependencyToFile
@@ -251,8 +253,10 @@ import Dhall.Import.Types
 
 import Dhall.Parser
     ( ParseError (..)
+    , ParserImplementation (..)
     , SourcedException (..)
     , Src (..)
+    , exprFromTextWith
     )
 import Dhall.Util        (LogPhase (..))
 import Lens.Micro        (Lens', set, toListOf)
@@ -278,7 +282,6 @@ import qualified Dhall.Core                                  as Core
 import qualified Dhall.Crypto
 import qualified Dhall.Eval                                  as Eval
 import qualified Dhall.Map
-import qualified Dhall.Parser
 import qualified Dhall.Pretty.Internal
 import qualified Dhall.Substitution
 import qualified Dhall.Syntax                                as Syntax
@@ -1438,7 +1441,7 @@ loadImportWithSemisemanticCache
         Env env -> return $ Text.unpack env
         Missing -> throwM (MissingImports [])
 
-    parsedImport <- case Dhall.Parser.exprFromText path text of
+    parsedImport <- case exprFromTextWith _parserImplementation path text of
         Left err   -> throwMissingImport (Imported _stack err)
         Right expr -> return expr
 

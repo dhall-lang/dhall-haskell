@@ -50,13 +50,14 @@ import Dhall.Import
     , SemanticCacheMode (..)
     , _remoteImportMode
     , _logFlags
+    , _parserImplementation
     , _semanticCacheMode
     , _importErrorMode
     , _collectedImportErrors
     , CollectedImportError (..)
     , ImportErrorMode (..)
     )
-import Dhall.Parser        (Src, SourcedException (..))
+import Dhall.Parser        (ParserImplementation (..), Src, SourcedException (..))
 import Dhall.Package       (PackagingMode (..), writePackage)
 import Dhall.Pretty
     ( Ann
@@ -167,6 +168,7 @@ data Options = Options
     , censor             :: Censor
     , remoteImportMode   :: RemoteImportMode
     , logFlags           :: Dhall.Import.Types.LogFlags
+    , parserImplementation :: ParserImplementation
     , maxOutputSize      :: Maybe Int
     , maxAllocation      :: Maybe Int64
     , maxEvaluationTime  :: Maybe Int
@@ -261,6 +263,7 @@ parseOptions =
     <*> parseCensor
     <*> parseRemoteImportMode
     <*> parseLogFlags
+    <*> parseParserImplementation
     <*> parseMaxOutputSize
     <*> parseMaxAllocation
     <*> parseMaxEvaluationTime
@@ -333,6 +336,16 @@ parseOptions =
       where
         f True  = Censor
         f False = NoCensor
+
+    parseParserImplementation =
+        fmap
+            (\useMegaparsec ->
+                if useMegaparsec then MegaparsecParser else HappyParser
+            )
+            (switch
+                "megaparsec"
+                "Parse with the legacy Megaparsec parser instead of the Happy parser. Also skips the Alex lexer. Applies to the input file and every imported file"
+            )
 
     parseRemoteImportMode =
         fmap
@@ -829,11 +842,12 @@ command (Options {..}) = do
                         , _importErrorMode = CollectErrors
                         , _remoteImportMode = remoteImportMode
                         , _logFlags = logFlags
+                        , _parserImplementation = parserImplementation
                         }
             dieOnImportErrors (reverse (_collectedImportErrors status))
             return (resolved, shared, status)
 
-    let getExpression = Dhall.Util.getExpression censor
+    let getExpression = Dhall.Util.getExpressionWith parserImplementation censor
 
     -- The characterSet detection used here only works on the source
     -- expression, before any transformation is applied. This helper is there
@@ -1086,7 +1100,7 @@ command (Options {..}) = do
             expression <- getExpression file
 
             (Dhall.Import.Types.Status { _graph, _stack, _collectedImportErrors }) <-
-                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode, _logFlags = logFlags }
+                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode, _logFlags = logFlags, _parserImplementation = parserImplementation }
 
             dieOnImportErrors (reverse _collectedImportErrors)
 
@@ -1125,7 +1139,7 @@ command (Options {..}) = do
             expression <- getExpression file
 
             (Dhall.Import.Types.Status { _cache, _collectedImportErrors }) <-
-                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode, _logFlags = logFlags }
+                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode, _logFlags = logFlags, _parserImplementation = parserImplementation }
 
             dieOnImportErrors (reverse _collectedImportErrors)
 
@@ -1288,6 +1302,7 @@ command (Options {..}) = do
                     }
                 remoteImportMode
                 logFlags
+                parserImplementation
 
         -- Each side is rendered as its own diff skeleton.  CSE would rename
         -- shared pieces independently and report changes that are not in the
@@ -1296,6 +1311,7 @@ command (Options {..}) = do
             let diffSettings =
                       set Dhall.logFlags logFlags
                     . set Dhall.remoteImportMode remoteImportMode
+                    . set Dhall.parserImplementation parserImplementation
                     $ Dhall.defaultInputSettings
 
             expression1 <- Dhall.inputExprWithSettings diffSettings expr1
@@ -1327,6 +1343,7 @@ command (Options {..}) = do
             let freezeSettings =
                       set Dhall.logFlags logFlags
                     . set Dhall.remoteImportMode remoteImportMode
+                    . set Dhall.parserImplementation parserImplementation
                     $ Dhall.defaultEvaluateSettings
 
             Dhall.Freeze.freezeWithSettings
@@ -1428,7 +1445,7 @@ command (Options {..}) = do
                         return ("(input)", text, NonTransitive)
 
                 (Header header, parsedExpression) <-
-                    Dhall.Util.getExpressionAndHeaderFromStdinText censor inputName originalText
+                    Dhall.Util.getExpressionAndHeaderFromStdinTextWith parserImplementation censor inputName originalText
 
                 let characterSet = chooseCharsetOrUseDefault (detectCharacterSet parsedExpression) chosenCharacterSet
 
@@ -1565,7 +1582,7 @@ command (Options {..}) = do
                     Control.Exception.throwIO (Dhall.InvalidDecoder {..})
 
         Tags {..} -> do
-            tags <- Dhall.Tags.generate input suffixes followSymlinks
+            tags <- Dhall.Tags.generateWith parserImplementation input suffixes followSymlinks
 
             case output of
                 OutputFile file ->

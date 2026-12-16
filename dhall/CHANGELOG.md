@@ -1,5 +1,19 @@
 1.42.4
 
+* `ParserImplementation` selects the Happy/Alex parser (`HappyParser`, the
+  default) or the legacy character-level Megaparsec parser (`MegaparsecParser`).
+  `exprFromTextWith` and `exprAndHeaderFromTextWith` take that choice.
+  `EvaluateSettings` and import `Status` carry it so import resolution uses the
+  same parser. `MegaparsecParser` does not run the Alex lexer or the Happy
+  parser. The default path still uses Megaparsec only for diagnostics when Happy
+  rejects the input.
+* `dhall --megaparsec` parses the input file and every imported file with that
+  legacy Megaparsec parser.
+* `dhall-lsp-server` reads `vscode-dhall-lsp-server.megaparsec` (default
+  false). When set, diagnostics, hover, completion, formatting, and import
+  resolution use the legacy Megaparsec parser and do not run the Alex lexer
+  or the Happy parser. Changing the setting drops resolved imports and
+  rechecks open files.
 * Unquoted `showConstructor` is a keyword, so it is no longer a variable, binder,
   or field name. Quote it as `` `showConstructor` ``.
 * Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`

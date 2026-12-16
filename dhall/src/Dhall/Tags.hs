@@ -5,6 +5,7 @@
 
 module Dhall.Tags
     ( generate
+    , generateWith
     ) where
 
 import Control.Exception  (SomeException (..), handle)
@@ -13,7 +14,7 @@ import Data.Maybe         (fromMaybe)
 import Data.Text          (Text)
 import Data.Text.Encoding (encodeUtf8)
 import Dhall.Map          (foldMapWithKey)
-import Dhall.Parser       (exprFromText)
+import Dhall.Parser       (ParserImplementation (..), exprFromTextWith)
 import Dhall.Src          (Src (srcStart))
 import Dhall.Syntax       (Binding (..), Expr (..), RecordField (..))
 import Dhall.Util         (Input (..))
@@ -87,10 +88,19 @@ generate
     -- ^ Flag if `generate` should follow symlinks
     -> IO Text
     -- ^ Content for tags file
-generate inp sxs followSyms = do
+generate = generateWith HappyParser
+
+-- | Like 'generate', using the given parser implementation
+generateWith
+    :: ParserImplementation
+    -> Input
+    -> Maybe [Text]
+    -> Bool
+    -> IO Text
+generateWith backend inp sxs followSyms = do
     files <- inputToFiles followSyms (map T.unpack <$> sxs) inp
     tags <- traverse (\f -> handle (\(SomeException _) -> return mempty)
-                                   (fileTags f <$> TIO.readFile f)) files
+                                   (fileTags backend f <$> TIO.readFile f)) files
     return (showTags . mconcat $ tags)
 
 {-| Find tags in Text (second argument) and generates a list of them
@@ -98,15 +108,15 @@ generate inp sxs followSyms = do
     First for @filename@ for vi and second with @/filename@ for emacs.
     Other tags are working for both.
 -}
-fileTags :: FilePath -> Text -> Tags
-fileTags f t = Tags (M.singleton f
-                    (initialMap <> getTagsFromText t))
+fileTags :: ParserImplementation -> FilePath -> Text -> Tags
+fileTags backend f t = Tags (M.singleton f
+                    (initialMap <> getTagsFromText backend t))
     where initialViTag = (LO 1 1, Tag "" (T.pack . takeFileName $ f))
           initialEmacsTag = (LO 1 1, Tag "" ("/" <> (T.pack . takeFileName) f))
           initialMap = [initialViTag, initialEmacsTag]
 
-getTagsFromText :: Text -> [(LineOffset, Tag)]
-getTagsFromText t = case exprFromText "" t of
+getTagsFromText :: ParserImplementation -> Text -> [(LineOffset, Tag)]
+getTagsFromText backend t = case exprFromTextWith backend "" t of
     Right expr -> fixPosAndDefinition t (getTagsFromExpr expr)
     _ -> mempty
 

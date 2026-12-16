@@ -64,7 +64,7 @@ import Dhall.Scope
     , makeSrcForLabel
     , scopeFragments
     )
-import Dhall.Parser (Src (..))
+import Dhall.Parser (ParserImplementation, Src (..))
 import Language.LSP.Protocol.Lens hiding (length)
 import Language.LSP.Protocol.Message
 import Language.LSP.Protocol.Types hiding (Range (..))
@@ -98,9 +98,11 @@ import qualified Dhall.LSP.Backend.Linting as Linting
 import qualified Dhall.Bounded as Bounded
 import qualified Dhall.Pretty as Pretty
 import Dhall.LSP.Handlers
-    ( fileIdentifierFromUri
+    ( askParserImplementation
+    , fileIdentifierFromUri
     , handleErrorWithDefault
     , liftLSP
+    , parseDoc
     , rangeToJSON
     , readUri
     , textInRange
@@ -145,9 +147,9 @@ srcContains src (row, col) =
 srcToRange :: Src -> J.Range
 srcToRange = rangeToJSON . rangeFromDhall
 
-sites :: Text -> [ScopeFragment Import]
-sites txt =
-    case parse txt of
+sites :: ParserImplementation -> Text -> [ScopeFragment Import]
+sites backend txt =
+    case parse backend txt of
         Right expr -> scopeFragments expr
         Left _ -> []
 
@@ -158,8 +160,9 @@ sites txt =
 --   Rename keeps using the current buffer, because its edits have to land on
 --   the text the editor has now.
 sourceForNav :: J.Uri -> Text -> HandlerM Text
-sourceForNav uri_ current =
-    case parse current of
+sourceForNav uri_ current = do
+    parsedCurrent <- parseDoc current
+    case parsedCurrent of
         Right _ ->
             return current
         Left _ -> do
@@ -198,7 +201,9 @@ definitionHandler =
             let docUri = request ^. params . textDocument . uri
                 pos = posOf (request ^. params . position)
             txt <- sourceForNav docUri =<< readUri docUri
-            imported <- case parse txt of
+            backend <- askParserImplementation
+            parsed <- parseDoc txt
+            imported <- case parsed of
                 Right expr ->
                     case importJump expr pos of
                         Nothing ->
@@ -211,7 +216,7 @@ definitionHandler =
                 Just loc ->
                     respond (Right (InL (J.Definition (InL loc))))
                 Nothing ->
-                    case declAt (sites txt) pos of
+                    case declAt (sites backend txt) pos of
                         Nothing ->
                             respond (Right (InR (InR J.Null)))
                         Just decl ->
@@ -386,8 +391,9 @@ showImported
     -> [Text]
     -> Map.Map Text Text
     -> HandlerM (Maybe J.Location)
-showImported parentPath parentId imp bodyText path bodies =
-    case parse bodyText of
+showImported parentPath parentId imp bodyText path bodies = do
+    parsedBody <- parseDoc bodyText
+    case parsedBody of
         Left _ ->
             return Nothing
         Right expr ->
@@ -532,7 +538,8 @@ referencesHandler =
             let docUri = request ^. params . textDocument . uri
                 pos = posOf (request ^. params . position)
             txt <- sourceForNav docUri =<< readUri docUri
-            let found = sites txt
+            backend <- askParserImplementation
+            let found = sites backend txt
             case declAt found pos of
                 Nothing ->
                     respond (Right (InR J.Null))
@@ -551,7 +558,8 @@ highlightHandler =
             let docUri = request ^. params . textDocument . uri
                 pos = posOf (request ^. params . position)
             txt <- sourceForNav docUri =<< readUri docUri
-            let found = sites txt
+            backend <- askParserImplementation
+            let found = sites backend txt
             case declAt found pos of
                 Nothing ->
                     respond (Right (InR J.Null))
@@ -574,7 +582,8 @@ renameHandler =
                 pos = posOf (request ^. params . position)
                 replacement = request ^. params . newName
             txt <- readUri docUri
-            let found = sites txt
+            backend <- askParserImplementation
+            let found = sites backend txt
             case declAt found pos of
                 Nothing ->
                     respond (Right (InR J.Null))
@@ -598,6 +607,7 @@ symbolsHandler =
         handleErrorWithDefault respond (InR (InR J.Null)) do
             let docUri = request ^. params . textDocument . uri
             txt <- sourceForNav docUri =<< readUri docUri
+            backend <- askParserImplementation
             let infos =
                     [ J.SymbolInformation
                         { _name = boundName
@@ -607,7 +617,7 @@ symbolsHandler =
                         , _location = locationOf docUri src
                         , _containerName = Nothing
                         }
-                    | ScopeFragment _ (NameDeclaration (NameDecl src boundName _)) <- sites txt
+                    | ScopeFragment _ (NameDeclaration (NameDecl src boundName _)) <- sites backend txt
                     ]
             respond (Right (InL infos))
 
@@ -617,7 +627,8 @@ foldingHandler =
         handleErrorWithDefault respond (InR J.Null) do
             let docUri = request ^. params . textDocument . uri
             txt <- sourceForNav docUri =<< readUri docUri
-            case parse txt of
+            parsed <- parseDoc txt
+            case parsed of
                 Left _ ->
                     respond (Right (InR J.Null))
                 Right expr ->
@@ -733,7 +744,8 @@ semanticTokensHandler =
         handleErrorWithDefault respond (InR J.Null) do
             let docUri = request ^. params . textDocument . uri
             txt <- sourceForNav docUri =<< readUri docUri
-            let encoded = encodeNameTokens (sites txt)
+            backend <- askParserImplementation
+            let encoded = encodeNameTokens (sites backend txt)
                 tokens = J.SemanticTokens { _resultId = Nothing, _data_ = encoded }
             respond (Right (InL tokens))
 
@@ -760,9 +772,9 @@ encodeNameTokens = snd . foldl step ((0, 0), [])
 --   A bare import is @let x = ./path@ or @let x = https://…@, not
 --   @let x = 1 + ./path@.  'Nothing' means there is no such binding.  'Left'
 --   is a refusal the editor can show.
-organizeImports :: Text -> Maybe (Either Text Text)
-organizeImports txt = do
-    expr <- either (const Nothing) Just (parse txt)
+organizeImports :: ParserImplementation -> Text -> Maybe (Either Text Text)
+organizeImports backend txt = do
+    expr <- either (const Nothing) Just (parse backend txt)
     let importSites = importLetSites txt expr
         expected =
             length
@@ -1030,9 +1042,9 @@ importExpr _ = False
 -- | Inline the @let@ binder under the selection.
 --
 --   'Nothing' means the selection is not a @let@ binder.  'Left' is a refusal.
-inlineLet :: Text -> J.Range -> Maybe (Either Text Text)
-inlineLet txt selected = do
-    expr <- either (const Nothing) Just (parse txt)
+inlineLet :: ParserImplementation -> Text -> J.Range -> Maybe (Either Text Text)
+inlineLet backend txt selected = do
+    expr <- either (const Nothing) Just (parse backend txt)
     (letSrc, binding, body) <- findLetBinder selected expr
     let name_ = Core.variable binding
         letValue = Core.value binding
@@ -1221,6 +1233,7 @@ codeActionHandler _evalSettings =
                 selected = request ^. params . range
                 onlyKinds = request ^. params . context . only
             txt <- readUri docUri
+            backend <- askParserImplementation
             cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
             let cseOpts = cseOptionsFromServerConfig cfg
             errorsRef <- use errors
@@ -1271,7 +1284,7 @@ codeActionHandler _evalSettings =
                     , _data_ = Nothing
                     }
             let selectedText = textInRange txt selected
-                selectionParses = case parse selectedText of
+                selectionParses = case parse backend selectedText of
                     Right _ -> True
                     Left _ -> False
                 explainAction = J.CodeAction
@@ -1312,7 +1325,7 @@ codeActionHandler _evalSettings =
                     }
             let removeOffered = listToMaybe
                     [ deleteRange
-                    | Right expr <- [parse txt]
+                    | Right expr <- [parse backend txt]
                     , (matchRange, deleteRange) <- unusedBindingEdits txt expr
                     , rangesMeet selected matchRange
                     ]
@@ -1340,7 +1353,7 @@ codeActionHandler _evalSettings =
                 -- given, so pass the start of the overlapped import, not the
                 -- raw selection start: a selection beginning in whitespace
                 -- before the import must still work.
-                metImports = importsMeeting txt selected
+                metImports = importsMeeting backend txt selected
                 onImport = not (null metImports)
                 onHashedImport = any (hashedImport . snd) metImports
                 J.Range startPos _ = selected
@@ -1384,7 +1397,7 @@ codeActionHandler _evalSettings =
                             disabledOrganize kind_ reason_
                         Right replacement ->
                             readyOrganize kind_ docUri txt replacement
-                    | outcome <- maybeToList (organizeImports txt)
+                    | outcome <- maybeToList (organizeImports backend txt)
                     , kind_ <- actionKinds onlyKinds J.CodeActionKind_SourceOrganizeImports
                     ]
                 inlineAction =
@@ -1393,7 +1406,7 @@ codeActionHandler _evalSettings =
                             disabledInline kind_ reason_
                         Right replacement ->
                             readyInline kind_ docUri txt replacement
-                    | outcome <- maybeToList (inlineLet txt selected)
+                    | outcome <- maybeToList (inlineLet backend txt selected)
                     , kind_ <- actionKinds onlyKinds J.CodeActionKind_RefactorInline
                     ]
                 offered =
@@ -1531,9 +1544,9 @@ importCommand title_ command_ pos = J.CodeAction
 
 -- | Imports whose source span meets the selection, with their ranges.
 --   Nested imports come innermost last.
-importsMeeting :: Text -> J.Range -> [(Range, Import)]
-importsMeeting txt selected =
-    case parse txt of
+importsMeeting :: ParserImplementation -> Text -> J.Range -> [(Range, Import)]
+importsMeeting backend txt selected =
+    case parse backend txt of
         Left _ ->
             []
         Right expr ->

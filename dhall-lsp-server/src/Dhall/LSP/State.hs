@@ -28,7 +28,7 @@ import Data.Void                        (Void)
 import Dhall.Core                       (Expr)
 import Dhall.Import                    (Chained, CollectedImportError)
 import Dhall.LSP.Backend.Dhall          (Cache, DhallError)
-import Dhall.Parser                     (Src)
+import Dhall.Parser                     (ParserImplementation (..), Src)
 import Dhall.Pretty                     (ChooseCharacterSet(..))
 import Dhall.TypeCheck                  (TypingContext)
 import Language.LSP.Server              (LanguageContextEnv, LspT)
@@ -71,6 +71,11 @@ data ServerConfig = ServerConfig
   -- ^ Log type-checking progress to the LSP client output.
   , logNF :: Bool
   -- ^ Log normalization progress to the LSP client output.
+  , megaparsec :: Bool
+  -- ^ When 'True', parse with the legacy Megaparsec parser instead of the
+  --   Happy parser.  The Alex lexer is not used either.  Off by default.
+  --   Read on each parse.  Changing it drops resolved imports and rechecks
+  --   open files, so a result from the other parser is not reused.
   } deriving (Eq, Show)
 
 instance Default ServerConfig where
@@ -83,6 +88,7 @@ instance Default ServerConfig where
     , logImport = True
     , logTypecheck = True
     , logNF = True
+    , megaparsec = False
     }
 
 -- We need to derive the FromJSON instance manually in order to provide defaults
@@ -105,6 +111,13 @@ instance FromJSON ServerConfig where
           <*> o .:? "logImport" .!= True
           <*> o .:? "logTypecheck" .!= True
           <*> o .:? "logNF" .!= True
+          <*> o .:? "megaparsec" .!= False
+
+-- | Parser implementation selected by the current client configuration.
+parserImplementationFromConfig :: ServerConfig -> ParserImplementation
+parserImplementationFromConfig ServerConfig { megaparsec = useMegaparsec }
+    | useMegaparsec = MegaparsecParser
+    | otherwise = HappyParser
 
 data ServerState = ServerState
   { _importCache :: IORef Cache

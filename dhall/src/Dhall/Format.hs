@@ -24,6 +24,7 @@ import Dhall.Util
 
 import qualified Data.Text.IO
 import qualified Dhall.Import
+import qualified Dhall.Parser
 import qualified Dhall.Pretty
 import qualified Dhall.Util
 import qualified Prettyprinter                      as Pretty
@@ -38,6 +39,7 @@ import qualified System.IO
 data Format = Format
     { chosenCharacterSet :: ChooseCharacterSet
     , censor             :: Censor
+    , parserImplementation :: Dhall.Parser.ParserImplementation
     , transitivity       :: Transitivity
     , inputs             :: NonEmpty Input
     , outputMode         :: OutputMode
@@ -76,7 +78,12 @@ format (Format { inputs = inputs0, transitivity = transitivity0, ..}) =
                 return ("(input)", text, NonTransitive)
 
 
-        headerAndExpr@(_, parsedExpression) <- Dhall.Util.getExpressionAndHeaderFromStdinText censor inputName originalText
+        headerAndExpr@(_, parsedExpression) <-
+            Dhall.Util.getExpressionAndHeaderFromStdinTextWith
+                parserImplementation
+                censor
+                inputName
+                originalText
 
         case transitivity of
             Transitive ->

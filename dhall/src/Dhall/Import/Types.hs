@@ -24,7 +24,7 @@ import Dhall.Core
     )
 import Dhall.Crypto                     (SHA256Digest)
 import Dhall.Map                        (Map)
-import Dhall.Parser                     (Src)
+import Dhall.Parser                     (ParserImplementation (HappyParser), Src)
 import Lens.Micro                       (Lens', lens)
 import Prettyprinter                    (Pretty (..))
 
@@ -253,6 +253,10 @@ data Status = Status
     , _logFlags :: LogFlags
     -- ^ Which phases emit progress messages (defaults to 'defaultLogFlags')
 
+    , _parserImplementation :: ParserImplementation
+    -- ^ Parser used for imported source.  Defaults to 'HappyParser'.
+    --   'MegaparsecParser' skips the Alex lexer and Happy parser.
+
     , _reportLog :: Dhall.Util.LogPhase -> Text -> IO ()
     -- ^ Action to report progress log messages with (defaults to writing to stderr)
 
@@ -389,6 +393,8 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
 
     _logFlags = defaultLogFlags
 
+    _parserImplementation = HappyParser
+
     _reportLog = Dhall.Util.printLog
 
     _getHomeDirectory = Directory.getHomeDirectory
@@ -491,6 +497,11 @@ reportWarning = lens _reportWarning (\s x -> s { _reportWarning = x })
 -- | Lens from a `Status` to its `_logFlags` field
 logFlags :: Lens' Status LogFlags
 logFlags = lens _logFlags (\s x -> s { _logFlags = x })
+
+-- | Lens from a `Status` to its `_parserImplementation` field
+parserImplementation :: Lens' Status ParserImplementation
+parserImplementation =
+    lens _parserImplementation (\s x -> s { _parserImplementation = x })
 
 -- | Lens from a `Status` to its `_reportLog` field
 reportLog :: Lens' Status (Dhall.Util.LogPhase -> Text -> IO ())
