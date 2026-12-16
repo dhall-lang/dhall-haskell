@@ -213,9 +213,9 @@ same name sources expected =
   where
     one want source = do
         parsed <- parseExpr source
-        let oracle = Core.nflbOracle (Core.normalize parsed)
-            direct = Core.normalizeNFLB parsed
-            again  = Core.nflbOracle (Core.normalize oracle)
+        let oracle = Core.nflbOracle (Core.normalizeBeta parsed)
+            direct = Core.normalize parsed
+            again  = Core.normalize direct
         Tasty.HUnit.assertEqual "oracle" want (alphaText oracle)
         Tasty.HUnit.assertEqual "direct" want (alphaText direct)
         Tasty.HUnit.assertEqual "idempotent" (alphaText oracle) (alphaText again)
@@ -226,7 +226,7 @@ agree name n step =
         stepE <- parseExpr step
         let src = "let f = " <> step <> " in λ(x : Natural) → " <> spine n
         parsed <- parseExpr src
-        let oracle = alphaText (Core.nflbOracle (Core.normalize parsed))
+        let oracle = alphaText (Core.nflbOracle (Core.normalizeBeta parsed))
             raw = Core.nflbFastIter n stepE (Core.Var (Core.V "x" 0))
             wrapped =
                 Core.Lam

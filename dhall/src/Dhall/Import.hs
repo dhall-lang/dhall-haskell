@@ -1053,7 +1053,7 @@ fetchFromSemanticCache report expectedHash = Maybe.runMaybeT $ do
     liftIO (Data.ByteString.readFile cacheFile)
 
 -- | Ensure that the given expression is present in the semantic cache. The
---   given expression should be alpha-beta-normal.
+--   given expression should be α-normalized NFLB.
 writeExpressionToSemanticCache :: Expr Void Void -> IO ()
 writeExpressionToSemanticCache expression =
     -- Defaulting to not displaying the warning is for backwards compatibility
@@ -2637,9 +2637,9 @@ normalizeLoaded :: Status -> Expr s ImportRef -> Expr t Void
 normalizeLoaded status expression =
     Core.renote (dropImportRefs (quoteShared status expression))
 
--- | 'normalizeLoaded', or the same evaluation with quoting stopped after
---   @budget@ bytes.  'Nothing' quotes the whole normal form and the 'Bool' is
---   'False'.
+-- | 'normalizeLoaded'. A byte budget trims the compact normal form. The
+--   'Bool' is 'True' when that trim cut the term. Shared structure is not
+--   expanded to fill the budget.
 normalizeLoadedCapped
     :: Maybe Int
     -> Status
@@ -2652,14 +2652,14 @@ normalizeLoadedCapped (Just nbytes) status expression =
   where
     env = sharedEnvironment status
     (quoted, cut) =
-        Eval.quoteBounded
+        Eval.quoteCapped
             nbytes
             (Eval.envNames env)
             (Eval.eval env (Core.denote expression))
 
 quoteShared :: Status -> Expr s ImportRef -> Expr Void ImportRef
 quoteShared status expression =
-    Eval.quote
+    Eval.quoteNFLB
         (Eval.envNames env)
         (Eval.eval env (Core.denote expression))
   where
@@ -2815,23 +2815,24 @@ encodeExpression expression = bytesStrict
 
     bytesStrict = Write.toStrictByteString encoding
 
--- | Hash a fully resolved, αβ-normal expression
+-- | Hash a fully resolved expression in α-normal NFLB
 --
--- The argument must already be β-normalized and α-normalized.  The semantic
--- integrity check is defined as the SHA-256 of the binary encoding of that
--- αβ-normal form.  Hashing a typechecked-but-unreduced tree (for example the
--- result of 'load' of an unhashed @Code@ import) produces a value that is
--- __not__ a valid integrity hash.
+-- The argument must already be in normal form (`normalize`) and
+-- α-normalized.  The semantic integrity check is the SHA-256 of the binary
+-- encoding of that term.  Hashing a typechecked-but-unreduced tree (for
+-- example the result of 'load' of an unhashed @Code@ import) produces a
+-- value that is __not__ a valid integrity hash.
 hashExpression :: Expr Void Void -> Dhall.Crypto.SHA256Digest
 hashExpression = Dhall.Crypto.sha256Hash . encodeExpression
 
-{-| Convenience utility to hash a fully resolved, αβ-normal expression and
+{-| Convenience utility to hash a fully resolved NFLB expression and
     return the base-16 encoded hash with the @sha256:@ prefix
 
     In other words, the output of this function can be pasted into Dhall
     source code to add an integrity check to an import.
 
-    As with 'hashExpression', the argument must already be αβ-normal.
+    As with 'hashExpression', the argument must already be α-normalized
+    normal form.
 -}
 hashExpressionToCode :: Expr Void Void -> Text
 hashExpressionToCode expr =

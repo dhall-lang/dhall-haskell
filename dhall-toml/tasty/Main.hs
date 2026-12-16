@@ -97,7 +97,7 @@ testTomlToDhall prefix = Test.Tasty.HUnit.testCase prefix $ do
         Right val -> return val
     expectedValue <- fileToDhall AllowRemoteImports outputFile
     let message = "Conversion to Dhall did not generate the expected output"
-    assertDhallEq message (Core.normalize expectedValue) actualValue
+    assertDhallEq message (Core.normalize expectedValue) (Core.normalize actualValue)
 
 
 assertTomlEq :: HasCallStack => String -> TOML -> TOML -> Assertion

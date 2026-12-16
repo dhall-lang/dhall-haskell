@@ -214,7 +214,7 @@ toDirectoryTree
     -> FilePath
     -> Expr Void Void
     -> IO ()
-toDirectoryTree options path expression = case expression of
+toDirectoryTree options path expression = case Core.stripLets expression of
     RecordLit keyValues ->
         Map.unorderedTraverseWithKey_ process $ recordFieldValue <$> keyValues
 
@@ -286,20 +286,23 @@ toDirectoryTree options path expression = case expression of
 
 -- | Decode a fixpoint directory tree from a Dhall expression.
 decodeDirectoryTree :: Expr s Void -> IO (Seq FilesystemEntry)
-decodeDirectoryTree (Core.alphaNormalize . Core.denote -> expression@(Lam _ _ (Lam _ _ body))) = do
-    expected' <- case directoryTreeType of
-        Success x -> return x
-        Failure e -> Exception.throwIO e
+decodeDirectoryTree expr0 =
+    case Core.stripLets (Core.alphaNormalize (Core.denote expr0)) of
+        expression@(Lam _ _ (Lam _ _ body)) -> do
+            expected' <- case directoryTreeType of
+                Success x -> return x
+                Failure e -> Exception.throwIO e
 
-    _ <- Core.throws $ TypeCheck.typeOf $ Annot expression expected'
+            _ <- Core.throws $ TypeCheck.typeOf $ Annot expression expected'
 
-    case Decode.extract decoder body of
-        Success x -> return x
-        Failure e -> Exception.throwIO e
-    where
-        decoder :: Decoder (Seq FilesystemEntry)
-        decoder = Decode.auto
-decodeDirectoryTree expr = Exception.throwIO $ FilesystemError $ Core.denote expr
+            case Decode.extract decoder body of
+                Success x -> return x
+                Failure e -> Exception.throwIO e
+        expression ->
+            Exception.throwIO $ FilesystemError (Core.denote expression)
+  where
+    decoder :: Decoder (Seq FilesystemEntry)
+    decoder = Decode.auto
 
 -- | The type of a fixpoint directory tree expression.
 directoryTreeType :: Expector (Expr Src Void)

@@ -222,26 +222,30 @@ dhallToStatement
     -- ^ Variable to @declare@ or @unset@
     -> Either StatementError ByteString
     -- ^ Bash statement or compile failure
-dhallToStatement expr0 var0 = go (Dhall.Core.normalize expr0)
+dhallToStatement expr0 var0 = go [] (Dhall.Core.normalize expr0)
   where
     var = Text.ShellEscape.bytes (Text.ShellEscape.bash var0)
 
     adapt (UnsupportedExpression e) = UnsupportedSubexpression e
 
-    go (BoolLit a) =
-        go (TextLit (if a then "true" else "false"))
-    go (NaturalLit a) =
-        go (IntegerLit (fromIntegral a))
-    go (IntegerLit a) = do
-        e <- first adapt (dhallToExpression (IntegerLit a))
+    go env e0 =
+        let (env', e) = Dhall.Core.exposeLets env e0
+        in emit env' e
+
+    emit env (BoolLit a) =
+        go env (TextLit (if a then "true" else "false"))
+    emit env (NaturalLit a) =
+        go env (IntegerLit (fromIntegral a))
+    emit env (IntegerLit a) = do
+        e <- first adapt (expressionBytes env (IntegerLit a))
         let bytes = "declare -r -i " <> var <> "=" <> e
         return bytes
-    go (TextLit a) = do
-        e <- first adapt (dhallToExpression (TextLit a))
+    emit env (TextLit a) = do
+        e <- first adapt (expressionBytes env (TextLit a))
         let bytes = "declare -r " <> var <> "=" <> e
         return bytes
-    go (ListLit _ bs) = do
-        bs' <- first adapt (mapM dhallToExpression bs)
+    emit env (ListLit _ bs) = do
+        bs' <- first adapt (mapM (expressionBytes env) (Data.Foldable.toList bs))
         let bytes
                 =   "declare -r -a "
                 <>  var
@@ -249,14 +253,14 @@ dhallToStatement expr0 var0 = go (Dhall.Core.normalize expr0)
                 <>  Data.ByteString.intercalate " " (Data.Foldable.toList bs')
                 <>  ")"
         return bytes
-    go (Some b) = go b
-    go (App None _) = return ("unset " <> var)
-    go e
+    emit env (Some b) = go env b
+    emit env (App None _) = return ("unset " <> var)
+    emit env e
         | Just text <- Dhall.Pretty.temporalToText e =
-            go (TextLit (Chunks [] text))
-    go (RecordLit a) = do
+            go env (TextLit (Chunks [] text))
+    emit env (RecordLit a) = do
         let process (k, v) = do
-                v' <- dhallToExpression v
+                v' <- expressionBytes env v
                 let bytes = Data.Text.Encoding.encodeUtf8 k
                 let k'    = Text.ShellEscape.bytes (Text.ShellEscape.bash bytes)
                 return ("[" <> k' <> "]=" <> v')
@@ -268,90 +272,91 @@ dhallToStatement expr0 var0 = go (Dhall.Core.normalize expr0)
                 <>  Data.ByteString.intercalate " " kvs'
                 <>  ")"
         return bytes
-    go (Field (Union m) k) = do
-        e <- first adapt (dhallToExpression (Field (Union m) k))
+    emit env (Field base k)
+        | Union m <- snd (Dhall.Core.exposeLets env base) = do
+        e <- first adapt (expressionBytes env (Field (Union m) k))
         let bytes = "declare -r " <> var <> "=" <> e
         return bytes
-    go (Embed   x) =
+    emit env (Embed   x) =
         absurd x
-    go (Note  _ e) =
-        go e
+    emit env (Note  _ e) =
+        go env e
 
     -- Use an exhaustive pattern match here so that we don't forget to handle
     -- new constructors added to the API
-    go e@(Const            {}) = Left (UnsupportedStatement e)
-    go e@(Var              {}) = Left (UnsupportedStatement e)
-    go e@(Lam              {}) = Left (UnsupportedStatement e)
-    go e@(Pi               {}) = Left (UnsupportedStatement e)
-    go e@(App              {}) = Left (UnsupportedStatement e)
-    go e@(Let              {}) = Left (UnsupportedStatement e)
-    go e@(Annot            {}) = Left (UnsupportedStatement e)
-    go e@(Bool             {}) = Left (UnsupportedStatement e)
-    go e@(BoolAnd          {}) = Left (UnsupportedStatement e)
-    go e@(BoolOr           {}) = Left (UnsupportedStatement e)
-    go e@(BoolEQ           {}) = Left (UnsupportedStatement e)
-    go e@(BoolNE           {}) = Left (UnsupportedStatement e)
-    go e@(BoolIf           {}) = Left (UnsupportedStatement e)
-    go e@(Bytes              ) = Left (UnsupportedStatement e)
-    go e@(BytesLit         {}) = Left (UnsupportedStatement e)
-    go e@(Natural            ) = Left (UnsupportedStatement e)
-    go e@(NaturalFold        ) = Left (UnsupportedStatement e)
-    go e@(NaturalBuild       ) = Left (UnsupportedStatement e)
-    go e@(NaturalIsZero      ) = Left (UnsupportedStatement e)
-    go e@(NaturalEven        ) = Left (UnsupportedStatement e)
-    go e@(NaturalOdd         ) = Left (UnsupportedStatement e)
-    go e@(NaturalToInteger   ) = Left (UnsupportedStatement e)
-    go e@(NaturalShow        ) = Left (UnsupportedStatement e)
-    go e@(NaturalSubtract    ) = Left (UnsupportedStatement e)
-    go e@(NaturalPlus      {}) = Left (UnsupportedStatement e)
-    go e@(NaturalTimes     {}) = Left (UnsupportedStatement e)
-    go e@(Integer            ) = Left (UnsupportedStatement e)
-    go e@(IntegerClamp       ) = Left (UnsupportedStatement e)
-    go e@(IntegerNegate      ) = Left (UnsupportedStatement e)
-    go e@(IntegerShow        ) = Left (UnsupportedStatement e)
-    go e@(IntegerToDouble    ) = Left (UnsupportedStatement e)
-    go e@(Double             ) = Left (UnsupportedStatement e)
-    go e@(DoubleLit        {}) = Left (UnsupportedStatement e)
-    go e@(DoubleShow         ) = Left (UnsupportedStatement e)
-    go e@(Text               ) = Left (UnsupportedStatement e)
-    go e@(TextAppend       {}) = Left (UnsupportedStatement e)
-    go e@(TextReplace      {}) = Left (UnsupportedStatement e)
-    go e@(TextShow         {}) = Left (UnsupportedStatement e)
-    go e@(Date               ) = Left (UnsupportedStatement e)
-    go e@(DateLiteral      {}) = Left (UnsupportedStatement e)
-    go e@(DateShow           ) = Left (UnsupportedStatement e)
-    go e@(Time               ) = Left (UnsupportedStatement e)
-    go e@(TimeLiteral      {}) = Left (UnsupportedStatement e)
-    go e@(TimeShow           ) = Left (UnsupportedStatement e)
-    go e@(TimeZone           ) = Left (UnsupportedStatement e)
-    go e@(TimeZoneLiteral  {}) = Left (UnsupportedStatement e)
-    go e@(TimeZoneShow       ) = Left (UnsupportedStatement e)
-    go e@(List               ) = Left (UnsupportedStatement e)
-    go e@(ListAppend       {}) = Left (UnsupportedStatement e)
-    go e@(ListBuild          ) = Left (UnsupportedStatement e)
-    go e@(ListFold           ) = Left (UnsupportedStatement e)
-    go e@(ListLength         ) = Left (UnsupportedStatement e)
-    go e@(ListHead           ) = Left (UnsupportedStatement e)
-    go e@(ListLast           ) = Left (UnsupportedStatement e)
-    go e@(ListIndexed        ) = Left (UnsupportedStatement e)
-    go e@(ListReverse        ) = Left (UnsupportedStatement e)
-    go e@(Optional           ) = Left (UnsupportedStatement e)
-    go e@(None               ) = Left (UnsupportedStatement e)
-    go e@(Record           {}) = Left (UnsupportedStatement e)
-    go e@(Union            {}) = Left (UnsupportedStatement e)
-    go e@(Combine          {}) = Left (UnsupportedStatement e)
-    go e@(CombineTypes     {}) = Left (UnsupportedStatement e)
-    go e@(Prefer           {}) = Left (UnsupportedStatement e)
-    go e@(RecordCompletion {}) = Left (UnsupportedStatement e)
-    go e@(Merge            {}) = Left (UnsupportedStatement e)
-    go e@(ToMap            {}) = Left (UnsupportedStatement e)
-    go e@(ShowConstructor  {}) = Left (UnsupportedStatement e)
-    go e@(Field            {}) = Left (UnsupportedStatement e)
-    go e@(Project          {}) = Left (UnsupportedStatement e)
-    go e@(Assert           {}) = Left (UnsupportedStatement e)
-    go e@(Equivalent       {}) = Left (UnsupportedStatement e)
-    go e@(With             {}) = Left (UnsupportedStatement e)
-    go e@(ImportAlt        {}) = Left (UnsupportedStatement e)
+    emit env e@(Const            {}) = Left (UnsupportedStatement e)
+    emit env e@(Var              {}) = Left (UnsupportedStatement e)
+    emit env e@(Lam              {}) = Left (UnsupportedStatement e)
+    emit env e@(Pi               {}) = Left (UnsupportedStatement e)
+    emit env e@(App              {}) = Left (UnsupportedStatement e)
+    emit env e@(Let              {}) = Left (UnsupportedStatement e)
+    emit env e@(Annot            {}) = Left (UnsupportedStatement e)
+    emit env e@(Bool             {}) = Left (UnsupportedStatement e)
+    emit env e@(BoolAnd          {}) = Left (UnsupportedStatement e)
+    emit env e@(BoolOr           {}) = Left (UnsupportedStatement e)
+    emit env e@(BoolEQ           {}) = Left (UnsupportedStatement e)
+    emit env e@(BoolNE           {}) = Left (UnsupportedStatement e)
+    emit env e@(BoolIf           {}) = Left (UnsupportedStatement e)
+    emit env e@(Bytes              ) = Left (UnsupportedStatement e)
+    emit env e@(BytesLit         {}) = Left (UnsupportedStatement e)
+    emit env e@(Natural            ) = Left (UnsupportedStatement e)
+    emit env e@(NaturalFold        ) = Left (UnsupportedStatement e)
+    emit env e@(NaturalBuild       ) = Left (UnsupportedStatement e)
+    emit env e@(NaturalIsZero      ) = Left (UnsupportedStatement e)
+    emit env e@(NaturalEven        ) = Left (UnsupportedStatement e)
+    emit env e@(NaturalOdd         ) = Left (UnsupportedStatement e)
+    emit env e@(NaturalToInteger   ) = Left (UnsupportedStatement e)
+    emit env e@(NaturalShow        ) = Left (UnsupportedStatement e)
+    emit env e@(NaturalSubtract    ) = Left (UnsupportedStatement e)
+    emit env e@(NaturalPlus      {}) = Left (UnsupportedStatement e)
+    emit env e@(NaturalTimes     {}) = Left (UnsupportedStatement e)
+    emit env e@(Integer            ) = Left (UnsupportedStatement e)
+    emit env e@(IntegerClamp       ) = Left (UnsupportedStatement e)
+    emit env e@(IntegerNegate      ) = Left (UnsupportedStatement e)
+    emit env e@(IntegerShow        ) = Left (UnsupportedStatement e)
+    emit env e@(IntegerToDouble    ) = Left (UnsupportedStatement e)
+    emit env e@(Double             ) = Left (UnsupportedStatement e)
+    emit env e@(DoubleLit        {}) = Left (UnsupportedStatement e)
+    emit env e@(DoubleShow         ) = Left (UnsupportedStatement e)
+    emit env e@(Text               ) = Left (UnsupportedStatement e)
+    emit env e@(TextAppend       {}) = Left (UnsupportedStatement e)
+    emit env e@(TextReplace      {}) = Left (UnsupportedStatement e)
+    emit env e@(TextShow         {}) = Left (UnsupportedStatement e)
+    emit env e@(Date               ) = Left (UnsupportedStatement e)
+    emit env e@(DateLiteral      {}) = Left (UnsupportedStatement e)
+    emit env e@(DateShow           ) = Left (UnsupportedStatement e)
+    emit env e@(Time               ) = Left (UnsupportedStatement e)
+    emit env e@(TimeLiteral      {}) = Left (UnsupportedStatement e)
+    emit env e@(TimeShow           ) = Left (UnsupportedStatement e)
+    emit env e@(TimeZone           ) = Left (UnsupportedStatement e)
+    emit env e@(TimeZoneLiteral  {}) = Left (UnsupportedStatement e)
+    emit env e@(TimeZoneShow       ) = Left (UnsupportedStatement e)
+    emit env e@(List               ) = Left (UnsupportedStatement e)
+    emit env e@(ListAppend       {}) = Left (UnsupportedStatement e)
+    emit env e@(ListBuild          ) = Left (UnsupportedStatement e)
+    emit env e@(ListFold           ) = Left (UnsupportedStatement e)
+    emit env e@(ListLength         ) = Left (UnsupportedStatement e)
+    emit env e@(ListHead           ) = Left (UnsupportedStatement e)
+    emit env e@(ListLast           ) = Left (UnsupportedStatement e)
+    emit env e@(ListIndexed        ) = Left (UnsupportedStatement e)
+    emit env e@(ListReverse        ) = Left (UnsupportedStatement e)
+    emit env e@(Optional           ) = Left (UnsupportedStatement e)
+    emit env e@(None               ) = Left (UnsupportedStatement e)
+    emit env e@(Record           {}) = Left (UnsupportedStatement e)
+    emit env e@(Union            {}) = Left (UnsupportedStatement e)
+    emit env e@(Combine          {}) = Left (UnsupportedStatement e)
+    emit env e@(CombineTypes     {}) = Left (UnsupportedStatement e)
+    emit env e@(Prefer           {}) = Left (UnsupportedStatement e)
+    emit env e@(RecordCompletion {}) = Left (UnsupportedStatement e)
+    emit env e@(Merge            {}) = Left (UnsupportedStatement e)
+    emit env e@(ToMap            {}) = Left (UnsupportedStatement e)
+    emit env e@(ShowConstructor  {}) = Left (UnsupportedStatement e)
+    emit env e@(Field            {}) = Left (UnsupportedStatement e)
+    emit env e@(Project          {}) = Left (UnsupportedStatement e)
+    emit env e@(Assert           {}) = Left (UnsupportedStatement e)
+    emit env e@(Equivalent       {}) = Left (UnsupportedStatement e)
+    emit env e@(With             {}) = Left (UnsupportedStatement e)
+    emit env e@(ImportAlt        {}) = Left (UnsupportedStatement e)
 
 {-| Compile a Dhall expression to a Bash expression
 
@@ -367,22 +372,33 @@ dhallToExpression
     -- ^ Dhall expression to compile
     -> Either ExpressionError ByteString
     -- ^ Bash expression or compile failure
-dhallToExpression expr0 = go (Dhall.Core.normalize expr0)
-  where
-    go (BoolLit a) =
-        go (TextLit (if a then "true" else "false"))
-    go (NaturalLit a) =
-        go (IntegerLit (fromIntegral a))
-    go (IntegerLit a) =
-        go (TextLit (Chunks [] (Data.Text.pack (show a))))
-    go (TextLit (Chunks [] a)) = do
-        let bytes = Data.Text.Encoding.encodeUtf8 a
-        return (Text.ShellEscape.bytes (Text.ShellEscape.bash bytes))
-    go e@(Field (Union m) (Dhall.Core.fieldSelectionLabel -> k)) =
-        case Dhall.Map.lookup k m of
-            Just Nothing -> go (TextLit (Chunks [] k))
-            _            -> Left (UnsupportedExpression e)
-    go e
-        | Just text <- Dhall.Pretty.temporalToText e =
-            go (TextLit (Chunks [] text))
-    go e = Left (UnsupportedExpression e)
+dhallToExpression expr0 =
+    expressionBytes [] (Dhall.Core.normalize expr0)
+
+-- | Bash expression for a normalized value, unfolding @let@s as it walks.
+expressionBytes
+    :: [Dhall.Core.OpenBinding s Void]
+    -> Expr s Void
+    -> Either ExpressionError ByteString
+expressionBytes env0 e0 =
+    let (env, e) = Dhall.Core.exposeLets env0 e0
+    in case e of
+        BoolLit a ->
+            expressionBytes env (TextLit (if a then "true" else "false"))
+        NaturalLit a ->
+            expressionBytes env (IntegerLit (fromIntegral a))
+        IntegerLit a ->
+            expressionBytes env (TextLit (Chunks [] (Data.Text.pack (show a))))
+        TextLit (Chunks [] a) -> do
+            let bytes = Data.Text.Encoding.encodeUtf8 a
+            return (Text.ShellEscape.bytes (Text.ShellEscape.bash bytes))
+        Field base (Dhall.Core.fieldSelectionLabel -> k)
+            | Union m <- snd (Dhall.Core.exposeLets env base) ->
+            case Dhall.Map.lookup k m of
+                Just Nothing ->
+                    expressionBytes env (TextLit (Chunks [] k))
+                _ -> Left (UnsupportedExpression (Dhall.Core.denote e0))
+        e'
+            | Just text <- Dhall.Pretty.temporalToText e' ->
+                expressionBytes env (TextLit (Chunks [] text))
+        _ -> Left (UnsupportedExpression (Dhall.Core.denote e0))

@@ -1015,9 +1015,8 @@ command (Options {..}) = do
 
             let evalShared = do
                     -- With CSE the byte budget applies to the final document,
-                    -- after alpha-normalization and any annotation.  Quoting
-                    -- stops early only when CSE is off, where that quote is
-                    -- the document.
+                    -- after alpha-normalization and any annotation.  Without
+                    -- CSE the compact quote itself is trimmed to the budget.
                     let quoteLimit =
                             if isJust cse then Nothing else maxOutputSize
                         (normalForm, quoteCut) =

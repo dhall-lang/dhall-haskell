@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -Wno-unused-matches #-}
 {-# LANGUAGE DeriveDataTypeable #-}
 {-# LANGUAGE NamedFieldPuns     #-}
 {-# LANGUAGE OverloadedLists    #-}
@@ -128,7 +129,6 @@ import Data.Foldable (toList)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Text (Text)
 import qualified  Data.Text as Text
-import Data.Traversable (for)
 import Data.Typeable (Typeable)
 import Data.Void (Void, absurd)
 import Lens.Micro (toListOf, rewriteOf, traverseOf)
@@ -144,7 +144,6 @@ import Dhall.Core
     , Expr (..)
     , FieldSelection (..)
     , FunctionBinding (..)
-    , MultiLet (..)
     , PreferAnnotation (..)
     , Var (..)
     , WithComponent (..)
@@ -313,7 +312,7 @@ dhallToNix e = do
     -- not require a `Pretty s` constraint.
     annotated <- annotateMergeScrutinees Dhall.Context.empty
         (Dhall.Core.denote (rewriteShadowed (Dhall.Core.normalize e)))
-    loop annotated
+    go [] annotated
   where
     untranslatable = Nix.attrsE []
 
@@ -383,59 +382,59 @@ dhallToNix e = do
     rewriteShadowed =
         rewriteOf Dhall.Core.subExpressions renameShadowed
 
-    loop (Const _) = return untranslatable
-    loop (Var (V a 0)) = return (Nix.mkSym (zEncodeSymbol a))
-    loop (Var  a     ) = Left (CannotReferenceShadowedVariable a)
-    loop (Lam _ FunctionBinding { functionBindingVariable = a } c) = do
-        c' <- loop c
+    go env0 e0 =
+        let (env, e1) = Dhall.Core.exposeLets env0 e0
+        in emit env e1
+
+    emit env (Const _) = return untranslatable
+    emit env (Var (V a 0)) = return (Nix.mkSym (zEncodeSymbol a))
+    emit env (Var  a     ) = Left (CannotReferenceShadowedVariable a)
+    emit env (Lam _ FunctionBinding { functionBindingVariable = a } c) = do
+        c' <- go (Dhall.Core.OpenLam a : env) c
         return (Param (VarName $ zEncodeSymbol a) ==> c')
-    loop (Pi _ _ _ _) = return untranslatable
-    loop (App None _) =
+    emit env (Pi _ _ _ _) = return untranslatable
+    emit env (App None _) =
       return Nix.mkNull
-    loop (App (Field (Union _kts) (Dhall.Core.fieldSelectionLabel -> k)) v) = do
-        v' <- loop v
+    emit env (App (Field base (Dhall.Core.fieldSelectionLabel -> k)) v)
+        | Union _ <- snd (Dhall.Core.exposeLets env base) = do
+        v' <- go env v
         return (unionChoice (VarName k) (Just v'))
-    loop (App a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (App a b) = do
+        a' <- go env a
+        b' <- go env b
         return (a' @@ b')
-    loop (Let a0 b0) = do
-        let MultiLet bindings b = Dhall.Core.multiLet a0 b0
-        bindings' <- for bindings $ \Binding{ variable, value } -> do
-          value' <- loop value
-          pure (zEncodeSymbol variable, value')
-        b' <- loop b
-        return (Nix.letsE (toList bindings') b')
-    loop (Annot a _) = loop a
-    loop Bool = return untranslatable
-    loop (BoolLit b) = return (Nix.mkBool b)
-    loop (BoolAnd a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (Let Binding { variable = x, value = v } b) =
+        go (Dhall.Core.OpenLet x v : env) b
+    emit env (Annot a _) = go env a
+    emit env Bool = return untranslatable
+    emit env (BoolLit b) = return (Nix.mkBool b)
+    emit env (BoolAnd a b) = do
+        a' <- go env a
+        b' <- go env b
         return (a' $&& b')
-    loop (BoolOr a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (BoolOr a b) = do
+        a' <- go env a
+        b' <- go env b
         return (a' $|| b')
-    loop (BoolEQ a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (BoolEQ a b) = do
+        a' <- go env a
+        b' <- go env b
         return (a' $== b')
-    loop (BoolNE a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (BoolNE a b) = do
+        a' <- go env a
+        b' <- go env b
         return (a' $!= b')
-    loop (BoolIf a b c) = do
-        a' <- loop a
-        b' <- loop b
-        c' <- loop c
+    emit env (BoolIf a b c) = do
+        a' <- go env a
+        b' <- go env b
+        c' <- go env c
         return (Nix.mkIf a' b' c')
-    loop Bytes = return untranslatable
-    loop (BytesLit _) = do
+    emit env Bytes = return untranslatable
+    emit env (BytesLit _) = do
         Left BytesUnsupported
-    loop Natural = return untranslatable
-    loop (NaturalLit n) = return (Nix.mkInt (fromIntegral n))
-    loop NaturalFold = do
+    emit env Natural = return untranslatable
+    emit env (NaturalLit n) = return (Nix.mkInt (fromIntegral n))
+    emit env NaturalFold = do
         let naturalFold =
                     "n"
                 ==> "t"
@@ -452,7 +451,7 @@ dhallToNix e = do
                             )
                         )
         return (Nix.letsE [ ("naturalFold", naturalFold) ] "naturalFold")
-    loop NaturalBuild = do
+    emit env NaturalBuild = do
         return
             (   "k"
             ==> (   "k"
@@ -461,60 +460,60 @@ dhallToNix e = do
                 @@  Nix.mkInt 0
                 )
             )
-    loop NaturalIsZero = do
+    emit env NaturalIsZero = do
         return ("n" ==> ("n" $== Nix.mkInt 0))
-    loop NaturalEven = do
+    emit env NaturalEven = do
         return ("n" ==> ("n" $/ Nix.mkInt 2) $* Nix.mkInt 2 $== "n")
-    loop NaturalOdd = do
+    emit env NaturalOdd = do
         return ("n" ==> ("n" $/ Nix.mkInt 2) $* Nix.mkInt 2 $!= "n")
-    loop NaturalShow =
+    emit env NaturalShow =
         return "toString"
-    loop NaturalSubtract = do
+    emit env NaturalSubtract = do
         return
             (   "x"
             ==> "y"
             ==> Nix.letE "z" ("y" $- "x")
                     (Nix.mkIf ("z" $< Nix.mkInt 0) (Nix.mkInt 0) "z")
             )
-    loop NaturalToInteger =
+    emit env NaturalToInteger =
         return ("n" ==> "n")
-    loop (NaturalPlus a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (NaturalPlus a b) = do
+        a' <- go env a
+        b' <- go env b
         return (a' $+ b')
-    loop (NaturalTimes a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (NaturalTimes a b) = do
+        a' <- go env a
+        b' <- go env b
         return (a' $* b')
-    loop Integer = return untranslatable
-    loop (IntegerLit n) = return (Nix.mkInt n)
-    loop IntegerClamp = do
+    emit env Integer = return untranslatable
+    emit env (IntegerLit n) = return (Nix.mkInt n)
+    emit env IntegerClamp = do
         return ("x" ==> Nix.mkIf (Nix.mkInt 0 $<= "x") "x" (Nix.mkInt 0))
-    loop IntegerNegate = do
+    emit env IntegerNegate = do
         return ("x" ==> (Nix.mkInt 0 $- "x"))
-    loop IntegerShow = do
+    emit env IntegerShow = do
         let e0 = "toString" @@ "x"
         return ("x" ==> Nix.mkIf (Nix.mkInt 0 $<= "x") (Nix.mkStr "+" $+ e0) e0)
-    loop IntegerToDouble =
+    emit env IntegerToDouble =
         return ("x" ==> "x")
-    loop Double = return untranslatable
-    loop (DoubleLit (DhallDouble n)) = return (Nix.mkFloat (realToFrac n))
-    loop DoubleShow =
+    emit env Double = return untranslatable
+    emit env (DoubleLit (DhallDouble n)) = return (Nix.mkFloat (realToFrac n))
+    emit env DoubleShow =
         return "toString"
-    loop Text = return untranslatable
-    loop (TextLit (Chunks abs_ c)) = do
+    emit env Text = return untranslatable
+    emit env (TextLit (Chunks abs_ c)) = do
         let process (a, b) = do
-                b' <- loop b
+                b' <- go env b
                 return [Plain a, Antiquoted b']
         abs' <- mapM process abs_
 
         let chunks = concat abs' ++ [Plain c]
         return (Fix (NStr (DoubleQuoted chunks)))
-    loop (TextAppend a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (TextAppend a b) = do
+        a' <- go env a
+        b' <- go env b
         return (a' $+ b')
-    loop TextReplace = do
+    emit env TextReplace = do
         let from = Nix.mkList [ "needle" ]
 
         let to = Nix.mkList [ "replacement" ]
@@ -525,7 +524,7 @@ dhallToNix e = do
             ==> "haystack"
             ==> ("builtins" @. "replaceStrings" @@ from @@ to @@ "haystack")
             )
-    loop TextShow = do
+    emit env TextShow = do
         let from =
                 Nix.mkList
                     [ Nix.mkStr "\""
@@ -556,18 +555,18 @@ dhallToNix e = do
         let quoted = Nix.mkStr "\"" $+ replaced $+ Nix.mkStr "\""
 
         return ("t" ==> quoted)
-    loop Date = return untranslatable
-    loop Time = return untranslatable
-    loop TimeZone = return untranslatable
-    loop List = return ("t" ==> untranslatable)
-    loop (ListAppend a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env Date = return untranslatable
+    emit env Time = return untranslatable
+    emit env TimeZone = return untranslatable
+    emit env List = return ("t" ==> untranslatable)
+    emit env (ListAppend a b) = do
+        a' <- go env a
+        b' <- go env b
         return (a' $++ b')
-    loop (ListLit _ bs) = do
-        bs' <- mapM loop (toList bs)
+    emit env (ListLit _ bs) = do
+        bs' <- mapM (go env) (toList bs)
         return (Nix.mkList bs')
-    loop ListBuild = do
+    emit env ListBuild = do
         return
             (   "t"
             ==> "k"
@@ -577,7 +576,7 @@ dhallToNix e = do
                 @@  Nix.mkList []
                 )
             )
-    loop ListFold = do
+    emit env ListFold = do
         return
             (   "t"
             ==> "xs"
@@ -593,8 +592,8 @@ dhallToNix e = do
                 @@  "xs"
                 )
             )
-    loop ListLength = return ("t" ==> "builtins.length")
-    loop ListHead = do
+    emit env ListLength = return ("t" ==> "builtins.length")
+    emit env ListHead = do
         return
             (   "t"
             ==> "xs"
@@ -602,7 +601,7 @@ dhallToNix e = do
                     Nix.mkNull
                     ("builtins.head" @@ "xs")
             )
-    loop ListLast = do
+    emit env ListLast = do
         return
             (   "t"
             ==> "xs"
@@ -613,7 +612,7 @@ dhallToNix e = do
                     @@ (("builtins.length" @@ "xs") $- Nix.mkInt 1)
                     )
             )
-    loop ListIndexed = do
+    emit env ListIndexed = do
         return
             (   "t"
             ==> "xs"
@@ -627,7 +626,7 @@ dhallToNix e = do
                 @@  ("builtins.length" @@ "xs")
                 )
             )
-    loop ListReverse = do
+    emit env ListReverse = do
         return
             (   "t"
             ==> "xs"
@@ -642,28 +641,28 @@ dhallToNix e = do
                     @@  "n"
                     )
             )
-    loop Optional = return ("t" ==> untranslatable)
-    loop (Some a) = loop a
-    loop None = return ("t" ==> Nix.mkNull)
-    loop t
+    emit env Optional = return ("t" ==> untranslatable)
+    emit env (Some a) = go env a
+    emit env None = return ("t" ==> Nix.mkNull)
+    emit env t
         | Just text <- Dhall.Pretty.temporalToText t = do
-            loop (Dhall.Core.TextLit (Dhall.Core.Chunks [] text))
+            go env (Dhall.Core.TextLit (Dhall.Core.Chunks [] text))
     -- The next three cases are not necessary, because they are handled by the
     -- previous case
-    loop DateLiteral{} = undefined
-    loop TimeLiteral{} = undefined
-    loop TimeZoneLiteral{} = undefined
+    emit env DateLiteral{} = undefined
+    emit env TimeLiteral{} = undefined
+    emit env TimeZoneLiteral{} = undefined
     -- We currently model `Date`/`Time`/`TimeZone` literals as strings in Nix,
     -- so the corresponding show functions are the identity function
-    loop DateShow =
+    emit env DateShow =
         return ("date" ==> "date")
-    loop TimeShow =
+    emit env TimeShow =
         return ("time" ==> "time")
-    loop TimeZoneShow =
+    emit env TimeZoneShow =
         return ("timeZone" ==> "timeZone")
-    loop (Record _) = return untranslatable
-    loop (RecordLit a) = do
-        a' <- traverse (loop . Dhall.Core.recordFieldValue) a
+    emit env (Record _) = return untranslatable
+    emit env (RecordLit a) = do
+        a' <- traverse (go env . Dhall.Core.recordFieldValue) a
         return (nixAttrs (Dhall.Map.toList a'))
       where
         -- nonrecursive attrset that uses correctly quoted keys
@@ -672,10 +671,10 @@ dhallToNix e = do
           Fix $ NSet NonRecursive $
           (\(key, val) -> NamedVar ((mkDoubleQuotedIfNecessary (VarName key)) :| []) val Nix.nullPos)
           <$> pairs
-    loop (Union _) = return untranslatable
-    loop (Combine _ _ a b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (Union _) = return untranslatable
+    emit env (Combine _ _ a b) = do
+        a' <- go env a
+        b' <- go env b
 
         let defL = "builtins.hasAttr" @@ "k" @@ "kvsL"
         let defR = "builtins.hasAttr" @@ "k" @@ "kvsR"
@@ -722,8 +721,8 @@ dhallToNix e = do
                 )
                 ("combine" @@ a' @@ b')
             )
-    loop (CombineTypes _ _ _) = return untranslatable
-    loop (Merge handlers union0 _) = do
+    emit env (CombineTypes _ _ _) = return untranslatable
+    emit env (Merge handlers union0 _) = do
         -- `Optional` is encoded as `null` / an unwrapped payload, whereas
         -- unions are Church-encoded functions.  Handler names alone cannot
         -- distinguish `Optional` from a union whose alternatives are also
@@ -740,28 +739,28 @@ dhallToNix e = do
                 -- constructor shape, then the historical union encoding.
                 case dropAnnot union of
                     Some x -> do
-                        handlers' <- loop handlers
-                        x' <- loop x
+                        handlers' <- go env handlers
+                        x' <- go env x
                         return ((handlers' @. "Some") @@ x')
                     App None _ -> do
-                        handlers' <- loop handlers
+                        handlers' <- go env handlers
                         return (handlers' @. "None")
                     _ ->
                         translateUnionMerge handlers union
       where
         translateUnionMerge hs u = do
-            hs' <- loop hs
-            u' <- loop u
+            hs' <- go env hs
+            u' <- go env u
             return (u' @@ hs')
 
         translateOptionalMerge hs u =
             case dropAnnot u of
                 Some x -> do
-                    hs' <- loop hs
-                    x' <- loop x
+                    hs' <- go env hs
+                    x' <- go env x
                     return ((hs' @. "Some") @@ x')
                 App None _ -> do
-                    hs' <- loop hs
+                    hs' <- go env hs
                     return (hs' @. "None")
                 _ ->
                     case dropAnnot hs of
@@ -769,16 +768,16 @@ dhallToNix e = do
                             | Just none <- Dhall.Core.recordFieldValue <$> Dhall.Map.lookup "None" fields
                             , Just some <- Dhall.Core.recordFieldValue <$> Dhall.Map.lookup "Some" fields
                             , Dhall.Map.size fields == 2 -> do
-                                none' <- loop none
-                                some' <- loop some
-                                u' <- loop u
+                                none' <- go env none
+                                some' <- go env some
+                                u' <- go env u
                                 return (nixOptionalMerge none' some' u')
                         _ -> do
-                            hs' <- loop hs
-                            u' <- loop u
+                            hs' <- go env hs
+                            u' <- go env u
                             return (nixOptionalMerge (hs' @. "None") (hs' @. "Some") u')
-    loop (ToMap a _) = do
-        a' <- loop a
+    emit env (ToMap a _) = do
+        a' <- go env a
         return
             (Nix.letE "kvs" a'
                 (   "map"
@@ -791,18 +790,19 @@ dhallToNix e = do
                 @@  ("builtins.attrNames" @@ "kvs")
                 )
             )
-    loop (ShowConstructor _) = do
+    emit env (ShowConstructor _) = do
         Left CannotShowConstructor
-    loop (Prefer _ _ b c) = do
-        b' <- loop b
-        c' <- loop c
+    emit env (Prefer _ _ b c) = do
+        b' <- go env b
+        c' <- go env c
         return (b' $// c')
-    loop (RecordCompletion a b) =
-        loop (Annot (Prefer mempty PreferFromCompletion (Field a def) b) (Field a typ))
+    emit env (RecordCompletion a b) =
+        go env (Annot (Prefer mempty PreferFromCompletion (Field a def) b) (Field a typ))
       where
         def = Dhall.Core.makeFieldSelection "default"
         typ = Dhall.Core.makeFieldSelection "Type"
-    loop (Field (Union kts) (Dhall.Core.fieldSelectionLabel -> k)) =
+    emit env (Field base (Dhall.Core.fieldSelectionLabel -> k))
+        | Union kts <- snd (Dhall.Core.exposeLets env base) =
         case Dhall.Map.lookup k kts of
             -- If the selected alternative has an associated payload, then we
             -- need introduce the partial application through an extra abstraction
@@ -811,39 +811,39 @@ dhallToNix e = do
             -- This translates `< Foo : T >.Foo` to `x: { Foo }: Foo x`
             Just (Just _) -> return ("x" ==> (unionChoice (VarName k) (Just "x")))
             _ -> return (unionChoice (VarName k) Nothing)
-    loop (Field a (Dhall.Core.fieldSelectionLabel -> b)) = do
-        a' <- loop a
+    emit env (Field a (Dhall.Core.fieldSelectionLabel -> b)) = do
+        a' <- go env a
         return (Fix (Nix.NSelect Nothing a' (mkDoubleQuotedIfNecessary (VarName b) :| [])))
-    loop (Project a (Left b)) = do
-        a' <- loop a
+    emit env (Project a (Left b)) = do
+        a' <- go env a
         return (Nix.mkNonRecSet [ Nix.inheritFrom a' (fmap VarName b) ])
-    loop (Project _ (Right _)) =
+    emit env (Project _ (Right _)) =
         Left CannotProjectByType
-    loop (Assert _) =
+    emit env (Assert _) =
         return untranslatable
-    loop (Equivalent _ _ _) =
+    emit env (Equivalent _ _ _) =
         return untranslatable
-    loop (With a (WithLabel k :| []) b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (With a (WithLabel k :| []) b) = do
+        a' <- go env a
+        b' <- go env b
 
         return (a' $// Nix.attrsE [(k, b')])
-    loop (With a (WithLabel k :| k' : ks) b) = do
-        a' <- loop a
-        b' <- loop (With (Field "_" (FieldSelection Nothing k Nothing)) (k' :| ks) (Dhall.Core.shift 1 "_" b))
+    emit env (With a (WithLabel k :| k' : ks) b) = do
+        a' <- go env a
+        b' <- go env (With (Field "_" (FieldSelection Nothing k Nothing)) (k' :| ks) (Dhall.Core.shift 1 "_" b))
 
         return (Nix.letE "_" a' ("_" $// Nix.attrsE [(k, b')]))
-    loop (With a (WithQuestion :| []) b) = do
-        a' <- loop a
-        b' <- loop b
+    emit env (With a (WithQuestion :| []) b) = do
+        a' <- go env a
+        b' <- go env b
         return (Nix.mkIf (a' $== Nix.mkNull) Nix.mkNull b')
-    loop (With a (WithQuestion :| k : ks) b) = do
-        a' <- loop a
-        b' <- loop (With "_" (k :| ks) (Dhall.Core.shift 1 "_" b))
+    emit env (With a (WithQuestion :| k : ks) b) = do
+        a' <- go env a
+        b' <- go env (With "_" (k :| ks) (Dhall.Core.shift 1 "_" b))
         return (Nix.letE "_" a' (Nix.mkIf (a' $== Nix.mkNull) Nix.mkNull b'))
-    loop (ImportAlt a _) = loop a
-    loop (Note _ b) = loop b
-    loop (Embed x) = absurd x
+    emit env (ImportAlt a _) = go env a
+    emit env (Note _ b) = go env b
+    emit env (Embed x) = absurd x
 
 {-| Pretty-print a Nix expression produced by `dhallToNix`.
 

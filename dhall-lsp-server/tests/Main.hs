@@ -150,7 +150,10 @@ hoveringSpec dir =
         hover <- getHover docId (Position 49 6)
         liftIO $ do
           let text = hoverContents hover
-          T.isInfixOf "let _T" text `shouldBe` True
+          -- NFLB already shares the duplicated record, so the hover is a
+          -- compact let rather than a CSE binding named `_T`.
+          T.isInfixOf "let _" text `shouldBe` True
+          T.isInfixOf "r : _" text `shouldBe` True
           T.isInfixOf "{ l :" text `shouldBe` True
           T.isInfixOf "Natural" text `shouldBe` True
           T.isSuffixOf "…" text `shouldBe` False

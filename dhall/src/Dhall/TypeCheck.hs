@@ -150,7 +150,7 @@ typeWithA
     -> Expr s a
     -> Either (TypeError s a) (Expr s a)
 typeWithA tpa context expression =
-    fmap (Dhall.Core.renote . Eval.quote EmptyNames) (infer tpa ctx expression)
+    fmap (Dhall.Core.renote . Eval.quoteNFLB EmptyNames) (infer tpa ctx expression)
   where
     ctx = contextToCtx context
 
@@ -168,7 +168,7 @@ typeWithImports
     -> Expr s a
     -> Either (TypeError s a) (Expr s a)
 typeWithImports typer semantics context expression =
-    fmap (Dhall.Core.renote . Eval.quote EmptyNames) (infer typer ctx expression)
+    fmap (Dhall.Core.renote . Eval.quoteNFLB EmptyNames) (infer typer ctx expression)
   where
     Ctx baseValues types = contextToCtx context
 
@@ -280,7 +280,7 @@ bindAlreadyChecked name typeExpr valueExpr (TypingContext ctx) = (context, norma
     context = TypingContext (addTypeValue name typeVal valueVal ctx)
 
     normalForm =
-        Dhall.Core.renote (Eval.quote (Eval.envNames env) valueVal)
+        Dhall.Core.renote (Eval.quoteNFLB (Eval.envNames env) valueVal)
 
 -- | Type-check an expression in a 'TypingContext'.
 --
@@ -292,11 +292,11 @@ typeWithContext
     -> Expr s X
     -> Either (TypeError s X) (Expr s X)
 typeWithContext (TypingContext ctx) expression =
-    fmap (Dhall.Core.renote . Eval.quote EmptyNames) (infer absurd ctx expression)
+    fmap (Dhall.Core.renote . Eval.quoteNFLB EmptyNames) (infer absurd ctx expression)
 
--- | Like 'typeWithContext', but stop quoting the inferred type once the
---   estimated rendered size reaches @budget@ bytes.  The 'Bool' is 'True'
---   when quoting was cut short.
+-- | Like 'typeWithContext'. The compact type is trimmed to the byte budget.
+--   A duplicated type is not expanded to fill that budget. The 'Bool' is
+--   'True' when the trim cut the type.
 typeWithContextBounded
     :: Int
     -> TypingContext s
@@ -304,7 +304,7 @@ typeWithContextBounded
     -> Either (TypeError s X) (Expr s X, Bool)
 typeWithContextBounded budget (TypingContext ctx) expression = do
     typeVal <- infer absurd ctx expression
-    let (quoted, cut) = Eval.quoteBounded budget Eval.EmptyNames typeVal
+    let (quoted, cut) = Eval.quoteCapped budget EmptyNames typeVal
     return (Dhall.Core.renote quoted, cut)
 
 -- | Normalize an expression using values already stored in the context.
@@ -314,13 +314,12 @@ typeWithContextBounded budget (TypingContext ctx) expression = do
 normalizeWithContext :: TypingContext s -> Expr t X -> Expr u X
 normalizeWithContext (TypingContext ctx) expression =
     Dhall.Core.renote
-        (Eval.quote (Eval.envNames env) (Eval.eval env (Dhall.Core.denote expression)))
+        (Eval.quoteNFLB (Eval.envNames env) (Eval.eval env (Dhall.Core.denote expression)))
   where
     env = values ctx
 
--- | Like 'normalizeWithContext', but stop quoting once the estimated rendered
---   size reaches @budget@ bytes.  The 'Bool' is 'True' when quoting was cut
---   short.  Parts that were not quoted are not forced.
+-- | Like 'normalizeWithContext'. The compact normal form is trimmed to the
+--   byte budget. The 'Bool' is 'True' when that trim cut the term.
 normalizeWithContextBounded
     :: Int
     -> TypingContext s
@@ -332,7 +331,7 @@ normalizeWithContextBounded budget (TypingContext ctx) expression =
     env = values ctx
 
     (quoted, cut) =
-        Eval.quoteBounded
+        Eval.quoteCapped
             budget
             (Eval.envNames env)
             (Eval.eval env (Dhall.Core.denote expression))
@@ -355,7 +354,7 @@ ctxToContext (Ctx {..}) = loop types
       where
         ns = typesToNames ts
 
-        t' = Dhall.Core.renote (Eval.quote ns t)
+        t' = Dhall.Core.renote (Eval.quoteNFLB ns t)
     loop TypesEmpty = Dhall.Context.empty
 
 typesToNames :: Types a -> Names
@@ -1557,6 +1556,9 @@ infer typer = loop
 
         eval vs e = Eval.eval vs (Dhall.Core.denote e)
 
+        -- Checking quotes a type and reads it back. That quote has to stay
+        -- let-free: the checker counts de Bruijn indices in the result.
+        -- The type returned to the caller is quoted with 'Eval.quoteNFLB'.
         quote ns value = Dhall.Core.renote (Eval.quote ns value)
 
 {-| `typeOf` is the same as `typeWith` with an empty context, meaning that the

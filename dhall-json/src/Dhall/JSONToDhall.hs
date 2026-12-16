@@ -811,7 +811,8 @@ Right (RecordLit (fromList [("foo",IntegerLit 1)]))
 dhallFromJSON
   :: Conversion -> ExprX -> Value -> Either CompileError ExprX
 dhallFromJSON (Conversion {..}) expressionType =
-    fmap (rewriteOf D.subExpressions Lint.useToMap) . loop [] (D.alphaNormalize (D.normalize expressionType))
+    fmap (rewriteOf D.subExpressions Lint.useToMap)
+        . loop [] (D.stripLets (D.alphaNormalize (D.normalize expressionType)))
   where
     loop :: Aeson.Types.JSONPath -> ExprX -> Aeson.Value -> Either CompileError ExprX
     -- any ~> Union

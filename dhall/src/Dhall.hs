@@ -546,7 +546,7 @@ inputWithSettings settings decoder@Decoder{..} text = do
 
     let normalized = normalizeResolved settings status shared resolved
 
-    case extract normalized of
+    case extract (Core.stripLets normalized) of
         Success x -> return x
         Failure e -> Control.Exception.throwIO e
 
@@ -668,7 +668,7 @@ fromExprWithSettings settings decoder@Decoder{..} expression = do
 
     let normalized = normalizeResolved settings status shared resolved
 
-    case extract normalized of
+    case extract (Core.stripLets normalized) of
         Success x -> return x
         Failure e -> Control.Exception.throwIO e
 
@@ -699,7 +699,7 @@ rawInput
     -> f a
     -- ^ The decoded value in Haskell
 rawInput (Decoder {..}) expr =
-    case extract (Core.normalize expr) of
+    case extract (Core.stripLets (Core.normalize expr)) of
         Success x  -> pure x
         Failure _e -> empty
 

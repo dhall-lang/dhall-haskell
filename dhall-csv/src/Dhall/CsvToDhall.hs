@@ -266,7 +266,7 @@ typeCheckSchemaExpr compileException expr =
     of the output.
 -}
 dhallFromCsv :: Conversion -> ExprX -> [NamedRecord] -> Either CompileError ExprX
-dhallFromCsv Conversion{..} typeExpr = listConvert (Core.normalize typeExpr)
+dhallFromCsv Conversion{..} typeExpr = listConvert (Core.stripLets (Core.normalize typeExpr))
   where
     listConvert :: ExprX -> [NamedRecord] -> Either CompileError ExprX
     listConvert (Core.App Core.List recordType@(Core.Record _)) [] = return $ Core.ListLit (Just recordType) Sequence.empty

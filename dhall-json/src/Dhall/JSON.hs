@@ -413,19 +413,23 @@ Right "{\"foo\":1,\"bar\":\"ABC\"}"
 dhallToJSON
     :: Expr s Void
     -> Either CompileError Value
-dhallToJSON e0 = loop (Core.alphaNormalize (Core.normalize e0))
+dhallToJSON e0 = go [] (Core.alphaNormalize (Core.normalize e0))
   where
-    loop e = case e of
+    go env e0' =
+        let (env', e) = Core.exposeLets env e0'
+        in emit env' e
+
+    emit env e = case e of
         Core.BoolLit a -> return (toJSON a)
         Core.NaturalLit a -> return (toJSON a)
         Core.IntegerLit a -> return (toJSON a)
         Core.DoubleLit (DhallDouble a) -> return (toJSON a)
         Core.TextLit (Core.Chunks [] a) -> return (toJSON a)
         Core.ListLit _ a -> do
-            a' <- traverse loop a
+            a' <- traverse (go env) a
             return (toJSON a')
         Core.Some a -> do
-            a' <- loop a
+            a' <- go env a
             return (toJSON a')
         Core.App Core.None _ -> return Aeson.Null
         -- Provide a nicer error message for a common user mistake.
@@ -433,7 +437,7 @@ dhallToJSON e0 = loop (Core.alphaNormalize (Core.normalize e0))
         -- See: https://github.com/dhall-lang/dhall-lang/issues/492
         Core.None -> Left BareNone
         _ | Just text <- Dhall.Pretty.temporalToText e ->
-            loop (Core.TextLit (Core.Chunks [] text))
+            go env (Core.TextLit (Core.Chunks [] text))
         Core.RecordLit a ->
             case toOrderedList a of
                 [   (   "contents"
@@ -460,7 +464,7 @@ dhallToJSON e0 = loop (Core.alphaNormalize (Core.normalize e0))
                  ] | all (== Core.Record []) mInlineType
                    , Just (alternativeName, mExpr) <- getContents contents -> do
                        contents' <- case mExpr of
-                           Just expr -> loop expr
+                           Just expr -> go env expr
                            Nothing   -> return Aeson.Null
 
                        let taggedValue =
@@ -497,13 +501,15 @@ dhallToJSON e0 = loop (Core.alphaNormalize (Core.normalize e0))
 
                        let kvs1 = Dhall.Map.insert field name kvs0
 
-                       loop (Core.RecordLit kvs1)
+                       go env (Core.RecordLit kvs1)
 
                 _ -> do
-                    a' <- traverse (loop . Core.recordFieldValue) a
+                    a' <- traverse (go env . Core.recordFieldValue) a
                     return (Aeson.toJSON (Dhall.Map.toMap a'))
-        Core.App (Core.Field (Core.Union _) _) b -> loop b
-        Core.Field (Core.Union _) (FA k) -> return (Aeson.toJSON k)
+        Core.App (Core.Field base _) b
+            | Core.Union _ <- snd (Core.exposeLets env base) -> go env b
+        Core.Field base (FA k)
+            | Core.Union _ <- snd (Core.exposeLets env base) -> return (Aeson.toJSON k)
         Core.Lam _ (Core.functionBindingAnnotation -> Core.Const Core.Type)
             (Core.Lam _ (Core.functionBindingAnnotation ->
                 (Core.Record
@@ -520,18 +526,20 @@ dhallToJSON e0 = loop (Core.alphaNormalize (Core.normalize e0))
                 ))
                 value
             ) -> do
-                let outer (Core.Field (V 0) (FA "null")) = return Aeson.Null
-                    outer (Core.App (Core.Field (V 0) (FA "bool")) (Core.BoolLit b)) =
+                let outer envO eO =
+                        outerEmit (Core.exposeLets envO eO)
+                    outerEmit (env', Core.Field (V 0) (FA "null")) = return Aeson.Null
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "bool")) (Core.BoolLit b)) =
                         return (Aeson.Bool b)
-                    outer (Core.App (Core.Field (V 0) (FA "array")) (Core.ListLit _ xs)) = do
-                        ys <- traverse outer (Foldable.toList xs)
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "array")) (Core.ListLit _ xs)) = do
+                        ys <- traverse (outer env') (Foldable.toList xs)
 
                         return (Aeson.Array (Vector.fromList ys))
-                    outer (Core.App (Core.Field (V 0) (FA "object")) (Core.ListLit _ xs)) = do
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "object")) (Core.ListLit _ xs)) = do
                         let inner (Core.RecordLit
                                 [ ("mapKey", Core.recordFieldValue -> Core.TextLit (Core.Chunks [] mapKey))
                                 , ("mapValue", Core.recordFieldValue -> mapExpression)]) = do
-                                mapValue <- outer mapExpression
+                                mapValue <- outer env' mapExpression
 
                                 return (mapKey, mapValue)
                             inner _ = Left (Unsupported e)
@@ -539,13 +547,13 @@ dhallToJSON e0 = loop (Core.alphaNormalize (Core.normalize e0))
                         ys <- traverse inner (Foldable.toList xs)
 
                         return (Aeson.Object (JSON.Compat.objectFromList ys))
-                    outer (Core.App (Core.Field (V 0) (FA "number")) (Core.DoubleLit (DhallDouble n))) =
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "number")) (Core.DoubleLit (DhallDouble n))) =
                         return (Aeson.toJSON n)
-                    outer (Core.App (Core.Field (V 0) (FA "string")) (Core.TextLit (Core.Chunks [] text))) =
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "string")) (Core.TextLit (Core.Chunks [] text))) =
                         return (toJSON text)
-                    outer _ = Left (Unsupported e)
+                    outerEmit _ = Left (Unsupported e)
 
-                outer value
+                outer (Core.OpenLam "_" : Core.OpenLam "_" : env) value
         Core.Lam _ (Core.functionBindingAnnotation -> Core.Const Core.Type)
             (Core.Lam _ (Core.functionBindingAnnotation ->
                 (Core.Record
@@ -564,19 +572,21 @@ dhallToJSON e0 = loop (Core.alphaNormalize (Core.normalize e0))
                 ))
                 value
             ) -> do
-                let outer (Core.Field (V 0) (FA "null")) =
+                let outer envO eO =
+                        outerEmit (Core.exposeLets envO eO)
+                    outerEmit (env', Core.Field (V 0) (FA "null")) =
                         return Aeson.Null
-                    outer (Core.App (Core.Field (V 0) (FA "bool")) (Core.BoolLit b)) =
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "bool")) (Core.BoolLit b)) =
                         return (Aeson.Bool b)
-                    outer (Core.App (Core.Field (V 0) (FA "array")) (Core.ListLit _ xs)) = do
-                        ys <- traverse outer (Foldable.toList xs)
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "array")) (Core.ListLit _ xs)) = do
+                        ys <- traverse (outer env') (Foldable.toList xs)
 
                         return (Aeson.Array (Vector.fromList ys))
-                    outer (Core.App (Core.Field (V 0) (FA "object")) (Core.ListLit _ xs)) = do
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "object")) (Core.ListLit _ xs)) = do
                         let inner (Core.RecordLit
                                     [ ("mapKey", Core.recordFieldValue -> Core.TextLit (Core.Chunks [] mapKey))
                                     , ("mapValue", Core.recordFieldValue -> mapExpression)]) = do
-                                mapValue <- outer mapExpression
+                                mapValue <- outer env' mapExpression
 
                                 return (mapKey, mapValue)
                             inner _ = Left (Unsupported e)
@@ -584,15 +594,15 @@ dhallToJSON e0 = loop (Core.alphaNormalize (Core.normalize e0))
                         ys <- traverse inner (Foldable.toList xs)
 
                         return (Aeson.Object (JSON.Compat.objectFromList ys))
-                    outer (Core.App (Core.Field (V 0) (FA "double")) (Core.DoubleLit (DhallDouble n))) =
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "double")) (Core.DoubleLit (DhallDouble n))) =
                         return (Aeson.toJSON n)
-                    outer (Core.App (Core.Field (V 0) (FA "integer")) (Core.IntegerLit n)) =
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "integer")) (Core.IntegerLit n)) =
                         return (Aeson.toJSON n)
-                    outer (Core.App (Core.Field (V 0) (FA "string")) (Core.TextLit (Core.Chunks [] text))) =
+                    outerEmit (env', Core.App (Core.Field (V 0) (FA "string")) (Core.TextLit (Core.Chunks [] text))) =
                         return (toJSON text)
-                    outer _ = Left (Unsupported e)
+                    outerEmit _ = Left (Unsupported e)
 
-                outer value
+                outer (Core.OpenLam "_" : Core.OpenLam "_" : env) value
         _ -> Left (Unsupported e)
 
 getContents :: Expr s Void -> Maybe (Text, Maybe (Expr s Void))
@@ -718,9 +728,9 @@ defaultConversion = Conversion
 -}
 convertToHomogeneousMaps :: Conversion -> Expr s Void -> Expr s Void
 convertToHomogeneousMaps NoConversion e0 = e0
-convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
+convertToHomogeneousMaps (Conversion {..}) e0 = go [] (Core.normalize e0)
   where
-    loop e = case e of
+    go env e = case e of
         Core.Const a ->
             Core.Const a
 
@@ -738,27 +748,27 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
         Core.Pi cs a b c ->
             Core.Pi cs a b' c'
           where
-            b' = loop b
-            c' = loop c
+            b' = go env b
+            c' = go (Core.OpenLam a : env) c
 
         Core.App a b ->
             Core.App a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.Let (Binding src0 a src1 b src2 c) d ->
             Core.Let (Binding src0 a src1 b' src2 c') d'
           where
-            b' = fmap (fmap loop) b
-            c' =            loop  c
-            d' =            loop  d
+            b' = fmap (fmap (go env)) b
+            c' = go env c
+            d' = go (Core.OpenLet a c' : env) d
 
         Core.Annot a b ->
             Core.Annot a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.Bool ->
             Core.Bool
@@ -769,33 +779,33 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
         Core.BoolAnd a b ->
             Core.BoolAnd a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.BoolOr a b ->
             Core.BoolOr a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.BoolEQ a b ->
             Core.BoolEQ a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.BoolNE a b ->
             Core.BoolNE a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.BoolIf a b c ->
             Core.BoolIf a' b' c'
           where
-            a' = loop a
-            b' = loop b
-            c' = loop c
+            a' = (go env) a
+            b' = (go env) b
+            c' = (go env) c
 
         Core.Bytes ->
             Core.Bytes
@@ -836,14 +846,14 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
         Core.NaturalPlus a b ->
             Core.NaturalPlus a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.NaturalTimes a b ->
             Core.NaturalTimes a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.Integer ->
             Core.Integer
@@ -878,13 +888,13 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
         Core.TextLit (Core.Chunks a b) ->
             Core.TextLit (Core.Chunks a' b)
           where
-            a' = fmap (fmap loop) a
+            a' = fmap (fmap (go env)) a
 
         Core.TextAppend a b ->
             Core.TextAppend a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.TextReplace ->
             Core.TextReplace
@@ -924,13 +934,16 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
 
         Core.ListLit a b ->
             case transform of
-                Just c  -> loop c
+                Just c  -> (go env) c
                 Nothing -> Core.ListLit a' b'
           where
             elements = Foldable.toList b
 
-            toKeyValue :: Expr s Void -> Maybe (Text, Expr s Void)
-            toKeyValue (Core.RecordLit m) = do
+            toKeyValue expr = case snd (Core.exposeLets env expr) of
+                Core.RecordLit m -> toKeyValueRecord m
+                _ -> empty
+
+            toKeyValueRecord m = do
                 guard (Foldable.length m == 2)
 
                 key   <- Core.recordFieldValue <$> Dhall.Map.lookup mapKey   m
@@ -947,9 +960,6 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
                         empty
 
                 return (keyText, value)
-            toKeyValue _ =
-                empty
-
             transform =
                 case elements of
                     [] ->
@@ -969,14 +979,14 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
 
                         return (Core.RecordLit recordLiteral)
 
-            a' = fmap loop a
-            b' = fmap loop b
+            a' = fmap (go env) a
+            b' = fmap (go env) b
 
         Core.ListAppend a b ->
             Core.ListAppend a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.ListBuild ->
             Core.ListBuild
@@ -1005,7 +1015,7 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
         Core.Some a ->
             Core.Some a'
           where
-            a' = loop a
+            a' = (go env) a
 
         Core.None ->
             Core.None
@@ -1013,97 +1023,97 @@ convertToHomogeneousMaps (Conversion {..}) e0 = loop (Core.normalize e0)
         Core.Record a ->
             Core.Record a'
           where
-            a' = Lens.over Core.recordFieldExprs loop <$> a
+            a' = Lens.over Core.recordFieldExprs (go env) <$> a
 
         Core.RecordLit a ->
             Core.RecordLit a'
           where
-            a' = Lens.over Core.recordFieldExprs loop <$> a
+            a' = Lens.over Core.recordFieldExprs (go env) <$> a
 
         Core.Union a ->
             Core.Union a'
           where
-            a' = fmap (fmap loop) a
+            a' = fmap (fmap (go env)) a
 
         Core.Combine cs a b c ->
             Core.Combine cs a b' c'
           where
-            b' = loop b
-            c' = loop c
+            b' = (go env) b
+            c' = (go env) c
 
         Core.CombineTypes cs a b ->
             Core.CombineTypes cs a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.Prefer cs a b c ->
             Core.Prefer cs a b' c'
           where
-            b' = loop b
-            c' = loop c
+            b' = (go env) b
+            c' = (go env) c
 
         Core.RecordCompletion a b ->
             Core.RecordCompletion a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.Merge a b c ->
             Core.Merge a' b' c'
           where
-            a' =      loop a
-            b' =      loop b
-            c' = fmap loop c
+            a' =      (go env) a
+            b' =      (go env) b
+            c' = fmap (go env) c
 
         Core.ToMap a b ->
             Core.ToMap a' b'
           where
-            a' =      loop a
-            b' = fmap loop b
+            a' =      (go env) a
+            b' = fmap (go env) b
 
         Core.ShowConstructor a ->
             Core.ShowConstructor a'
           where
-            a' = loop a
+            a' = (go env) a
 
         Core.Field a b ->
             Core.Field a' b
           where
-            a' = loop a
+            a' = (go env) a
 
         Core.Project a b ->
             Core.Project a' b
           where
-            a' = loop a
+            a' = (go env) a
 
         Core.Assert a ->
             Core.Assert a'
           where
-            a' = loop a
+            a' = (go env) a
 
         Core.Equivalent cs a b ->
             Core.Equivalent cs a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.With a b c ->
             Core.With a' b c'
           where
-            a' = loop a
-            c' = loop c
+            a' = (go env) a
+            c' = (go env) c
 
         Core.ImportAlt a b ->
             Core.ImportAlt a' b'
           where
-            a' = loop a
-            b' = loop b
+            a' = (go env) a
+            b' = (go env) b
 
         Core.Note a b ->
             Core.Note a b'
           where
-            b' = loop b
+            b' = (go env) b
 
         Core.Embed a ->
             Core.Embed a

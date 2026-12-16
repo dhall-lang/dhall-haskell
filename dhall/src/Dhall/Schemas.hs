@@ -126,27 +126,29 @@ schemasCommand Schemas{..} = do
                     Exception.throwIO MultipleCheckFailed{..}
 
 decodeSchema :: Expr s Void -> Maybe (Expr s Void, Map Text (Expr s Void))
-decodeSchema (RecordLit m)
-        | Just  _Type               <- Core.recordFieldValue <$> Map.lookup "Type" m
-        , Just (RecordLit _default) <- Core.recordFieldValue <$> Map.lookup "default" m =
+decodeSchema expr = case Normalize.stripLets expr of
+    RecordLit m
+        | Just _Type <- Core.recordFieldValue <$> Map.lookup "Type" m
+        , Just (RecordLit _default) <- Core.recordFieldValue <$> Map.lookup "default" m ->
             Just (_Type, Core.recordFieldValue <$> _default)
-decodeSchema _ =
-    Nothing
+    _ ->
+        Nothing
 
 decodeSchemas
     :: Expr s Void
     -> Maybe (Data.Map.Map SHA256Digest (Text, Map Text (Expr s Void)))
-decodeSchemas (RecordLit keyValues) = do
-    m <- traverse (decodeSchema . Core.recordFieldValue) keyValues
+decodeSchemas expr = case Normalize.stripLets expr of
+    RecordLit keyValues -> do
+        m <- traverse (decodeSchema . Core.recordFieldValue) keyValues
 
-    let typeMetadata = Data.Map.fromList $ do
-            (name, (_Type, _default)) <- Map.toList m
+        let typeMetadata = Data.Map.fromList $ do
+                (name, (_Type, _default)) <- Map.toList m
 
-            return (Import.hashExpression (Syntax.denote _Type), (name, _default))
+                return (Import.hashExpression (Syntax.denote _Type), (name, _default))
 
-    return typeMetadata
-decodeSchemas  _ =
-    empty
+        return typeMetadata
+    _ ->
+        empty
 
 -- | Simplify a Dhall expression using a record of schemas
 rewriteWithSchemas
@@ -204,7 +206,7 @@ rewriteWithSchemasLogging flags schemasName inputName _schemas expression = do
                     Left _ ->
                         empty
                     Right subExpressionType ->
-                        return (Import.hashExpression (Syntax.denote subExpressionType))
+                        return (Import.hashExpression (Syntax.denote (Normalize.stripLets subExpressionType)))
 
                 (name, _default) <- Data.Map.lookup hash typeMetadata
 

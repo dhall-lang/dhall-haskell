@@ -15,7 +15,7 @@ module Dhall.NFLB
 
 import Data.Bifunctor            (first)
 import Data.Foldable             (foldl', toList)
-import Data.List                 (minimumBy, nub, partition)
+import Data.List                 (minimumBy, partition)
 import Data.Text                 (Text)
 import Data.Void                 (Void)
 import Dhall.Syntax              hiding (internalError)
@@ -208,17 +208,22 @@ uniquify e = State.evalState (go [] (denote e)) (0 :: Int)
 data K
     = KVar !Int
     | KFree !Text !Int
-    | KBound
+    | KBound !Int
     | KLam !Int !Int
     | KPi !Int !Int
     | KNode !Text ![Int]
-    deriving (Eq, Ord)
+    deriving (Eq, Ord, Show)
 
-data Kind = Kv !Int | Kf | Kb | Kl !Int | Kp !Int | Ko !Text
+data Kind = Kv !Int | Kf | Kb !Int | Kl !Int | Kp !Int | Ko !Text
 
 data N a = N
-    { nKids :: [Int]
+    { nKey  :: K
+    , nKids :: [Int]
     , nFree :: IntSet.IntSet
+    -- | Binder ids that occur in this node as a variable or an abstracted
+    --   bound token. 'close' deletes a binder from 'nFree', so canonizing
+    --   has to follow this set instead of walking every sibling.
+    , nAbs  :: IntSet.IntSet
     , nPos  :: !Int
     , nExpr :: Expr Void a
     , nKind :: Kind
@@ -231,13 +236,15 @@ data S a = S
     , sMap   :: !(Map.Map K Int)
     , sNodes :: !(IntMap.IntMap (N a))
     , sClose :: !(Map.Map (Int, Int) Int)
-    , sBound :: !(Maybe Int)
+    , sBound :: !(Map.Map Int Int)
+    , sCanon :: !(Maybe Int)
+    , sCanonMap :: !(Map.Map (Int, Int) Int)
     }
 
 type M a = State.State (S a)
 
 emptyS :: S a
-emptyS = S 0 1 0 Map.empty IntMap.empty Map.empty Nothing
+emptyS = S 0 1 0 Map.empty IntMap.empty Map.empty Map.empty Nothing Map.empty
 
 shareExpr :: Maybe (Text, Int) -> Expr Void a -> Expr Void a
 shareExpr scale e0 = shareUnique scale (uniquify e0)
@@ -272,21 +279,23 @@ intern env = \case
         bid <- freshBid
         bodyId <- intern ((x, bid) : env) body
         closed <- close bid bodyId
+        canon <- canonize bid closed
         fd <- freeOf domId
         fbody <- freeOf bodyId
         let expr = Lam cs fb body
             free = IntSet.union fd (IntSet.delete bid fbody)
-        alloc (KLam domId closed) [domId, bodyId] free expr (Kl bid)
+        alloc (KLam domId canon) [domId, bodyId] free expr (Kl bid)
     Pi cs x a b -> do
         domId <- intern env a
         bid <- freshBid
         bodyId <- intern ((x, bid) : env) b
         closed <- close bid bodyId
+        canon <- canonize bid closed
         fd <- freeOf domId
         fbody <- freeOf bodyId
         let expr = Pi cs x a b
             free = IntSet.union fd (IntSet.delete bid fbody)
-        alloc (KPi domId closed) [domId, bodyId] free expr (Kp bid)
+        alloc (KPi domId canon) [domId, bodyId] free expr (Kp bid)
     e -> do
         let ks = kids e
         ids <- mapM (intern env) ks
@@ -308,7 +317,7 @@ alloc key ks free expr kind = do
         Just i -> pure i
         Nothing -> do
             let i = sNext st
-                node = N ks free (sPos st) expr kind
+                node = N key ks free (absOf (sNodes st) kind ks) (sPos st) expr kind
             State.put st
                 { sNext = i + 1
                 , sPos = sPos st + 1
@@ -316,6 +325,15 @@ alloc key ks free expr kind = do
                 , sNodes = IntMap.insert i node (sNodes st)
                 }
             pure i
+
+-- | Binders abstracted or free in this node. A λ's own binder is included,
+--   because its body still holds that variable.
+absOf :: IntMap.IntMap (N a) -> Kind -> [Int] -> IntSet.IntSet
+absOf nodes kind ks = case kind of
+    Kv b -> IntSet.singleton b
+    Kb b -> IntSet.singleton b
+    Kf   -> IntSet.empty
+    _    -> IntSet.unions (map (\k -> nAbs (nodes IntMap.! k)) ks)
 
 freeOf :: Int -> M a IntSet.IntSet
 freeOf i = do
@@ -333,7 +351,7 @@ close bid i = do
                 then memo (bid, i) i >> pure i
                 else case nKind n of
                     Kv b | b == bid -> do
-                        j <- boundNode
+                        j <- boundNode bid
                         memo (bid, i) j
                         pure j
                     Kl own -> closeBind bid i own (nKids n) KLam Kl
@@ -369,15 +387,85 @@ closeBind bid i own [dom, body] key kind = do
     pure j
 closeBind bid i _ _ _ _ = memo (bid, i) i >> pure i
 
-boundNode :: M a Int
-boundNode = do
+boundNode :: Int -> M a Int
+boundNode bid = do
     st <- State.get
-    case sBound st of
+    case Map.lookup bid (sBound st) of
         Just i -> pure i
         Nothing -> do
-            i <- alloc KBound [] IntSet.empty (Var (V "_" 0)) Kb
+            i <- alloc (KBound bid) [] IntSet.empty (Var (V "_" 0)) (Kb bid)
             st' <- State.get
-            State.put st' { sBound = Just i }
+            State.put st' { sBound = Map.insert bid i (sBound st') }
+            pure i
+
+-- | Rewrite a closed body so this binder is the canonical bound variable.
+--   Other binders keep their own ids, so abstracting @a@ and @list@ does not
+--   make @a → list → list@ equal @list → a → list@. The canonical token is
+--   what makes two α-equal λs share one node.
+canonize :: Int -> Int -> M a Int
+canonize bid i = do
+    st <- State.get
+    case Map.lookup (bid, i) (sCanonMap st) of
+        Just j -> pure j
+        Nothing -> do
+            let n = sNodes st IntMap.! i
+            j <-
+                if not (IntSet.member bid (nAbs n))
+                    then pure i
+                    else case nKey n of
+                        KVar b
+                            | b == bid -> canonNode
+                            | otherwise -> pure i
+                        KBound b
+                            | b == bid -> canonNode
+                            | otherwise -> boundNode b
+                        KFree _ _ -> pure i
+                        KPi d c -> rebuild (KPi d c) n
+                        KLam d c -> rebuild (KLam d c) n
+                        KNode tag ks -> rebuild (KNode tag ks) n
+            st' <- State.get
+            State.put st' { sCanonMap = Map.insert (bid, i) j (sCanonMap st') }
+            pure j
+  where
+    rebuild key0 n = do
+        let ids = keyIds key0
+        ids' <- mapM (canonize bid) ids
+        if ids' == ids
+            then pure i
+            else do
+                let key' = replaceIds key0 ids'
+                    kids' = map (substId ids ids') (nKids n)
+                    free' = IntSet.delete bid (nFree n)
+                alloc key' kids' free' (Const Type) (nKind n)
+
+    substId olds news x =
+        case lookup x (zip olds news) of
+            Just y -> y
+            Nothing -> x
+
+keyIds :: K -> [Int]
+keyIds = \case
+    KPi d c -> [d, c]
+    KLam d c -> [d, c]
+    KNode _ ks -> ks
+    _ -> []
+
+replaceIds :: K -> [Int] -> K
+replaceIds key ids = case (key, ids) of
+    (KPi _ _, [d, c]) -> KPi d c
+    (KLam _ _, [d, c]) -> KLam d c
+    (KNode tag _, ks) -> KNode tag ks
+    _ -> key
+
+canonNode :: M a Int
+canonNode = do
+    st <- State.get
+    case sCanon st of
+        Just i -> pure i
+        Nothing -> do
+            i <- alloc (KBound 0) [] IntSet.empty (Var (V "_" 0)) (Kb 0)
+            st' <- State.get
+            State.put st' { sCanon = Just i }
             pure i
 
 memo :: (Int, Int) -> Int -> M a ()
@@ -603,9 +691,9 @@ tryCommit env e
                 y <- freshName "_y"
                 f <- freshName "_f"
                 pos <- nextPos
-                let bExpr = fill holeName (var y) (dCtx dec)
+                let bodyExpr = fill holeName (var y) (dCtx dec)
                 (s1, ps, _) <- factor env (dSeed dec)
-                (b1, pb, _) <- factor ((y, ty) : env) bExpr
+                (b1, pb, _) <- factor ((y, ty) : env) bodyExpr
                 let lam = Lam mempty (makeFunctionBinding y ty) b1
                     spine = apps (var f) (dN dec) s1
                     built = Let (makeBinding f lam) spine
@@ -736,8 +824,7 @@ data Dec a = Dec
 
 bestDec :: Eq a => Expr Void a -> Maybe (Dec a)
 bestDec e =
-    let raw = [ d | s <- nub (properSubs e), Just d <- [peel e s] ]
-        ok  = [ d | d <- raw, dN d >= 2, primitive (dCtx d) ]
+    let ok = [ d | d <- allDecs e, dN d >= 2, primitive (dCtx d) ]
     in  case ok of
             [] -> Nothing
             ds -> Just (minimumBy cmp ds)
@@ -753,50 +840,158 @@ newtype DownN = DownN Int
 instance Ord DownN where
     compare (DownN a) (DownN b) = compare b a
 
-properSubs :: (Eq s, Eq a) => Expr s a -> [Expr s a]
-properSubs e = nub (concatMap subs (kids e))
+-- | Every way of replacing one subterm by a hole, as a decomposition of the
+--   whole term. Hash-consed so equal subtrees share an id, and a candidate
+--   rewrites only the path up to the root.
+data Box a = Box
+    { bTag  :: !Text
+    , bKids :: ![Int]
+    , bExpr :: !(Expr Void a)
+    }
+
+data Ix a = Ix
+    { ixRoot :: !Int
+    , ixBox  :: !(IntMap.IntMap (Box a))
+    , ixPar  :: !(IntMap.IntMap [(Int, Int)])
+    , ixOcc  :: !(IntMap.IntMap Integer)
+    }
+
+data Pat = PHole | PSame !Int | PNew !Int [Pat]
+
+data IS a = IS
+    { isNext :: !Int
+    , isMap  :: !(Map.Map (Text, [Int]) Int)
+    , isBox  :: !(IntMap.IntMap (Box a))
+    , isPar  :: !(IntMap.IntMap [(Int, Int)])
+    }
+
+allDecs :: Eq a => Expr Void a -> [Dec a]
+allDecs e =
+    let ix = indexExpr e
+    in  [ d | i <- IntMap.keys (ixBox ix), Just d <- [peelIx ix i] ]
+
+indexExpr :: Expr Void a -> Ix a
+indexExpr e =
+    let (root, st) = State.runState (indexNode e) (IS 0 Map.empty IntMap.empty IntMap.empty)
+    in  Ix root (isBox st) (isPar st) (treeOcc root (isBox st))
+
+indexNode :: Expr Void a -> State.State (IS a) Int
+indexNode e = do
+    ks <- mapM indexNode (kids e)
+    (i, fresh) <- internNode (tagOf e) ks e
+    if fresh
+        then State.modify' $ \st ->
+            let add p (slot, c) = IntMap.insertWith (++) c [(i, slot)] p
+            in  st { isPar = foldl' add (isPar st) (zip [0 :: Int ..] ks) }
+        else pure ()
+    pure i
+
+internNode :: Text -> [Int] -> Expr Void a -> State.State (IS a) (Int, Bool)
+internNode tag ks e = do
+    st <- State.get
+    let key = (tag, ks)
+    case Map.lookup key (isMap st) of
+        Just i -> pure (i, False)
+        Nothing -> do
+            let i = isNext st
+            State.put st
+                { isNext = i + 1
+                , isMap = Map.insert key i (isMap st)
+                , isBox = IntMap.insert i (Box tag ks e) (isBox st)
+                }
+            pure (i, True)
+
+treeOcc :: Int -> IntMap.IntMap (Box a) -> IntMap.IntMap Integer
+treeOcc root boxes =
+    foldl' step (IntMap.singleton root 1) [root, root - 1 .. 0]
   where
-    subs x = x : concatMap subs (kids x)
+    step acc i =
+        let m = IntMap.findWithDefault 0 i acc
+            ks = maybe [] bKids (IntMap.lookup i boxes)
+        in  if m == 0
+                then acc
+                else foldl' (\a c -> IntMap.insertWith (+) c m a) acc ks
 
-peel :: Eq a => Expr Void a -> Expr Void a -> Maybe (Dec a)
-peel t seed =
-    let (ctx, nHoles) = replaceMax seed t
-    in  if nHoles < 1 || ctx == var holeName
-            then Nothing
-            else Just (maximal ctx t)
-
-maximal :: Eq a => Expr Void a -> Expr Void a -> Dec a
-maximal ctx t = go t 0
-  where
-    go cur n = case match ctx cur of
-        Just inner | inner /= cur && n < 10000 -> go inner (n + 1)
-        _ -> Dec ctx n cur (holeCount ctx) (holePos ctx)
-
-replaceMax :: Eq a => Expr Void a -> Expr Void a -> (Expr Void a, Int)
-replaceMax needle hay
-    | hay == needle = (var holeName, 1)
+peelIx :: Eq a => Ix a -> Int -> Maybe (Dec a)
+peelIx ix seed
+    | seed == ixRoot ix = Nothing
+    | IntMap.findWithDefault 0 seed (ixOcc ix) < 1 = Nothing
     | otherwise =
-        let (ks, ns) = unzip (map (replaceMax needle) (kids hay))
-        in  (replaceKids hay ks, sum ns)
+        let pat = buildPat ix seed
+            holes = countHoles pat
+        in  if holes < 1 || isHole pat
+                then Nothing
+                else
+                    let (n, inner) = repeatPat ix pat
+                        ctx = patToExpr ix pat
+                        box = ixBox ix IntMap.! inner
+                    in  Just (Dec ctx n (bExpr box) holes (holePos ctx))
 
-match :: Eq a => Expr Void a -> Expr Void a -> Maybe (Expr Void a)
-match ctx t = do
-    fills <- match' ctx t
-    case nub fills of
-        [s] -> Just s
-        _   -> Nothing
+buildPat :: Ix a -> Int -> Pat
+buildPat ix needle =
+    let anc = ancestors (ixPar ix) needle
+        go i
+            | i == needle = PHole
+            | not (IntSet.member i anc) = PSame i
+            | otherwise =
+                let ks = bKids (ixBox ix IntMap.! i)
+                in  PNew i (map go ks)
+    in  go (ixRoot ix)
 
-match' :: Eq a => Expr Void a -> Expr Void a -> Maybe [Expr Void a]
-match' c t
-    | c == var holeName = Just [t]
-    | tagOf c == tagOf t && length (kids c) == length (kids t) =
-        concat <$> mapM (uncurry match') (zip (kids c) (kids t))
-    | otherwise = Nothing
+ancestors :: IntMap.IntMap [(Int, Int)] -> Int -> IntSet.IntSet
+ancestors par needle = go IntSet.empty [needle]
+  where
+    go seen [] = seen
+    go seen (x : xs)
+        | IntSet.member x seen = go seen xs
+        | otherwise =
+            let ps = map fst (IntMap.findWithDefault [] x par)
+            in  go (IntSet.insert x seen) (ps ++ xs)
 
-holeCount :: (Eq s, Eq a) => Expr s a -> Int
-holeCount e
-    | e == var holeName = 1
-    | otherwise = sum (map holeCount (kids e))
+repeatPat :: Ix a -> Pat -> (Int, Int)
+repeatPat ix pat = go (ixRoot ix) 0
+  where
+    go cur n = case matchPat ix pat cur of
+        Just inner | inner /= cur && n < 10000 -> go inner (n + 1)
+        _ -> (n, cur)
+
+matchPat :: Ix a -> Pat -> Int -> Maybe Int
+matchPat ix pat hay =
+    case collect pat hay of
+        Just fills -> sameFill fills
+        Nothing    -> Nothing
+  where
+    collect PHole h = Just [h]
+    collect (PSame i) h
+        | i == h = Just []
+        | otherwise = Nothing
+    collect (PNew i ps) h =
+        let b = ixBox ix IntMap.! i
+            o = ixBox ix IntMap.! h
+        in  if bTag b == bTag o && length ps == length (bKids o)
+                then concat <$> mapM (uncurry collect) (zip ps (bKids o))
+                else Nothing
+
+    sameFill [] = Nothing
+    sameFill (s : ss)
+        | all (== s) ss = Just s
+        | otherwise = Nothing
+
+countHoles :: Pat -> Int
+countHoles = \case
+    PHole -> 1
+    PSame _ -> 0
+    PNew _ ps -> sum (map countHoles ps)
+
+isHole :: Pat -> Bool
+isHole PHole = True
+isHole _ = False
+
+patToExpr :: Ix a -> Pat -> Expr Void a
+patToExpr ix = \case
+    PHole -> var holeName
+    PSame i -> bExpr (ixBox ix IntMap.! i)
+    PNew i ps -> replaceKids (bExpr (ixBox ix IntMap.! i)) (map (patToExpr ix) ps)
 
 holePos :: (Eq s, Eq a) => Expr s a -> [Int]
 holePos e = snd (go 0 e)
@@ -820,10 +1015,8 @@ fill h e x
 
 primitive :: Eq a => Expr Void a -> Bool
 primitive ctx =
-    let z = var "\0z"
-        cz = fill holeName z ctx
-        raw = [ d | s <- nub (properSubs cz), Just d <- [peel cz s] ]
-    in  not (any (\d -> dN d >= 2) raw)
+    let cz = fill holeName (var "\0z") ctx
+    in  not (any (\d -> dN d >= 2) (allDecs cz))
 
 synth :: [(Text, Expr s a)] -> Expr s a -> Maybe (Expr s a)
 synth env = \case
@@ -958,7 +1151,8 @@ tagOf = \case
     DoubleLit d -> "DoubleLit:" <> Text.pack (show d)
     DoubleShow -> "DoubleShow"
     Text -> "Text"
-    TextLit ch -> "TextLit:" <> Text.pack (show (textInk ch))
+    TextLit (Chunks segs lit) ->
+        "TextLit:" <> Text.pack (show (map fst segs, lit))
     TextAppend _ _ -> "TextAppend"
     TextReplace -> "TextReplace"
     TextShow -> "TextShow"

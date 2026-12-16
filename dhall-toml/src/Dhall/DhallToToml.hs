@@ -244,8 +244,8 @@ Right "bar = \"ABC\"\nfoo = 1\n"
 -}
 dhallToToml :: Expr s Void -> Either CompileError TOML
 dhallToToml expression = do
-    record <- assertRecordLit (Core.normalize expression)
-    toTomlTable record
+    (env, record) <- assertRecordLit [] (Core.normalize expression)
+    toTomlTable env record
 
 -- empty union alternative like < A | B >.A
 pattern UnionEmpty :: Text -> Expr s a
@@ -255,37 +255,69 @@ pattern UnionApp :: Expr s a -> Expr s a
 pattern UnionApp x <- Core.App (Core.Field (Core.Union _) _) x
 
 assertRecordLit
-    :: Expr Void Void
-    -> Either CompileError (Map Text (Core.RecordField Void Void))
-assertRecordLit (Core.RecordLit r) =
-    Right r
-assertRecordLit (UnionApp x) =
-    assertRecordLit x
-assertRecordLit (Core.ListLit _ expressions)
-    | Just keyValues <- traverse toKeyValue (toList expressions) =
-        Right (Map.fromList keyValues)
+    :: [Core.OpenBinding Void Void]
+    -> Expr Void Void
+    -> Either CompileError ([Core.OpenBinding Void Void], Map Text (Core.RecordField Void Void))
+assertRecordLit env0 expr0 =
+    case Core.exposeLets env0 expr0 of
+        (env, Core.RecordLit r) ->
+            Right (env, r)
+        (env, UnionApp x) ->
+            assertRecordLit env x
+        (env, Core.ListLit _ expressions)
+            | Just keyValues <- traverse (toKeyValue env) (toList expressions) ->
+                Right (env, Map.fromList keyValues)
+        (_, e) ->
+            Left (NotARecord e)
   where
-    toKeyValue
-       (Core.RecordLit [ ("mapKey", Core.recordFieldValue -> Core.TextLit (Core.Chunks [] key)), ("mapValue", value) ]) =
-       Just (key, value)
-    toKeyValue _ =
-       Nothing
-assertRecordLit e =
-    Left (NotARecord e)
+    toKeyValue env e =
+        let (env', e') = Core.exposeLets env e
+            introduced
+                | length env' >= length env =
+                    take (length env' - length env) env'
+                | otherwise =
+                    []
+            rebound = Core.stripLets (rebind introduced e')
+        in case rebound of
+            Core.RecordLit
+                [ ("mapKey", Core.recordFieldValue -> Core.TextLit (Core.Chunks [] key))
+                , ("mapValue", value)
+                ] ->
+                    Just (key, value)
+            _ ->
+                Nothing
 
-toTomlTable :: Map Text (Core.RecordField Void Void) -> Either CompileError TOML
-toTomlTable r = foldM (toTomlRecordFold []) (mempty :: TOML) (Map.toList r)
+    rebind [] expression =
+        expression
+    rebind (Core.OpenLet x v : rest) expression =
+        rebind rest (Core.Let (Core.makeBinding x v) expression)
+    rebind (Core.OpenLam _ : rest) expression =
+        rebind rest expression
+
+toTomlTable
+    :: [Core.OpenBinding Void Void]
+    -> Map Text (Core.RecordField Void Void)
+    -> Either CompileError TOML
+toTomlTable env r = foldM (toTomlRecordFold env []) (mempty :: TOML) (Map.toList r)
 
 toTomlRecordFold
-    :: [Piece]
+    :: [Core.OpenBinding Void Void]
+    -> [Piece]
     -> TOML
     -> (Text, Core.RecordField Void Void)
     -> Either CompileError TOML
-toTomlRecordFold curKey toml (key, val) =
-    toToml toml (Piece key :| curKey) (Core.recordFieldValue val)
+toTomlRecordFold env curKey toml (key, val) =
+    toToml env toml (Piece key :| curKey) (Core.recordFieldValue val)
 
-toToml :: TOML -> NonEmpty Piece -> Expr Void Void -> Either CompileError TOML
-toToml toml pieces expr  = case expr of
+toToml
+    :: [Core.OpenBinding Void Void]
+    -> TOML
+    -> NonEmpty Piece
+    -> Expr Void Void
+    -> Either CompileError TOML
+toToml env0 toml pieces expr0 =
+    let (env, expr) = Core.exposeLets env0 expr0
+    in case expr of
     Core.BoolLit a ->
         insertPrim (Value.Bool a)
 
@@ -305,17 +337,17 @@ toToml toml pieces expr  = case expr of
         insertPrim (Value.Text a)
 
     UnionApp a ->
-        toToml toml pieces a
+        toToml env toml pieces a
 
     Core.Some a ->
-        toToml toml pieces a
+        toToml env toml pieces a
 
     Core.App Core.None _ ->
         return toml
 
     Core.RecordLit r -> do
         let (inline, nested) =
-                Map.partition (isInline . Core.recordFieldValue) r
+                Map.partition (isInline env . Core.recordFieldValue) r
 
         -- the order here is important, at least for testing, because the
         -- PrefixMap inside TOML is dependent on insert order
@@ -330,27 +362,30 @@ toToml toml pieces expr  = case expr of
         -- [a.b] # good
         --   c = 1
         then do
-            foldM (toTomlRecordFold (toList pieces)) toml pairs
+            foldM (toTomlRecordFold env (toList pieces)) toml pairs
         else do
-            newPairs <- foldM (toTomlRecordFold []) mempty pairs
+            newPairs <- foldM (toTomlRecordFold env []) mempty pairs
             return (TOML.insertTable key newPairs toml)
 
-    _ | Right keyValues <- assertRecordLit expr ->
-        toToml toml pieces (Core.RecordLit keyValues)
+    _ | Right (env', keyValues) <- assertRecordLit env expr ->
+        toToml env' toml pieces (Core.RecordLit keyValues)
 
-    Core.ListLit _ a -> case toList a of
+    Core.ListLit _ a ->
+        let elems = toList a
+            heads = map (snd . Core.exposeLets env) elems
+        in case heads of
         -- TODO: unions need to be handled here as well, it's a bit tricky
         -- because they also have to be probed for being a "simple"
         -- array of table
-        union@(UnionApp (Core.RecordLit _)) : unions -> do
-            insertTables (union :| unions)
+        UnionApp (Core.RecordLit _) : _ -> do
+            insertTables env (NonEmpty.fromList elems)
 
-        record@(Core.RecordLit _) : records -> do
-            insertTables (record :| records)
+        Core.RecordLit _ : _ -> do
+            insertTables env (NonEmpty.fromList elems)
 
         -- inline array
-        expressions -> do
-            anyValues <- mapM toAnyValue expressions
+        _ -> do
+            anyValues <- mapM (toAnyValue env) elems
 
             case AnyValue.toMArray anyValues of
                 Left _ -> Left (HeterogeneousArray expr)
@@ -365,10 +400,10 @@ toToml toml pieces expr  = case expr of
     insertPrim :: Value.Value a -> Either CompileError TOML
     insertPrim val = return (TOML.insertKeyVal key val toml)
 
-    insertTables :: NonEmpty (Expr Void Void) -> Either CompileError TOML
-    insertTables expressions = do
-        tables <- case mapM assertRecordLit expressions of
-            Right x -> mapM toTomlTable x
+    insertTables :: [Core.OpenBinding Void Void] -> NonEmpty (Expr Void Void) -> Either CompileError TOML
+    insertTables env expressions = do
+        tables <- case mapM (assertRecordLit env) expressions of
+            Right pairs -> mapM (\(envI, rec) -> toTomlTable envI rec) pairs
             Left (NotARecord e) -> Left (HeterogeneousArray e)
             Left x -> Left x
         return (TOML.insertTableArrays key tables toml)
@@ -377,27 +412,27 @@ toToml toml pieces expr  = case expr of
     -- Elements that are inlined are those that do not have a [header] or
     -- [[header]]. One edge case is tables within multiple arrays, though not
     -- currently supported by tomland, can only be represented as inline tables.
-    isInline v = case v of
-        Core.BoolLit _    -> True
-        Core.IntegerLit _ -> True
-        Core.NaturalLit _ -> True
-        Core.DoubleLit _  -> True
-        Core.TextLit _    -> True
-        Core.ListLit _ s  -> case Seq.lookup 0 s of
-            Nothing                  -> True
-            Just (Core.BoolLit _)    -> True
-            Just (Core.NaturalLit _) -> True
-            Just (Core.DoubleLit _)  -> True
-            Just (Core.TextLit _)    -> True
-            Just (Core.ListLit _ _)  -> True
-            _                        -> False
+    isInline envIn v0 = case Core.exposeLets envIn v0 of
+        (_, Core.BoolLit _)    -> True
+        (_, Core.IntegerLit _) -> True
+        (_, Core.NaturalLit _) -> True
+        (_, Core.DoubleLit _)  -> True
+        (_, Core.TextLit _)    -> True
+        (env', Core.ListLit _ s) -> case Seq.lookup 0 s of
+            Nothing -> True
+            Just el -> case snd (Core.exposeLets env' el) of
+                Core.BoolLit _    -> True
+                Core.NaturalLit _ -> True
+                Core.DoubleLit _  -> True
+                Core.TextLit _    -> True
+                Core.ListLit _ _  -> True
+                _                 -> False
         _ -> False
 
-    -- toAnyValue is a helper function for making lists so it returns a list
-    -- specific error, in particular tomland's inability to represent tables in
-    -- multi-dimensional arrays
-    toAnyValue :: Expr Void Void -> Either CompileError AnyValue
-    toAnyValue expression = case expression of
+    toAnyValue :: [Core.OpenBinding Void Void] -> Expr Void Void -> Either CompileError AnyValue
+    toAnyValue envIn expression0 =
+        let (env', expression) = Core.exposeLets envIn expression0
+        in case expression of
         Core.BoolLit x ->
             Right (AnyValue (Value.Bool x))
         Core.IntegerLit x ->
@@ -411,12 +446,12 @@ toToml toml pieces expr  = case expr of
         UnionEmpty x ->
             Right (AnyValue (Value.Text x))
         UnionApp x ->
-            toAnyValue x
+            toAnyValue env' x
         Core.ListLit _ x -> do
-            anyList <- mapM toAnyValue (toList x)
+            anyList <- mapM (toAnyValue env') (toList x)
             case AnyValue.toMArray anyList of
                 Right x' -> Right (AnyValue x')
-                Left _   -> Left (HeterogeneousArray expr)
+                Left _   -> Left (HeterogeneousArray expression0)
         Core.RecordLit _ ->
             Left (UnsupportedArray expression)
         _ ->

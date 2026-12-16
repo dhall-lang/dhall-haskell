@@ -2,12 +2,14 @@
 
     The three limits combine freely; each one that is omitted is not applied.
 
-    @--max-output-size@ does two things.  Quoting spends that many bytes,
-    charging each syntax node for the text it will print (a little syntax,
-    plus the length of names and literals), and stops once the estimate is
-    used up.  Rendering then keeps at most that many bytes of the real
-    layout and ends a truncated form with @…@.  Quoting does not measure
-    indentation, so the render step is what enforces the exact cap.
+    @--max-output-size@ does two things.  Quoting spends that many bytes on
+    the compact normal form, charging each syntax node for the text it will
+    print (a little syntax, plus the length of names and literals), and stops
+    once the estimate is used up.  A shared subterm is kept once; it is not
+    copied out to fill the budget.  Rendering then keeps at most that many
+    bytes of the real layout and ends a truncated form with @…@.  Quoting
+    does not measure indentation, so the render step is what enforces the
+    exact cap.
 
     @--max-allocation@ and @--max-evaluation-time@ are separate.  They abort
     the work with no partial normal form.
@@ -77,10 +79,10 @@ data WorkLimit
 
 -- | Normalize @expression@ on the current thread.
 --
---   When output bytes are given, quoting stops once its estimate of rendered
---   text reaches that size; the 'Bool' is 'True' when quoting was cut short.
---   Without output bytes given, the result is an ordinary normal form and the
---   'Bool' is 'False'.  This does not apply an allocation or time limit.
+--   The result is the compact normal form, trimmed to the byte budget when
+--   one is given.  The 'Bool' is 'True' when that trim cut the term.  Shared
+--   structure is not expanded to fill the budget.  This does not apply an
+--   allocation or time limit.
 normalizeCapped
     :: forall a s t. (Eq a, NFData a)
     => Maybe Int
@@ -96,8 +98,7 @@ normalizeCapped outputBytes expression =
         Just nbytes -> do
             let denoted = Core.denote expression
                 value = Eval.eval Eval.Empty denoted
-                (quoted, cut) =
-                    Eval.quoteBounded nbytes Eval.EmptyNames value
+                (quoted, cut) = Eval.quoteCapped nbytes Eval.EmptyNames value
             forced <- evaluate (force quoted)
             return (Core.renote forced, cut)
 

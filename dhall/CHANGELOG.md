@@ -1,5 +1,10 @@
 1.42.4
 
+* BREAKING CHANGE: the stored normal form is NFLB. `normalize`, printed
+  types, integrity hashes, and the semantic cache use that form, so every
+  `sha256:` changes, including the Prelude. Old semantic-cache files miss.
+  β-equivalence is unchanged, and `let` stays CBOR label 25. JSON, YAML,
+  Bash, Nix, CSV, and TOML unfold the compact form while they emit.
 * Unquoted `showConstructor` is a keyword, so it is no longer a variable, binder,
   or field name. Quote it as `` `showConstructor` ``.
 * Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`

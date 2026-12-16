@@ -37,8 +37,12 @@ module Dhall.Core (
     -- * Normalization
     , alphaNormalize
     , normalize
+    , normalizeBeta
     , normalizeNFLB
     , nflbOracle
+    , exposeLets
+    , stripLets
+    , OpenBinding (..)
     , nflbFastIter
     , nflbFloat
     , normalizeWith

@@ -317,9 +317,8 @@ sharedImportEvaluationTests =
             (mainShared, mainInlined) <- normalizePair dir "main.dhall"
             mainShared Tasty.HUnit.@?= mainInlined
 
--- | A custom normalizer is applied to the fully inlined tree.  Shared
---   evaluation does not consult it, so this result is the rewritten natural
---   at every use site.
+-- | A custom normalizer rewrites the shared natural, and NFLB keeps one
+--   binding for the two uses.
 customNormalizerEvaluatesInlinedTree :: TestTree
 customNormalizerEvaluatesInlinedTree =
     Tasty.HUnit.testCase "custom normalizer evaluates the inlined tree" $
@@ -336,12 +335,17 @@ customNormalizerEvaluatesInlinedTree =
                 Dhall.inputExprWithSettings
                     settings
                     "{ a = ./shared.dhall, b = ./shared.dhall }\n"
-            let expected =
-                    Core.RecordLit
-                        ( Map.fromList
-                            [ ("a", Core.makeRecordField (Core.NaturalLit 7))
-                            , ("b", Core.makeRecordField (Core.NaturalLit 7))
-                            ]
+            let shared = Core.Var (Core.V "_s0" 0)
+                field v = Core.makeRecordField v
+                expected =
+                    Core.Let
+                        (Core.makeBinding "_s0" (Core.NaturalLit 7))
+                        (Core.RecordLit
+                            ( Map.fromList
+                                [ ("a", field shared)
+                                , ("b", field shared)
+                                ]
+                            )
                         )
             Core.denote result Tasty.HUnit.@?= (expected :: Core.Expr Void Void)
 

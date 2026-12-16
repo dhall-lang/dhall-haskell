@@ -43,7 +43,9 @@
 module Dhall.Eval (
     judgmentallyEqual
   , normalize
+  , normalizeBeta
   , normalizeNFLB
+  , quoteNFLB
   , nflbOracle
   , nflbFastIter
   , nflbFloat
@@ -51,6 +53,7 @@ module Dhall.Eval (
   , eval
   , quote
   , quoteBounded
+  , quoteCapped
   , envNames
   , countNames
   , conv
@@ -69,7 +72,7 @@ module Dhall.Eval (
 import Data.Bifunctor     (first)
 import Data.ByteString    (ByteString)
 import Data.Foldable      (foldr', toList)
-import Data.IORef         (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef         (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Sequence      (Seq, ViewL (..), ViewR (..))
 import Data.Text          (Text)
@@ -499,23 +502,74 @@ classify closure@(Closure _ _ _ ref) = unsafePerformIO $ do
         Just cl     -> pure cl
         Nothing     -> do
             writeIORef ref (Just ClBusy)
-            let cl = computeClass closure
+            -- A fresh name each time.  Classifying an outer λ instantiates
+            -- its body with a probe, and that body may classify an inner λ
+            -- whose environment still holds the outer probe.  Reusing one
+            -- name makes the inner λ look like the identity.
+            i <- atomicModifyIORef' probeNames (\n -> let n' = n + 1 in (n', n'))
+            let probe = Text.pack ("\0p" ++ show i)
+            -- Applying a captured function walks that function's value.
+            -- A fold builds a chain of such closures; classifying each one
+            -- by instantiating it is quadratic.  Full application still
+            -- reduces the chain.
+            let Closure x _ body _ = closure
+                cl | appliesCaptured x body = ClOther
+                   | otherwise              = computeClass probe closure
             writeIORef ref (Just cl)
             pure cl
 {-# NOINLINE classify #-}
 
-computeClass :: Eq a => Closure a -> Class a
-computeClass closure =
-    let probe    = "\0p"
-        bodyVal  = instantiate closure (VVar probe 0)
-        bodyExpr = quote (Bind EmptyNames probe) bodyVal
-    in  if not (mentionsVar probe bodyExpr)
-            then ClConst bodyVal
-            else if bodyExpr == Var (V probe 0)
-                then ClId
-                else if inertVar probe bodyExpr
-                    then ClCtx
-                    else ClOther
+-- | @f a@ where @f@ is a variable other than this λ's binder.  That variable
+-- is either captured or bound by an inner λ; either way, instantiating the
+-- body can walk a large value.
+appliesCaptured :: Text -> Expr s a -> Bool
+appliesCaptured binder = go
+  where
+    go (App (Var (V name _)) a) = name /= binder || go a
+    go (App f a)                = go f || go a
+    go (Annot e t)              = go e || go t
+    go (Note _ e)               = go e
+    go _                        = False
+
+probeNames :: IORef Int
+probeNames = unsafePerformIO (newIORef 0)
+{-# NOINLINE probeNames #-}
+
+computeClass :: Eq a => Text -> Closure a -> Class a
+computeClass probe closure =
+    let bodyVal = instantiate closure (VVar probe 0)
+    in  if returnsFunction bodyVal
+            -- Quoting a λ walks its body.  A fold accumulator is a chain of
+            -- those, so quoting every step is quadratic.  The result has to
+            -- stay a real function anyway.
+            then ClOther
+            else
+                let bodyExpr = quote (Bind EmptyNames probe) bodyVal
+                in  if not (mentionsVar probe bodyExpr)
+                        then ClConst bodyVal
+                        else if bodyExpr == Var (V probe 0)
+                            then ClId
+                            else if inertVar probe bodyExpr && suspendable bodyVal
+                                then ClCtx
+                                else ClOther
+
+returnsFunction :: Val a -> Bool
+returnsFunction = \case
+    VLam _ _   -> True
+    VHLam _ _  -> True
+    VPi _ _    -> True
+    VHPi _ _ _ -> True
+    _          -> False
+
+-- | WHNF forms that are safe to hide behind 'VIter'.
+suspendable :: Val a -> Bool
+suspendable = \case
+    VNaturalPlus _ _ -> True
+    VNaturalTimes _ _ -> True
+    VListAppend _ _ -> True
+    VTextAppend _ _ -> True
+    VApp _ _ -> True
+    _ -> False
 
 mentionsVar :: Text -> Expr s a -> Bool
 mentionsVar name = go
@@ -559,8 +613,17 @@ inertVar name = go
 expandIter :: Eq a => Int -> Val a -> Val a -> Val a
 expandIter 0 _ s = s
 expandIter n f@(VLam _ closure) s =
-    instantiate closure (expandIter (n - 1) f s)
+    -- The seed may itself be an iteration of a different frame (a fold of
+    -- several ClCtx steps).  Expand that before substituting, so one step
+    -- sees the reduced argument.  'conv' compares the expanded value; leaving
+    -- the inner 'VIter' in place splits text and list chunks away from the
+    -- fully reduced side.
+    instantiate closure (expandIter (n - 1) f (forceIter s))
 expandIter _ _ _ = error errorMsg
+
+forceIter :: Eq a => Val a -> Val a
+forceIter (VIter n f s) = expandIter n f s
+forceIter v = v
 
 vPrefer :: Eq a => Environment a -> Val a -> Val a -> Val a
 vPrefer env t u =
@@ -2156,26 +2219,236 @@ decimalDigits n
     | n < 10 = 1
     | otherwise = 1 + decimalDigits (n `div` 10)
 
+-- | Quote a value as an NFLB term.
+--
+-- A large single-hole iteration is quoted from one copy of the frame. Other
+-- values are quoted and then passed through Share and Factor. 'quote' itself
+-- stays in the expanding mode so closure classification can still read a body.
+quoteNFLB :: Eq a => Names -> Val a -> Expr t a
+quoteNFLB names val = unsafePerformIO $ do
+    ref <- newIORef False
+    let !expr = quoteMode (CompactIters ref) names val
+    large <- readIORef ref
+    pure (if large then NFLB.floatClosed expr else NFLB.shareFactor expr)
+{-# NOINLINE quoteNFLB #-}
+
+-- | Quote the compact normal form, then drop any tail that does not fit in
+--   @budget@ estimated bytes.
+--
+--   The estimate matches 'quoteBounded': a few bytes of syntax per node, plus
+--   the length of names and literals.  A compact term that fits is returned
+--   unchanged, and the 'Bool' is 'False'.  A term that does not fit is cut
+--   down to a prefix (the leading fields of a record, the leading elements of
+--   a list, the start of an application) and the 'Bool' is 'True'.  The cut
+--   is the text literal @"…"@.  Shared structure is not copied out to fill
+--   the budget: the trim walks the compact term, not the expanded one.
+quoteCapped :: Eq a => Int -> Names -> Val a -> (Expr Void a, Bool)
+quoteCapped budget env val = trimExpr budget (quoteNFLB env val)
+
+-- | Keep a prefix of @expr@ whose estimated rendering fits in @budget@ bytes.
+trimExpr :: Int -> Expr s a -> (Expr s a, Bool)
+trimExpr budget expr0
+    | budget <= 0 = (trimMarker, True)
+    | otherwise = State.evalState (go expr0) budget
+  where
+    trimMarker :: Expr s a
+    trimMarker = TextLit (Chunks [] "…")
+
+    syntacticBytes :: Int
+    syntacticBytes = 4
+
+    charge :: Int -> State.State Int Bool
+    charge cost = do
+        left <- State.get
+        if left <= 0 || cost > left
+            then return False
+            else do
+                State.put (left - cost)
+                return True
+
+    go :: Expr s a -> State.State Int (Expr s a, Bool)
+    go e = do
+        left <- State.get
+        let cost = estimate e
+        if left > 0 && cost <= left
+            then do
+                State.put (left - cost)
+                return (e, False)
+            else trim e
+
+    trim :: Expr s a -> State.State Int (Expr s a, Bool)
+    trim e = case Syntax.shallowDenote e of
+        RecordLit m -> trimFields RecordLit m
+        Record m -> trimFields Record m
+        Union m -> trimUnion m
+        ListLit t xs -> trimList t xs
+        App f a -> trimApp f a
+        Let b body -> trimLet b body
+        _ -> return (trimMarker, True)
+
+    trimFields k m = do
+        paid <- charge syntacticBytes
+        if not paid
+            then return (trimMarker, True)
+            else goFields [] (Map.toList m)
+      where
+        goFields acc [] =
+            return (k (Map.fromList (reverse acc)), False)
+        goFields acc ((name, field) : rest) = do
+            paid <- charge (Text.length name + 4)
+            if not paid
+                then return (k (Map.fromList (reverse acc)), True)
+                else do
+                    (v, cut) <- go (Syntax.recordFieldValue field)
+                    let acc' = (name, Syntax.makeRecordField v) : acc
+                    if cut
+                        then return (k (Map.fromList (reverse acc')), True)
+                        else goFields acc' rest
+
+    trimUnion m = do
+        paid <- charge syntacticBytes
+        if not paid
+            then return (trimMarker, True)
+            else goAlts [] (Map.toList m)
+      where
+        goAlts acc [] =
+            return (Union (Map.fromList (reverse acc)), False)
+        goAlts acc ((name, mv) : rest) = do
+            paid <- charge (Text.length name + 4)
+            if not paid
+                then return (Union (Map.fromList (reverse acc)), True)
+                else case mv of
+                    Nothing -> goAlts ((name, Nothing) : acc) rest
+                    Just v -> do
+                        (v', cut) <- go v
+                        let acc' = (name, Just v') : acc
+                        if cut
+                            then return (Union (Map.fromList (reverse acc')), True)
+                            else goAlts acc' rest
+
+    trimList t xs = do
+        paid <- charge syntacticBytes
+        if not paid
+            then return (trimMarker, True)
+            else do
+                (t', cutT) <- case t of
+                    Nothing -> return (Nothing, False)
+                    Just a -> do
+                        (a', c) <- go a
+                        return (Just a', c)
+                if cutT
+                    then return (ListLit t' Sequence.empty, True)
+                    else do
+                        (xs', cut) <- goSeq [] (toList xs)
+                        return (ListLit t' (Sequence.fromList (reverse xs')), cut)
+
+    goSeq acc [] = return (acc, False)
+    goSeq acc (x : xs) = do
+        (x', cut) <- go x
+        if cut
+            then return (x' : acc, True)
+            else goSeq (x' : acc) xs
+
+    trimApp f a = do
+        paid <- charge syntacticBytes
+        if not paid
+            then return (trimMarker, True)
+            else do
+                (f', cutF) <- go f
+                if cutF
+                    then return (f', True)
+                    else do
+                        (a', cutA) <- go a
+                        return (App f' a', cutA)
+
+    trimLet b body = do
+        paid <- charge (Text.length (Syntax.variable b) + syntacticBytes)
+        if not paid
+            then return (trimMarker, True)
+            else do
+                (rhs, cutR) <- go (Syntax.value b)
+                let binding = Syntax.makeBinding (Syntax.variable b) rhs
+                if cutR
+                    then return (Let binding trimMarker, True)
+                    else do
+                        annCut <- case Syntax.annotation b of
+                            Nothing -> return (binding, False)
+                            Just (_, ann) -> do
+                                (ann', c) <- go ann
+                                return
+                                    ( binding
+                                        { Syntax.annotation = Just (Nothing, ann')
+                                        }
+                                    , c
+                                    )
+                        let (binding', cutA) = annCut
+                        if cutA
+                            then return (Let binding' trimMarker, True)
+                            else do
+                                (body', cutB) <- go body
+                                return (Let binding' body', cutB)
+
+-- | Estimated rendered size, using the same charges as 'quoteBounded'.
+estimate :: Expr s a -> Int
+estimate e = case Syntax.shallowDenote e of
+    Var (V n _) -> syntacticBytes + Text.length n
+    NaturalLit n -> syntacticBytes + decimalDigits (fromIntegral n :: Integer)
+    IntegerLit n -> syntacticBytes + decimalDigits n
+    TextLit (Chunks xs t) ->
+        syntacticBytes + 2 + Text.length t
+            + sum [ Text.length txt + estimate bit | (txt, bit) <- xs ]
+    RecordLit m -> fields m
+    Record m -> fields m
+    Union m ->
+        syntacticBytes
+            + sum
+                [ Text.length k + 4 + maybe 0 estimate v
+                | (k, v) <- Map.toList m
+                ]
+    ListLit ma xs ->
+        syntacticBytes + maybe 0 estimate ma + sum (fmap estimate xs)
+    App f a -> syntacticBytes + estimate f + estimate a
+    Lam _ fb b ->
+        syntacticBytes
+            + Text.length (Syntax.functionBindingVariable fb)
+            + estimate (Syntax.functionBindingAnnotation fb)
+            + estimate b
+    Pi _ x a b -> syntacticBytes + Text.length x + estimate a + estimate b
+    Let b body ->
+        syntacticBytes
+            + Text.length (Syntax.variable b)
+            + estimate (Syntax.value b)
+            + maybe 0 (estimate . snd) (Syntax.annotation b)
+            + estimate body
+    _ ->
+        syntacticBytes + sum (map estimate (toListOf Syntax.subExpressions e))
+  where
+    syntacticBytes = 4
+
+    fields m =
+        syntacticBytes
+            + sum
+                [ Text.length k + 4 + estimate (Syntax.recordFieldValue v)
+                | (k, v) <- Map.toList m
+                ]
+
 -- | Normalize an expression in an environment of values. Any variable pointing out of
 --   the environment is treated as opaque free variable.
 nf :: Eq a => Environment a -> Expr s a -> Expr t a
-nf !env = Syntax.renote . quote (envNames env) . eval env . Syntax.denote
+nf !env = quoteNFLB (envNames env) . eval env . Syntax.denote
 
 normalize :: Eq a => Expr s a -> Expr t a
 normalize = nf Empty
 {-# INLINABLE normalize #-}
 
--- | Normal form with let-bindings.
---
--- Small terms are quoted and then passed through 'NFLB.shareFactor'. A
--- large single-hole iteration is quoted from one copy of the frame.
+-- | β-normal form with every @let@ substituted. The NFLB oracle expands this
+-- for catalog-sized terms. Production code uses 'normalize'.
+normalizeBeta :: Eq a => Expr s a -> Expr t a
+normalizeBeta = Syntax.renote . quote EmptyNames . eval Empty . Syntax.denote
+
+-- | Normal form with let-bindings. This is 'normalize'.
 normalizeNFLB :: Eq a => Expr s a -> Expr t a
-normalizeNFLB e = unsafePerformIO $ do
-    ref <- newIORef False
-    let expr = quoteMode (CompactIters ref) EmptyNames (eval Empty (Syntax.denote e))
-    large <- readIORef ref
-    pure (if large then NFLB.floatClosed expr else NFLB.shareFactor expr)
-{-# NOINLINE normalizeNFLB #-}
+normalizeNFLB = normalize
 
 -- | Reference Share/Factor expander. Test oracle for catalog-sized terms.
 nflbOracle :: Eq a => Expr s a -> Expr t a

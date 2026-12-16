@@ -212,29 +212,36 @@ insert = Pretty.renderStrict . Dhall.Pretty.layout . Dhall.Util.insert
 dhallToCsv
     :: Expr s Void
     -> Either CompileError (Seq NamedRecord)
-dhallToCsv e0 = listConvert $ Core.normalize e0
+dhallToCsv e0 = listConvert [] (Core.normalize e0)
   where
-    listConvert :: Expr Void Void -> Either CompileError (Seq NamedRecord)
-    listConvert (Core.ListLit _ a) = traverse recordConvert a
-    listConvert e = Left $ NotAList e
-    recordConvert :: Expr Void Void -> Either CompileError NamedRecord
-    recordConvert (Core.RecordLit a) = do
-        a' <- traverse (fieldConvert . Core.recordFieldValue) a
-        return $ Data.Csv.toNamedRecord $ Dhall.Map.toMap a'
-    recordConvert e = Left $ NotARecord e
-    fieldConvert :: Expr Void Void -> Either CompileError Data.Csv.Field
-    fieldConvert (Core.BoolLit True) = return $ toField ("true" :: Text)
-    fieldConvert (Core.BoolLit False) = return $ toField ("false" :: Text)
-    fieldConvert (Core.NaturalLit a) = return $ toField a
-    fieldConvert (Core.IntegerLit a) = return $ toField a
-    fieldConvert (Core.DoubleLit (DhallDouble a)) = return $ toField a
-    fieldConvert (Core.TextLit (Core.Chunks [] a)) = return $ toField a
-    fieldConvert (Core.App (Core.Field (Core.Union _) _) a) = fieldConvert a
-    fieldConvert (Core.Field (Core.Union _) (Core.FieldSelection _ k _)) = return $ toField k
-    fieldConvert (Core.Some e) = fieldConvert e
-    fieldConvert (Core.App Core.None _) = return $ toField ("" :: Text)
-    fieldConvert Core.None = Left BareNone
-    fieldConvert e = Left $ Unsupported e
+    listConvert env0 e0' =
+        case Core.exposeLets env0 e0' of
+            (env, Core.ListLit _ a) -> traverse (recordConvert env) a
+            (_, e) -> Left $ NotAList e
+    recordConvert env0 e0' =
+        case Core.exposeLets env0 e0' of
+            (env, Core.RecordLit a) -> do
+                a' <- traverse (fieldConvert env . Core.recordFieldValue) a
+                return $ Data.Csv.toNamedRecord $ Dhall.Map.toMap a'
+            (_, e) -> Left $ NotARecord e
+    fieldConvert env0 e0' =
+        case Core.exposeLets env0 e0' of
+            (_, Core.BoolLit True) -> return $ toField ("true" :: Text)
+            (_, Core.BoolLit False) -> return $ toField ("false" :: Text)
+            (_, Core.NaturalLit a) -> return $ toField a
+            (_, Core.IntegerLit a) -> return $ toField a
+            (_, Core.DoubleLit (DhallDouble a)) -> return $ toField a
+            (_, Core.TextLit (Core.Chunks [] a)) -> return $ toField a
+            (env, Core.App (Core.Field base _) a)
+                | Core.Union _ <- snd (Core.exposeLets env base) ->
+                    fieldConvert env a
+            (env, Core.Field base (Core.FieldSelection _ k _))
+                | Core.Union _ <- snd (Core.exposeLets env base) ->
+                    return $ toField k
+            (env, Core.Some e) -> fieldConvert env e
+            (_, Core.App Core.None _) -> return $ toField ("" :: Text)
+            (_, Core.None) -> Left BareNone
+            (_, e) -> Left $ Unsupported e
 
 {-| Convert a @Text@ with Dhall code to a list of @NamedRecord@s.
 -}
