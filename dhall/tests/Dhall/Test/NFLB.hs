@@ -23,6 +23,7 @@ tests =
         [ catalog
         , fastAgrees
         , boundedTower
+        , boundedMulti
         ]
 
 catalog :: TestTree
@@ -236,12 +237,46 @@ boundedTower = Tasty.HUnit.testCase "bounded tower stays compact" $ do
         lits = map (\i -> Text.pack (show ((i `mod` 17) + 4))) [1 .. width]
         body = "λ(y : Natural) → " <> frame lits "y"
         src = "let f = " <> body <> " in λ(x : Natural) → " <> spine depth
+    staysCompact "single hole" (width * 3 + depth + 200) src
+
+-- Depth 40 of a multi-hole frame. The expanded tree is exponential, so this
+-- compares against the compact source and not against the oracle.
+boundedMulti :: TestTree
+boundedMulti =
+    Tasty.testGroup "bounded multi-hole tower stays compact"
+        [ compactCase
+            "plus"
+            400
+            ("let f = λ(y : Natural) → y + y in λ(x : Natural) → " <> spine 40)
+        , compactCase
+            "list"
+            400
+            ( "let f = λ(y : List Natural) → y # y in λ(x : List Natural) → "
+                <> spine 40
+            )
+        ]
+
+compactCase :: Text -> Int -> Text -> TestTree
+compactCase name bound src =
+    Tasty.HUnit.testCase (Text.unpack name) (staysCompact name bound src)
+
+staysCompact :: Text -> Int -> Text -> IO ()
+staysCompact name bound src = do
     parsed <- parseExpr src
-    let out = Core.normalizeNFLB parsed
+    let out = Core.normalize parsed
         size = nodeCount out
+        again = Core.normalize out
     Tasty.HUnit.assertBool
-        ("output has " ++ show size ++ " nodes")
-        (size < width * 3 + depth + 200 && hasLet out)
+        (Text.unpack name ++ " has " ++ show size ++ " nodes")
+        (size < bound && hasLet out)
+    Tasty.HUnit.assertEqual
+        "idempotent"
+        (alphaText out)
+        (alphaText again)
+    -- Two large towers of this frame. Equality peels the iterator spine.
+    Tasty.HUnit.assertBool
+        "judgmentally equal"
+        (Core.judgmentallyEqual out parsed)
 
 multi :: Text -> Text -> Int -> Text
 multi dom step n =

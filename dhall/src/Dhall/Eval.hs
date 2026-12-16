@@ -349,8 +349,9 @@ data Val a
     | VEquivalent !(Val a) !(Val a)
     | VWith !(Val a) (NonEmpty WithComponent) !(Val a)
     -- | @f@ iterated @n@ times on a neutral seed. @n >= 1@. The function is
-    -- the same 'VLam' closure at every step. Quote expands this; NFLB quote
-    -- keeps a large iteration compact.
+    -- the same 'VLam' closure at every step. Quote expands this. NFLB quote
+    -- keeps the frame and a spine when the unshared ink test says the tower
+    -- is larger, including a frame with several holes.
     | VIter !Int !(Val a) !(Val a)
     | VEmbed a
 
@@ -513,8 +514,15 @@ classify closure@(Closure _ _ _ ref) = unsafePerformIO $ do
             -- by instantiating it is quadratic.  Full application still
             -- reduces the chain.
             let Closure x _ body _ = closure
-                cl | appliesCaptured x body = ClOther
-                   | otherwise              = computeClass probe closure
+                -- A large captured application is left as 'ClOther': classifying
+                -- every step of a fold walks the accumulator. A small body is
+                -- classified with a quote budget, so one iteration of a short
+                -- captured step still suspends instead of unrolling the spine.
+                cl | appliesCaptured x body && exprSize body > classifyBodyLimit =
+                       ClOther
+                   | appliesCaptured x body =
+                       computeClassBounded probe closure
+                   | otherwise = computeClass probe closure
             writeIORef ref (Just cl)
             pure cl
 {-# NOINLINE classify #-}
@@ -543,15 +551,44 @@ computeClass probe closure =
             -- those, so quoting every step is quadratic.  The result has to
             -- stay a real function anyway.
             then ClOther
-            else
-                let bodyExpr = quote (Bind EmptyNames probe) bodyVal
-                in  if not (mentionsVar probe bodyExpr)
-                        then ClConst bodyVal
-                        else if bodyExpr == Var (V probe 0)
-                            then ClId
-                            else if inertVar probe bodyExpr && suspendable bodyVal
-                                then ClCtx
-                                else ClOther
+            else classifyQuoted probe bodyVal (quote (Bind EmptyNames probe) bodyVal)
+
+-- | Like 'computeClass', but stop quoting once the body is clearly not a
+-- small context. A captured step whose unfolding does not fit stays 'ClOther'.
+computeClassBounded :: Eq a => Text -> Closure a -> Class a
+computeClassBounded probe closure =
+    let bodyVal = instantiate closure (VVar probe 0)
+        -- 'quoteBounded' refuses an iteration deeper than 4. A single-hole
+        -- iteration whose expansion still fits is unfolded so the step can
+        -- suspend; a multi-hole or wide one stays 'ClOther'.
+        valued = case bodyVal of
+            VIter n f@(VLam _ (Closure x _ fb _)) s
+                | n > 4
+                , countFree x 0 fb <= 1
+                , exprSize fb * n <= 8000
+                -> expandIter n f s
+            _ -> bodyVal
+    in  if returnsFunction valued
+            then ClOther
+            else case quoteBounded classifyQuoteBudget (Bind EmptyNames probe) valued of
+                (_, True) -> ClOther
+                (bodyExpr, False) -> classifyQuoted probe valued bodyExpr
+
+classifyQuoted :: Eq a => Text -> Val a -> Expr Void a -> Class a
+classifyQuoted probe bodyVal bodyExpr
+    | not (mentionsVar probe bodyExpr) = ClConst bodyVal
+    | bodyExpr == Var (V probe 0) = ClId
+    | inertVar probe bodyExpr && suspendable bodyVal = ClCtx
+    | otherwise = ClOther
+
+-- | Syntax size below which a captured application is still classified.
+classifyBodyLimit :: Int
+classifyBodyLimit = 400
+
+-- | Byte budget for that classification. Wider than one compact frame, short
+-- of an unrolled tower.
+classifyQuoteBudget :: Int
+classifyQuoteBudget = 200000
 
 returnsFunction :: Val a -> Bool
 returnsFunction = \case
@@ -569,6 +606,9 @@ suspendable = \case
     VListAppend _ _ -> True
     VTextAppend _ _ -> True
     VApp _ _ -> True
+    -- One step may itself be an iteration of a captured context. The expanded
+    -- quote is what 'inertVar' checks; this only allows that step to suspend.
+    VIter _ _ _ -> True
     _ -> False
 
 mentionsVar :: Text -> Expr s a -> Bool
@@ -609,6 +649,14 @@ inertVar name = go
     go e
         | mentionsVar name e = False
         | otherwise          = True
+
+-- | An application spine of the same closure as @f@, @n@ deep. Comparing a
+-- 'VIter' with that spine does not substitute the frame.
+peelSpine :: Int -> Val a -> Val a -> Maybe (Val a)
+peelSpine n _ t | n <= 0 = Just t
+peelSpine n f@(VLam _ closure) (VApp g a)
+    | sameLam g closure = peelSpine (n - 1) f a
+peelSpine _ _ _ = Nothing
 
 expandIter :: Eq a => Int -> Val a -> Val a -> Val a
 expandIter 0 _ s = s
@@ -1411,12 +1459,20 @@ timezoneShow = Text.pack . Time.formatTime Time.defaultTimeLocale "%Ez"
 conv :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
 conv !env t0 t0' =
     case (t0, t0') of
-        (VIter n f s, VIter n' f' s') ->
-            n == n' && conv env f f' && conv env s s'
+        (VIter n f s, VIter n' f' s')
+            | n == n' && conv env f f' && conv env s s' -> True
+            -- Different frames can still be the same iteration. Expand;
+            -- a matching spine was already handled by the single-sided case.
+            | otherwise ->
+                conv env (expandIter n f s) (expandIter n' f' s')
         (VIter n f s, t') ->
-            conv env (expandIter n f s) t'
+            case peelSpine n f t' of
+                Just s' -> conv env s s'
+                Nothing -> conv env (expandIter n f s) t'
         (t, VIter n f s) ->
-            conv env t (expandIter n f s)
+            case peelSpine n f t of
+                Just s' -> conv env s' s
+                Nothing -> conv env t (expandIter n f s)
         (VConst k, VConst k') ->
             k == k'
         (VVar x i, VVar x' i') ->
@@ -1646,7 +1702,7 @@ countNames x = go 0
 -- | How 'quoteMode' treats an iteration discovered while evaluating.
 data QuoteMode
     = ExpandIters
-    | CompactIters !(IORef Bool)
+    | CompactIters
 
 -- | Quote a value into beta-normal form.
 --
@@ -2221,15 +2277,17 @@ decimalDigits n
 
 -- | Quote a value as an NFLB term.
 --
--- A large single-hole iteration is quoted from one copy of the frame. Other
--- values are quoted and then passed through Share and Factor. 'quote' itself
--- stays in the expanding mode so closure classification can still read a body.
+-- An iteration whose unshared expansion exceeds the compact threshold stays
+-- one frame plus a spine, including several holes. A smaller iteration is
+-- expanded so Share sees the real term. The result then goes through Share
+-- and Factor, the same pipeline as the oracle. 'quote' itself stays in the
+-- expanding mode so closure classification can still read a body.
 quoteNFLB :: Eq a => Names -> Val a -> Expr t a
-quoteNFLB names val = unsafePerformIO $ do
-    ref <- newIORef False
-    let !expr = quoteMode (CompactIters ref) names val
-    large <- readIORef ref
-    pure (if large then NFLB.floatClosed expr else NFLB.shareFactor expr)
+quoteNFLB names val =
+    -- Share places the lets it creates. A compact iteration is already one
+    -- frame, so its closed lets sit where the iterator was; lift those out
+    -- to the binder that captures them.
+    NFLB.floatClosed (NFLB.shareFactor (quoteMode CompactIters names val))
 {-# NOINLINE quoteNFLB #-}
 
 -- | Quote the compact normal form, then drop any tail that does not fit in
@@ -2464,20 +2522,44 @@ nflbFloat = NFLB.floatClosed
 
 quoteIter :: Eq a => QuoteMode -> Names -> Int -> Val a -> Val a -> Expr Void a
 quoteIter mode env n f s
-    | CompactIters ref <- mode
+    | CompactIters <- mode
     , n >= 2
-    , VLam ty closure@(Closure x _ body _) <- f
-    , n * exprSize body > compactIterThreshold
-    , countFree x 0 body == 1 =
-        unsafePerformIO (writeIORef ref True)
-            `seq` NFLB.fastIter
-                n
-                (quoteMode mode env (VLam ty closure))
-                (quoteMode mode env s)
+    , VLam _ (Closure x _ body _) <- f
+    , let holes = countFree x 0 body
+    , holes >= 1
+    , let qlam = quoteMode mode env f
+          qseed = quoteMode mode env s
+          -- The stored body only names lets that quoting unfolds. Weigh
+          -- that quoted frame, or a small-looking closure expands into
+          -- the tower Share would then have to search.
+          frameSize = max (exprSize body) (exprSize qlam)
+    , expandedBound holes frameSize n > threshold
+        || fromIntegral (exprSize qseed) > threshold
+    , Just e <- NFLB.fastIterCompact n qlam qseed
+    = e
     | otherwise = quoteMode mode env (expandIter n f s)
+  where
+    threshold = fromIntegral compactIterThreshold :: Integer
 
--- | Product of iteration depth and frame size above which NFLB quote does
--- not allocate the expanded tower.
+-- | Unshared ink of a multi-hole tower, capped once it passes the threshold.
+--
+-- One hole is linear in the frame, so a small tower still expands and Share
+-- sees the real term. Several holes grow as @holes ^ n@; past the threshold
+-- the factored let is emitted and the substituted tower is not built.
+expandedBound :: Int -> Int -> Int -> Integer
+expandedBound holes frameSize n =
+    let h = fromIntegral (max 1 holes) :: Integer
+        f = fromIntegral (max 1 frameSize) :: Integer
+        limit = fromIntegral compactIterThreshold :: Integer
+        go 0 acc = acc
+        go k acc
+            | acc > limit = acc
+            | otherwise = go (k - 1) (f - h + h * acc)
+    in  go n 1
+
+-- | Unshared expansion ink above which a multi-hole iteration is kept as a
+--   frame and a spine. Smaller towers are expanded so Share can match the
+--   oracle, including identical filled frames.
 compactIterThreshold :: Int
 compactIterThreshold = 8000
 

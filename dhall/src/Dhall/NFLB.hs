@@ -4,12 +4,16 @@
 
 -- | Normal form with let-bindings.
 --
--- 'shareFactor' is the reference expander: it runs Share and Factor on a
--- β-normal expression. Production quoting of a large iteration does not call
--- it. 'fastIter' decides a single-hole tower from one copy of the frame.
+-- 'shareFactor' is Share then Factor, used both as the oracle and as the last
+-- step of production quoting. 'fastIterCompact' turns one copy of a frame
+-- into a let when the unshared ink test says the tower is larger, and does
+-- not build that tower. 'fastIter' is the single-hole case of that decision;
+-- a multi-hole tower that fails the test is built so Share can see identical
+-- filled frames.
 module Dhall.NFLB
     ( shareFactor
     , fastIter
+    , fastIterCompact
     , floatClosed
     ) where
 
@@ -45,7 +49,8 @@ shareFactor e =
 --
 -- @lam@ is a λ whose bound variable occurs once. Closed pieces of the frame
 -- are shared with multiplicity @n@. The tower is built only when factoring
--- does not strictly shrink it.
+-- does not strictly shrink it, and always when the frame has several holes:
+-- identical filled frames can share for less than the factored let.
 fastIter :: Eq a => Int -> Expr s a -> Expr s a -> Expr t a
 fastIter n lam0 seed0 =
     let (lamU, seedU) = uniquifyTwo (denote lam0) (denote seed0)
@@ -78,14 +83,54 @@ fastIter n lam0 seed0 =
             spine = apps (var fName) depth seedE
             factored = normInk (Let (makeBinding fName lam) spine)
             nested = nest y frame seedE depth
-            -- One hole: filled frames are not identical, so the recurrence is the
-            -- shared expansion. Several holes: identical filled frames can share
-            -- for less than the factored let, and only Share of the expansion
-            -- sees that.
+            -- One hole: filled frames are not identical, so the recurrence is
+            -- the shared expansion. Several holes: identical filled frames can
+            -- share for less than the factored let, and only Share of the
+            -- expansion sees that.
             factoredTerm = wrapLets lets (Let (makeBinding fName lam) spine)
         in  if holes == 1 && expanded > factored
                 then renote factoredTerm
                 else shareFactor (wrapLets lets nested)
+
+-- | Factored let for an iteration, or 'Nothing' when the ink test fails.
+--
+-- The expanded tower is never built. Closed pieces of the frame are shared
+-- with multiplicity @n@. Callers that need Share of a multi-hole expansion
+-- use 'fastIter' instead: identical filled frames can be smaller than this
+-- let.
+fastIterCompact :: Eq a => Int -> Expr s a -> Expr s a -> Maybe (Expr t a)
+fastIterCompact n lam0 seed0
+    | n < 2 = Nothing
+    | otherwise =
+        let (lamU, seedU) = uniquifyTwo (denote lam0) (denote seed0)
+        in  case lamU of
+                Lam cs fb body
+                    | countOcc (functionBindingVariable fb) body >= 1 ->
+                        compactSingle
+                            n
+                            cs
+                            (functionBindingVariable fb)
+                            (functionBindingAnnotation fb)
+                            body
+                            seedU
+                _ -> Nothing
+  where
+    compactSingle depth cs y ty body seed =
+        let shared = denote (shareUnique (Just (y, depth)) body)
+            (lets, frame) = peelLets shared
+            holes = fromIntegral (countOcc y frame) :: Integer
+            frameR = normInk frame
+            seedE = shareFactor seed
+            seedI = normInk seedE
+            expanded = iterInk holes frameR seedI depth
+            fName = "_step"
+            lam = Lam cs (makeFunctionBinding y ty) frame
+            spine = apps (var fName) depth seedE
+            factored = normInk (Let (makeBinding fName lam) spine)
+            term = wrapLets lets (Let (makeBinding fName lam) spine)
+        in  if holes >= 1 && expanded > factored
+                then Just (renote term)
+                else Nothing
 
 -- | Pull a @let@ out of a λ or ∀ when the right-hand side does not mention
 -- that binder. Repeated until every such binding sits at its scope.
@@ -681,20 +726,31 @@ data Pend a = Pend
     , pBind :: !(Binding Int a)
     }
 
+-- | Fresh names, and the lets introduced under each binder. The innermost
+-- frame is first. 'Nothing' is the root: a let there does not pin a new
+-- binding inside a λ.
+data Fact = Fact
+    { fFresh  :: !Int
+    , fFrames :: ![(Maybe Text, [Text])]
+    }
+
 factorTop :: Eq a => Expr Int a -> Expr Int a
 factorTop e =
-    let (e1, pend) = State.evalState (factor [] [] e) (0 :: Int)
+    let (e1, pend) =
+            State.evalState (factor [] [] e) (Fact 0 [(Nothing, [])])
         (e2, rest) = install RootScope pend e1
     in  if null rest then e2 else internalError "let escaped its scope"
 
 -- | 'env' is the λ/Π binders. 'tys' is let-bound names, used only by 'synth'.
---   Scope looks at 'env' alone: a let name is not a binder that can host a let.
+--   A let is not a binder. A new binding that mentions one stays inside the
+--   λ that introduced that let, and still floats out past a λ when every
+--   let it mentions is already outside.
 factor
     :: Eq a
     => [(Text, Expr Int a)]
     -> [(Text, Expr Int a)]
     -> Expr Int a
-    -> State.State Int (Expr Int a, [(Scope, Pend a)])
+    -> State.State Fact (Expr Int a, [(Scope, Pend a)])
 factor env tys (Note n e) = factorAt n env tys e
 factor env tys e          = factorAt 0 env tys e
 
@@ -704,19 +760,23 @@ factorAt
     -> [(Text, Expr Int a)]
     -> [(Text, Expr Int a)]
     -> Expr Int a
-    -> State.State Int (Expr Int a, [(Scope, Pend a)])
+    -> State.State Fact (Expr Int a, [(Scope, Pend a)])
 factorAt pos env tys e0 = case e0 of
     Note n e -> factorAt n env tys e
     Let {} -> factorLets pos env tys e0
     Lam cs fb body -> do
         (a, pa) <- factor env tys (functionBindingAnnotation fb)
         let x = functionBindingVariable fb
+        pushFrame (Just x)
         (b, pb) <- factor ((x, a) : env) tys body
+        popFrame
         let (b', rest) = install (InBinder x) pb b
         pure (Lam cs fb { functionBindingAnnotation = a } b', pa ++ rest)
     Pi cs x a b -> do
         (a', pa) <- factor env tys a
+        pushFrame (Just x)
         (b', pb) <- factor ((x, a') : env) tys b
+        popFrame
         let (b'', rest) = install (InBinder x) pb b'
         pure (Pi cs x a' b'', pa ++ rest)
     e -> do
@@ -731,19 +791,24 @@ factorLets
     -> [(Text, Expr Int a)]
     -> [(Text, Expr Int a)]
     -> Expr Int a
-    -> State.State Int (Expr Int a, [(Scope, Pend a)])
+    -> State.State Fact (Expr Int a, [(Scope, Pend a)])
 factorLets pos env tys e = do
+    saved <- currentLets
     let (lets, core) = peelLets e
         openNs = openLets env lets
         (opens, closeds) = partition (\b -> variable b `elem` openNs) lets
         view = eliminate opens core
-    if null opens
-        then walk tys lets core
-        else do
-            m <- tryCommit (notePos view pos) env tys (dropOuter view)
-            case m of
-                Just (spine, pend) -> pure (rewrap closeds spine, pend)
-                Nothing            -> walk tys lets core
+    result <-
+        if null opens
+            then walk tys lets core
+            else do
+                mapM_ (noteLet . variable) closeds
+                m <- tryCommit (notePos view pos) env tys (dropOuter view)
+                case m of
+                    Just (spine, pend) -> pure (rewrap closeds spine, pend)
+                    Nothing            -> walk tys lets core
+    restoreLets saved
+    pure result
   where
     walk tys' [] core = factor env tys' core
     walk tys' (b : bs) core = do
@@ -751,6 +816,7 @@ factorLets pos env tys e = do
         let tys'' = case synth (tys' ++ env) (value b) of
                 Just t  -> (variable b, dropNotes t) : tys'
                 Nothing -> tys'
+        noteLet (variable b)
         (rest, pr) <- walk tys'' bs core
         pure (Let b { value = v } rest, pv ++ pr)
 
@@ -762,7 +828,7 @@ factorKids
     => [(Text, Expr Int a)]
     -> [(Text, Expr Int a)]
     -> Expr Int a
-    -> State.State Int (Expr Int a, [(Scope, Pend a)])
+    -> State.State Fact (Expr Int a, [(Scope, Pend a)])
 factorKids env tys e = do
     stepped <- mapM (factor env tys) (kids e)
     let ks = map fst stepped
@@ -775,7 +841,7 @@ tryCommit
     -> [(Text, Expr Int a)]
     -> [(Text, Expr Int a)]
     -> Expr Int a
-    -> State.State Int (Maybe (Expr Int a, [(Scope, Pend a)]))
+    -> State.State Fact (Maybe (Expr Int a, [(Scope, Pend a)]))
 tryCommit pos env tys e
     | isSkeleton e = pure Nothing
     | otherwise = case bestDec e of
@@ -792,8 +858,8 @@ tryCommit pos env tys e
                 let lam = Lam mempty (makeFunctionBinding y ty') b1
                     spine = apps (var f) (dN dec) s1
                     built = Let (makeBinding f lam) spine
-                    sc = scopeOf env lam
-                    pend = Pend pos (makeBinding f lam)
+                sc <- scopeOf env lam
+                let pend = Pend pos (makeBinding f lam)
                 pure $
                     if normInk built < normInk e
                         then Just (spine, (sc, pend) : ps ++ pb)
@@ -827,17 +893,55 @@ isSkeleton = \case
     BytesLit _    -> True
     _             -> False
 
-freshName :: Text -> State.State Int Text
+freshName :: Text -> State.State Fact Text
 freshName p = do
-    n <- State.get
-    State.put (n + 1)
-    pure (p <> Text.pack (show n))
+    st <- State.get
+    State.put st { fFresh = fFresh st + 1 }
+    pure (p <> Text.pack (show (fFresh st)))
 
-scopeOf :: [(Text, Expr Int a)] -> Expr Int a -> Scope
-scopeOf env lam =
-    case [ n | (n, _) <- env, mentions n lam ] of
+pushFrame :: Maybe Text -> State.State Fact ()
+pushFrame b = State.modify' $ \st -> st { fFrames = (b, []) : fFrames st }
+
+popFrame :: State.State Fact ()
+popFrame = State.modify' $ \st -> st { fFrames = drop 1 (fFrames st) }
+
+noteLet :: Text -> State.State Fact ()
+noteLet n = State.modify' $ \st ->
+    case fFrames st of
+        (b, ns) : rest -> st { fFrames = (b, n : ns) : rest }
+        []             -> st
+
+currentLets :: State.State Fact [Text]
+currentLets = do
+    st <- State.get
+    pure $ case fFrames st of
+        (_, ns) : _ -> ns
+        []          -> []
+
+restoreLets :: [Text] -> State.State Fact ()
+restoreLets ns = State.modify' $ \st ->
+    case fFrames st of
+        (b, _) : rest -> st { fFrames = (b, ns) : rest }
+        []            -> st
+
+-- | Innermost λ/Π binder the term mentions, otherwise the innermost λ that
+-- introduced a let the term still names. Lets introduced at the root do not
+-- pin the binding.
+scopeOf :: [(Text, Expr Int a)] -> Expr Int a -> State.State Fact Scope
+scopeOf env lam = do
+    frames <- fFrames <$> State.get
+    pure $ case [ n | (n, _) <- env, mentions n lam ] of
         n : _ -> InBinder n
-        []    -> RootScope
+        [] ->
+            let mentioned = freeNames lam
+                host =
+                    [ b
+                    | (b, ns) <- frames
+                    , any (`Set.member` mentioned) ns
+                    ]
+            in  case host of
+                    Just n : _ -> InBinder n
+                    _          -> RootScope
 
 install
     :: Scope
