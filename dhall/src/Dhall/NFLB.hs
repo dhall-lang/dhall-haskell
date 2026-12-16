@@ -48,8 +48,7 @@ shareFactor e =
 -- does not strictly shrink it.
 fastIter :: Eq a => Int -> Expr s a -> Expr s a -> Expr t a
 fastIter n lam0 seed0 =
-    let lamU = uniquify (denote lam0)
-        seedU = uniquify (denote seed0)
+    let (lamU, seedU) = uniquifyTwo (denote lam0) (denote seed0)
     in  case lamU of
             Lam cs fb body
                 | n >= 2 && countOcc (functionBindingVariable fb) body == 1 ->
@@ -134,7 +133,8 @@ baseCost = \case
     IntegerLit n           -> inkNat n
     BytesLit b             -> 1 + fromIntegral (ByteString.length b)
     TextLit ch             -> textInk ch
-    DoubleLit d            -> 1 + max 1 (fromIntegral (length (show d)))
+    -- Constant, not 'show': every duplicated Double is kept, one copy is not.
+    DoubleLit _            -> 4
     _                      -> 1
 
 normInk :: Expr s a -> Integer
@@ -165,7 +165,26 @@ replaceKids e ks =
 -- Names --------------------------------------------------------------------
 
 uniquify :: Expr s a -> Expr Void a
-uniquify e = State.evalState (go [] (denote e)) (0 :: Int)
+uniquify e = State.evalState (rename (freeNames e) [] (denote e)) (0 :: Int)
+
+-- | Rename binders in both expressions from one supply.
+--
+-- Fresh names skip names free in either input, so substituting one into the
+-- other cannot capture.
+uniquifyTwo :: Expr s a -> Expr t a -> (Expr Void a, Expr Void a)
+uniquifyTwo e1 e2 =
+    State.evalState
+        ((,) <$> rename banned [] (denote e1) <*> rename banned [] (denote e2))
+        (0 :: Int)
+  where
+    banned = Set.union (freeNames e1) (freeNames e2)
+
+rename
+    :: Set.Set Text
+    -> [(Text, Text)]
+    -> Expr Void a
+    -> State.State Int (Expr Void a)
+rename banned = go
   where
     go env (Lam cs fb b) = do
         dom <- go env (functionBindingAnnotation fb)
@@ -196,7 +215,8 @@ uniquify e = State.evalState (go [] (denote e)) (0 :: Int)
     fresh = do
         n <- State.get
         State.put (n + 1)
-        pure ("_b" <> Text.pack (show n))
+        let name = "_b" <> Text.pack (show n)
+        if Set.member name banned then fresh else pure name
 
     resolve _ _ [] = Nothing
     resolve x i ((n, u) : rest)
@@ -209,12 +229,15 @@ data K
     = KVar !Int
     | KFree !Text !Int
     | KBound !Int
+    -- | de Bruijn level in a λ/∀ hash key. Level 0 is the binder being
+    --   keyed; it is not reused for an outer binder seen under an inner λ.
+    | KLevel !Int
     | KLam !Int !Int
     | KPi !Int !Int
     | KNode !Text ![Int]
     deriving (Eq, Ord, Show)
 
-data Kind = Kv !Int | Kf | Kb !Int | Kl !Int | Kp !Int | Ko !Text
+data Kind = Kv !Int | Kf | Kb !Int | Ky !Int | Kl !Int | Kp !Int | Ko !Text
 
 data N a = N
     { nKey  :: K
@@ -225,7 +248,9 @@ data N a = N
     --   has to follow this set instead of walking every sibling.
     , nAbs  :: IntSet.IntSet
     , nPos  :: !Int
-    , nExpr :: Expr Void a
+    -- | 'Nothing' on a node that exists only as a hash key. 'emit' must not
+    --   print one.
+    , nExpr :: Maybe (Expr Void a)
     , nKind :: Kind
     }
 
@@ -237,14 +262,23 @@ data S a = S
     , sNodes :: !(IntMap.IntMap (N a))
     , sClose :: !(Map.Map (Int, Int) Int)
     , sBound :: !(Map.Map Int Int)
-    , sCanon :: !(Maybe Int)
-    , sCanonMap :: !(Map.Map (Int, Int) Int)
+    -- | @(binder, depth, node)@ to the canonized node.
+    , sCanonMap :: !(Map.Map (Int, Int, Int) Int)
     }
 
 type M a = State.State (S a)
 
 emptyS :: S a
-emptyS = S 0 1 0 Map.empty IntMap.empty Map.empty Map.empty Nothing Map.empty
+emptyS = S
+    { sNext = 0
+    , sBid = 1
+    , sPos = 0
+    , sMap = Map.empty
+    , sNodes = IntMap.empty
+    , sClose = Map.empty
+    , sBound = Map.empty
+    , sCanonMap = Map.empty
+    }
 
 shareExpr :: Maybe (Text, Int) -> Expr Void a -> Expr Void a
 shareExpr scale e0 = shareUnique scale (uniquify e0)
@@ -258,7 +292,7 @@ shareUnique scale u =
             Just (hole, n) ->
                 IntMap.mapWithKey
                     (\i m ->
-                        if mentions hole (nExpr (sNodes st IntMap.! i))
+                        if maybe False (mentions hole) (nExpr (sNodes st IntMap.! i))
                             then m
                             else m * fromIntegral n)
                     mult
@@ -270,9 +304,9 @@ intern :: [(Text, Int)] -> Expr Void a -> M a Int
 intern env = \case
     Var (V x i) -> case lookup x env of
         Just bid ->
-            alloc (KVar bid) [] (IntSet.singleton bid) (Var (V x 0)) (Kv bid)
+            alloc (KVar bid) [] (IntSet.singleton bid) (Just (Var (V x 0))) (Kv bid)
         Nothing ->
-            alloc (KFree x i) [] IntSet.empty (Var (V x i)) Kf
+            alloc (KFree x i) [] IntSet.empty (Just (Var (V x i))) Kf
     Lam cs fb body -> do
         let x = functionBindingVariable fb
         domId <- intern env (functionBindingAnnotation fb)
@@ -284,7 +318,7 @@ intern env = \case
         fbody <- freeOf bodyId
         let expr = Lam cs fb body
             free = IntSet.union fd (IntSet.delete bid fbody)
-        alloc (KLam domId canon) [domId, bodyId] free expr (Kl bid)
+        alloc (KLam domId canon) [domId, bodyId] free (Just expr) (Kl bid)
     Pi cs x a b -> do
         domId <- intern env a
         bid <- freshBid
@@ -295,14 +329,14 @@ intern env = \case
         fbody <- freeOf bodyId
         let expr = Pi cs x a b
             free = IntSet.union fd (IntSet.delete bid fbody)
-        alloc (KPi domId canon) [domId, bodyId] free expr (Kp bid)
+        alloc (KPi domId canon) [domId, bodyId] free (Just expr) (Kp bid)
     e -> do
         let ks = kids e
         ids <- mapM (intern env) ks
         frees <- mapM freeOf ids
         let tag = tagOf e
             free = IntSet.unions frees
-        alloc (KNode tag ids) ids free e (Ko tag)
+        alloc (KNode tag ids) ids free (Just e) (Ko tag)
 
 freshBid :: M a Int
 freshBid = do
@@ -310,7 +344,7 @@ freshBid = do
     State.put st { sBid = sBid st + 1 }
     pure (sBid st)
 
-alloc :: K -> [Int] -> IntSet.IntSet -> Expr Void a -> Kind -> M a Int
+alloc :: K -> [Int] -> IntSet.IntSet -> Maybe (Expr Void a) -> Kind -> M a Int
 alloc key ks free expr kind = do
     st <- State.get
     case Map.lookup key (sMap st) of
@@ -333,6 +367,7 @@ absOf nodes kind ks = case kind of
     Kv b -> IntSet.singleton b
     Kb b -> IntSet.singleton b
     Kf   -> IntSet.empty
+    Ky _ -> IntSet.empty
     _    -> IntSet.unions (map (\k -> nAbs (nodes IntMap.! k)) ks)
 
 freeOf :: Int -> M a IntSet.IntSet
@@ -361,7 +396,7 @@ close bid i = do
                         ks' <- mapM (close bid) (nKids n)
                         frees <- mapM freeOf ks'
                         let free = IntSet.delete bid (IntSet.unions frees)
-                        j <- alloc (KNode tag ks') ks' free (Const Type) (Ko tag)
+                        j <- alloc (KNode tag ks') ks' free Nothing (Ko tag)
                         memo (bid, i) j
                         pure j
                     _ -> memo (bid, i) i >> pure i
@@ -382,7 +417,7 @@ closeBind bid i own [dom, body] key kind = do
     fd <- freeOf dom'
     fb <- freeOf bodyC
     let free = IntSet.delete bid (IntSet.delete own (IntSet.union fd fb))
-    j <- alloc (key dom' bodyC) [dom', body'] free (Const Type) (kind own)
+    j <- alloc (key dom' bodyC) [dom', body'] free Nothing (kind own)
     memo (bid, i) j
     pure j
 closeBind bid i _ _ _ _ = memo (bid, i) i >> pure i
@@ -393,80 +428,79 @@ boundNode bid = do
     case Map.lookup bid (sBound st) of
         Just i -> pure i
         Nothing -> do
-            i <- alloc (KBound bid) [] IntSet.empty (Var (V "_" 0)) (Kb bid)
+            i <- alloc (KBound bid) [] IntSet.empty (Just (Var (V "_" 0))) (Kb bid)
             st' <- State.get
             State.put st' { sBound = Map.insert bid i (sBound st') }
             pure i
 
--- | Rewrite a closed body so this binder is the canonical bound variable.
---   Other binders keep their own ids, so abstracting @a@ and @list@ does not
---   make @a → list → list@ equal @list → a → list@. The canonical token is
---   what makes two α-equal λs share one node.
+-- | Hash key for a λ or ∀ body.
+--
+-- @bid@ becomes 'KLevel' 0 in this body. Under each inner λ or ∀ the level
+-- increases, and an inner binder already stored as its own 'KLevel' is left
+-- in place. @a → list → list@ therefore does not share a key with
+-- @list → a → list@, while two α-equal λs do.
 canonize :: Int -> Int -> M a Int
-canonize bid i = do
+canonize bid i = canonWalk bid 0 i
+
+canonWalk :: Int -> Int -> Int -> M a Int
+canonWalk bid depth i = do
     st <- State.get
-    case Map.lookup (bid, i) (sCanonMap st) of
+    case Map.lookup (bid, depth, i) (sCanonMap st) of
         Just j -> pure j
         Nothing -> do
             let n = sNodes st IntMap.! i
             j <-
                 if not (IntSet.member bid (nAbs n))
                     then pure i
-                    else case nKey n of
-                        KVar b
-                            | b == bid -> canonNode
+                    else case (nKind n, nKey n) of
+                        (_, KVar b)
+                            | b == bid -> levelNode depth
                             | otherwise -> pure i
-                        KBound b
-                            | b == bid -> canonNode
-                            | otherwise -> boundNode b
-                        KFree _ _ -> pure i
-                        KPi d c -> rebuild (KPi d c) n
-                        KLam d c -> rebuild (KLam d c) n
-                        KNode tag ks -> rebuild (KNode tag ks) n
+                        (_, KBound b)
+                            | b == bid -> levelNode depth
+                            | otherwise -> pure i
+                        (_, KLevel _) -> pure i
+                        (_, KFree _ _) -> pure i
+                        (Kl own, KLam d c) -> rebuildBinder depth own d c KLam Kl n
+                        (Kp own, KPi d c) -> rebuildBinder depth own d c KPi Kp n
+                        (_, KNode tag ks) -> rebuildNode depth tag ks n
+                        _ -> pure i
             st' <- State.get
-            State.put st' { sCanonMap = Map.insert (bid, i) j (sCanonMap st') }
+            State.put st'
+                { sCanonMap = Map.insert (bid, depth, i) j (sCanonMap st') }
             pure j
   where
-    rebuild key0 n = do
-        let ids = keyIds key0
-        ids' <- mapM (canonize bid) ids
-        if ids' == ids
+    -- The body of this inner binder is one level further from @bid@.
+    -- Canonize that binder's own variable first so a merely-closed body
+    -- (KBound) becomes the same 'KLevel' 0 an interned λ would have stored.
+    rebuildBinder lvl own d c mkKey mkKind n = do
+        d' <- canonWalk bid lvl d
+        cOwn <- canonize own c
+        c' <- canonWalk bid (lvl + 1) cOwn
+        if d' == d && cOwn == c && c' == c
             then pure i
-            else do
-                let key' = replaceIds key0 ids'
-                    kids' = map (substId ids ids') (nKids n)
-                    free' = IntSet.delete bid (nFree n)
-                alloc key' kids' free' (Const Type) (nKind n)
+            else
+                alloc
+                    (mkKey d' c')
+                    [d', c']
+                    (IntSet.delete bid (IntSet.delete own (nFree n)))
+                    Nothing
+                    (mkKind own)
 
-    substId olds news x =
-        case lookup x (zip olds news) of
-            Just y -> y
-            Nothing -> x
+    rebuildNode lvl tag ks n = do
+        ks' <- mapM (canonWalk bid lvl) ks
+        if ks' == ks
+            then pure i
+            else
+                alloc
+                    (KNode tag ks')
+                    ks'
+                    (IntSet.delete bid (nFree n))
+                    Nothing
+                    (Ko tag)
 
-keyIds :: K -> [Int]
-keyIds = \case
-    KPi d c -> [d, c]
-    KLam d c -> [d, c]
-    KNode _ ks -> ks
-    _ -> []
-
-replaceIds :: K -> [Int] -> K
-replaceIds key ids = case (key, ids) of
-    (KPi _ _, [d, c]) -> KPi d c
-    (KLam _ _, [d, c]) -> KLam d c
-    (KNode tag _, ks) -> KNode tag ks
-    _ -> key
-
-canonNode :: M a Int
-canonNode = do
-    st <- State.get
-    case sCanon st of
-        Just i -> pure i
-        Nothing -> do
-            i <- alloc (KBound 0) [] IntSet.empty (Var (V "_" 0)) (Kb 0)
-            st' <- State.get
-            State.put st' { sCanon = Just i }
-            pure i
+levelNode :: Int -> M a Int
+levelNode depth = alloc (KLevel depth) [] IntSet.empty Nothing (Ky depth)
 
 memo :: (Int, Int) -> Int -> M a ()
 memo k v = State.modify' (\st -> st { sClose = Map.insert k v (sClose st) })
@@ -506,12 +540,14 @@ analyze root mult nodes = foldl' step (IntMap.empty, IntMap.empty) (IntMap.keys 
 
     rendered n rend keep =
         let ks = nKids n
-            b  = baseCost (nExpr n)
+            b  = nodeBase n
             contrib j =
                 if IntMap.findWithDefault False j keep
                     then 1
-                    else IntMap.findWithDefault (baseCost (nExpr (nodes IntMap.! j))) j rend
+                    else IntMap.findWithDefault (nodeBase (nodes IntMap.! j)) j rend
         in  if null ks then b else b + sum (map contrib ks)
+
+    nodeBase n = maybe 1 baseCost (nExpr n)
 
 orderedBlocks
     :: IntMap.IntMap Bool
@@ -577,7 +613,7 @@ emit root blocks keep nodes = wrapScope (-1) (emitI Nothing root)
         let n = nodes IntMap.! i
         in  case nKind n of
                 Kl bid -> case (nKids n, nExpr n) of
-                    ([d, b], Lam cs fb _) ->
+                    ([d, b], Just (Lam cs fb _)) ->
                         let body = wrapScope bid (emitI Nothing b)
                             dom  = emitI Nothing d
                             fb'  = fb
@@ -586,12 +622,15 @@ emit root blocks keep nodes = wrapScope (-1) (emitI Nothing root)
                         in  Lam cs fb' body
                     _ -> internalError "share lam"
                 Kp bid -> case (nKids n, nExpr n) of
-                    ([d, b], Pi cs x _ _) ->
+                    ([d, b], Just (Pi cs x _ _)) ->
                         let body = wrapScope bid (emitI Nothing b)
                             dom  = emitI Nothing d
                         in  Pi cs x dom body
                     _ -> internalError "share pi"
-                _ -> replaceKids (nExpr n) (map (emitI Nothing) (nKids n))
+                Ky _ -> internalError "key-only node"
+                _ -> case nExpr n of
+                    Just e -> replaceKids e (map (emitI Nothing) (nKids n))
+                    Nothing -> internalError "key-only node"
 
     wrapScope bid body =
         foldr

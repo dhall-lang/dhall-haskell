@@ -96,6 +96,23 @@ catalog =
         , same "S22" ["[ 0x\"ffffff\", 0x\"ffffff\" ]"]
             "let b = 0x\"ffffff\" in [b, b]"
         , same "S22b" ["[ 0x\"ffff\", 0x\"ffff\" ]"] "[ 0x\"ffff\", 0x\"ffff\" ]"
+        , same "S23"
+            [ "[ λ(x : Natural) → λ(y : Natural) → x"
+                <> ", λ(x : Natural) → λ(y : Natural) → y ]"
+            ]
+            ( "[ λ(x : Natural) → λ(y : Natural) → x"
+                <> ", λ(x : Natural) → λ(y : Natural) → y ]"
+            )
+        , same "S23pi"
+            [ "[ ∀(a : Type) → ∀(list : Type) → a → list → list"
+                <> ", ∀(a : Type) → ∀(list : Type) → list → a → list ]"
+            ]
+            ( "[ ∀(a : Type) → ∀(list : Type) → a → list → list"
+                <> ", ∀(a : Type) → ∀(list : Type) → list → a → list ]"
+            )
+        , same "Sfree" ["[ [x, 0, 1], [x, 0, 1] ]"]
+            "let p = [x, 0, 1] in [p, p]"
+        , same "D0" ["[0.0, 0.0]"] "let d = 0.0 in [d, d]"
         , same "N1" ["[True, True]"] "[True, True]"
         , same "N2" ["λ(x : Natural) → [x + x, x + x]"]
             "λ(x : Natural) → [x + x, x + x]"
@@ -171,6 +188,7 @@ fastAgrees =
         , agree "short n=2" 2 stepShort
         , agree "short n=3" 3 stepShort
         , agree "short n=4" 4 stepShort
+        , agreeBinders
         ]
 
 boundedTower :: TestTree
@@ -216,9 +234,12 @@ same name sources expected =
         let oracle = Core.nflbOracle (Core.normalizeBeta parsed)
             direct = Core.normalize parsed
             again  = Core.normalize direct
+        let beta = Core.normalizeBeta (Core.stripLets (Core.denote direct))
+            betaSrc = Core.normalizeBeta parsed
         Tasty.HUnit.assertEqual "oracle" want (alphaText oracle)
         Tasty.HUnit.assertEqual "direct" want (alphaText direct)
         Tasty.HUnit.assertEqual "idempotent" (alphaText oracle) (alphaText again)
+        Tasty.HUnit.assertEqual "beta" (alphaText betaSrc) (alphaText beta)
 
 agree :: Text -> Int -> Text -> TestTree
 agree name n step =
@@ -235,6 +256,24 @@ agree name n step =
                     raw
             got = alphaText (Core.nflbFloat wrapped)
         Tasty.HUnit.assertEqual "fast" oracle got
+
+-- The frame's inner binder and the seed's binder used to be minted from two
+-- counters that both started at _b0, so the seed's free _b1 was captured.
+agreeBinders :: TestTree
+agreeBinders =
+    Tasty.HUnit.testCase "frame and seed share one name supply" $ do
+        let step = "λ(y : Natural) → λ(z : Natural) → [y, z]"
+            seed = "λ(w : Natural) → [_b1]"
+            src = "let f = " <> step <> " in f (f (" <> seed <> "))"
+        stepE <- parseExpr step
+        seedE <- parseExpr seed
+        parsed <- parseExpr src
+        let oracle = Core.nflbOracle (Core.normalizeBeta parsed)
+            got = Core.nflbFastIter 2 stepE seedE
+            beta = Core.normalizeBeta (Core.stripLets (Core.denote got))
+            betaSrc = Core.normalizeBeta parsed
+        Tasty.HUnit.assertEqual "fast" (alphaText oracle) (alphaText got)
+        Tasty.HUnit.assertEqual "beta" (alphaText betaSrc) (alphaText beta)
 
 parseExpr :: Text -> IO (Expr Parser.Src Core.Import)
 parseExpr source = do
