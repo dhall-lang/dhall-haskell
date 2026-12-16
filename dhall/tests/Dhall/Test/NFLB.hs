@@ -179,6 +179,40 @@ catalog =
         , same "T11"
             ["let f = λ(y : Natural) → y + 0 in λ(x : Natural) → f (f x)"]
             "λ(x : Natural) → x"
+        , same "T12a"
+            [ "λ(x : Natural) → [ [0, 1], let f = " <> stepLong
+                <> " in f (f x), [0, 1] ]"
+            ]
+            ( "let p = [0, 1]\n\
+              \let n4 = 4\n\
+              \let n5 = 5\n\
+              \let n6 = 6\n\
+              \let n7 = 7\n\
+              \let n8 = 8\n\
+              \let n9 = 9\n\
+              \let step = λ(y : Natural) → (((((y + n4) + n5) + n6) + n7) + n8) + n9\n\
+              \in  λ(x : Natural) → [p, step (step x), p]"
+            )
+        , same "T12b"
+            [ "λ(x : Natural) → [ let f = " <> stepLong
+                <> " in f (f x), [0, 1], [0, 1] ]"
+            ]
+            ( "let n4 = 4\n\
+              \let n5 = 5\n\
+              \let n6 = 6\n\
+              \let n7 = 7\n\
+              \let n8 = 8\n\
+              \let n9 = 9\n\
+              \let step = λ(y : Natural) → (((((y + n4) + n5) + n6) + n7) + n8) + n9\n\
+              \let p = [0, 1]\n\
+              \in  λ(x : Natural) → [step (step x), p, p]"
+            )
+        , roundTrip "M2plus" (multi "Natural" "λ(y : Natural) → y + y" 2)
+        , roundTrip "M3plus" (multi "Natural" "λ(y : Natural) → y + y" 3)
+        , roundTrip "M2list" (multi "List Natural" "λ(y : List Natural) → y # y" 2)
+        , roundTrip "M3list" (multi "List Natural" "λ(y : List Natural) → y # y" 3)
+        , roundTrip "M2text" (multi "Text" "λ(y : Text) → y ++ y" 2)
+        , roundTrip "M3text" (multi "Text" "λ(y : Text) → y ++ y" 3)
         ]
 
 fastAgrees :: TestTree
@@ -189,6 +223,10 @@ fastAgrees =
         , agree "short n=3" 3 stepShort
         , agree "short n=4" 4 stepShort
         , agreeBinders
+        , agreeSeed "multi plus n=2" 2 "λ(y : Natural) → y + y" "x"
+        , agreeSeed "multi plus n=3" 3 "λ(y : Natural) → y + y" "x"
+        , agreeSeed "multi list n=2" 2 "λ(y : List Natural) → y # y" "x"
+        , agreeSeed "multi list n=3" 3 "λ(y : List Natural) → y # y" "x"
         ]
 
 boundedTower :: TestTree
@@ -204,6 +242,27 @@ boundedTower = Tasty.HUnit.testCase "bounded tower stays compact" $ do
     Tasty.HUnit.assertBool
         ("output has " ++ show size ++ " nodes")
         (size < width * 3 + depth + 200 && hasLet out)
+
+multi :: Text -> Text -> Int -> Text
+multi dom step n =
+    "let f = " <> step <> " in λ(x : " <> dom <> ") → " <> spine n
+
+agreeSeed :: Text -> Int -> Text -> Text -> TestTree
+agreeSeed name n step seed =
+    Tasty.HUnit.testCase (Text.unpack name) $ do
+        stepE <- parseExpr step
+        seedE <- parseExpr seed
+        let src = "let f = " <> step <> " in " <> applyN n "f" ("(" <> seed <> ")")
+        parsed <- parseExpr src
+        let oracle = Core.nflbOracle (Core.normalizeBeta parsed)
+            got = Core.nflbFastIter n stepE seedE
+        Tasty.HUnit.assertEqual "fast" (alphaText oracle) (alphaText got)
+
+applyN :: Int -> Text -> Text -> Text
+applyN n f seed = go n
+  where
+    go 0 = seed
+    go k = f <> " (" <> go (k - 1) <> ")"
 
 stepLong :: Text
 stepLong = "λ(y : Natural) → (((((y + 4) + 5) + 6) + 7) + 8) + 9"
@@ -222,6 +281,20 @@ spine n = go n
   where
     go 0 = "x"
     go k = "f (" <> go (k - 1) <> ")"
+
+-- | Oracle, direct normalize, idempotence, and β-equality, without a golden.
+roundTrip :: Text -> Text -> TestTree
+roundTrip name source =
+    Tasty.HUnit.testCase (Text.unpack name) $ do
+        parsed <- parseExpr source
+        let oracle = Core.nflbOracle (Core.normalizeBeta parsed)
+            direct = Core.normalize parsed
+            again = Core.normalize direct
+            beta = Core.normalizeBeta (Core.stripLets (Core.denote direct))
+            betaSrc = Core.normalizeBeta parsed
+        Tasty.HUnit.assertEqual "direct" (alphaText oracle) (alphaText direct)
+        Tasty.HUnit.assertEqual "idempotent" (alphaText oracle) (alphaText again)
+        Tasty.HUnit.assertEqual "beta" (alphaText betaSrc) (alphaText beta)
 
 same :: Text -> [Text] -> Text -> TestTree
 same name sources expected =

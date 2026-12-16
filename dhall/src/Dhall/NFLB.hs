@@ -39,7 +39,7 @@ import qualified Lens.Micro                 as Lens
 shareFactor :: Eq a => Expr s a -> Expr t a
 shareFactor e =
     let shared = shareExpr Nothing (denote e)
-    in  renote (factorTop shared)
+    in  renote (denote (factorTop shared))
 
 -- | NFLB of a single-hole iteration of @lam@, @n@ times, around @seed@.
 --
@@ -51,7 +51,7 @@ fastIter n lam0 seed0 =
     let (lamU, seedU) = uniquifyTwo (denote lam0) (denote seed0)
     in  case lamU of
             Lam cs fb body
-                | n >= 2 && countOcc (functionBindingVariable fb) body == 1 ->
+                | n >= 2 && countOcc (functionBindingVariable fb) body >= 1 ->
                     fastSingle
                         n
                         cs
@@ -66,21 +66,26 @@ fastIter n lam0 seed0 =
             _ -> renote (shareFactor (apps lamU n seedU))
   where
     fastSingle depth cs y ty body seed =
-        let shared = shareUnique (Just (y, depth)) body
+        let shared = denote (shareUnique (Just (y, depth)) body)
             (lets, frame) = peelLets shared
+            holes = fromIntegral (countOcc y frame) :: Integer
             frameR = normInk frame
             seedE = shareFactor seed
             seedI = normInk seedE
-            stage1 = fromIntegral depth * (frameR - 1) + seedI
+            expanded = iterInk holes frameR seedI depth
             fName = "_step"
             lam = Lam cs (makeFunctionBinding y ty) frame
             spine = apps (var fName) depth seedE
-            factored = 1 + normInk lam + normInk spine
+            factored = normInk (Let (makeBinding fName lam) spine)
             nested = nest y frame seedE depth
-            chosen
-                | stage1 > factored = Let (makeBinding fName lam) spine
-                | otherwise = nested
-        in  renote (wrapLets lets chosen)
+            -- One hole: filled frames are not identical, so the recurrence is the
+            -- shared expansion. Several holes: identical filled frames can share
+            -- for less than the factored let, and only Share of the expansion
+            -- sees that.
+            factoredTerm = wrapLets lets (Let (makeBinding fName lam) spine)
+        in  if holes == 1 && expanded > factored
+                then renote factoredTerm
+                else shareFactor (wrapLets lets nested)
 
 -- | Pull a @let@ out of a λ or ∀ when the right-hand side does not mention
 -- that binder. Repeated until every such binding sits at its scope.
@@ -138,10 +143,25 @@ baseCost = \case
     _                      -> 1
 
 normInk :: Expr s a -> Integer
+normInk (Note _ e) = normInk e
 normInk e =
     let ks = kids e
         b  = baseCost e
     in  if null ks then b else b + sum (map normInk ks)
+
+-- | Ink of @n@ iterations of a frame with @holes@ holes.
+--
+-- @ink(C⁰[s]) = ‖s‖@ and
+-- @ink(Cⁿ⁺¹[s]) = ‖frame‖ - holes + holes * ink(Cⁿ[s])@.
+iterInk :: Integer -> Integer -> Integer -> Int -> Integer
+iterInk holes frameI seedI n = go n seedI
+  where
+    go 0 acc = acc
+    go k acc = go (k - 1) (frameI - holes + holes * acc)
+
+dropNotes :: Expr s a -> Expr s a
+dropNotes (Note _ e) = dropNotes e
+dropNotes e          = onKids dropNotes e
 
 kids :: Expr s a -> [Expr s a]
 kids = toList . Lens.toListOf subExpressions
@@ -280,10 +300,10 @@ emptyS = S
     , sCanonMap = Map.empty
     }
 
-shareExpr :: Maybe (Text, Int) -> Expr Void a -> Expr Void a
+shareExpr :: Maybe (Text, Int) -> Expr Void a -> Expr Int a
 shareExpr scale e0 = shareUnique scale (uniquify e0)
 
-shareUnique :: Maybe (Text, Int) -> Expr Void a -> Expr Void a
+shareUnique :: Maybe (Text, Int) -> Expr Void a -> Expr Int a
 shareUnique scale u =
     let (root, st) = State.runState (intern [] u) emptyS
         mult = propagate root (sNodes st)
@@ -600,41 +620,52 @@ orderKept keep nodes ids = go [] ids
         | IntMap.findWithDefault False k keep = [k]
         | otherwise = deps k
 
-emit :: Int -> IntMap.IntMap [Int] -> IntMap.IntMap Bool -> IntMap.IntMap (N a) -> Expr Void a
+emit :: Int -> IntMap.IntMap [Int] -> IntMap.IntMap Bool -> IntMap.IntMap (N a) -> Expr Int a
 emit root blocks keep nodes = wrapScope (-1) (emitI Nothing root)
   where
     kept i = IntMap.findWithDefault False i keep
 
+    -- 'Note' carries the node's allocation index, which is its postorder
+    -- position. Factor reads it so a stage-2 let sorts against stage-1 lets.
     emitI def i
         | kept i && def /= Just i = var (letName i)
-        | otherwise               = emitS i
+        | otherwise =
+            let n = nodes IntMap.! i
+            in  Note (nPos n) (emitS n)
 
-    emitS i =
-        let n = nodes IntMap.! i
-        in  case nKind n of
-                Kl bid -> case (nKids n, nExpr n) of
-                    ([d, b], Just (Lam cs fb _)) ->
-                        let body = wrapScope bid (emitI Nothing b)
-                            dom  = emitI Nothing d
-                            fb'  = fb
-                                { functionBindingAnnotation = dom
-                                }
-                        in  Lam cs fb' body
-                    _ -> internalError "share lam"
-                Kp bid -> case (nKids n, nExpr n) of
-                    ([d, b], Just (Pi cs x _ _)) ->
-                        let body = wrapScope bid (emitI Nothing b)
-                            dom  = emitI Nothing d
-                        in  Pi cs x dom body
-                    _ -> internalError "share pi"
-                Ky _ -> internalError "key-only node"
-                _ -> case nExpr n of
-                    Just e -> replaceKids e (map (emitI Nothing) (nKids n))
-                    Nothing -> internalError "key-only node"
+    emitS n = case nKind n of
+        Kl bid -> case (nKids n, nExpr n) of
+            ([d, b], Just (Lam cs fb _)) ->
+                let body = wrapScope bid (emitI Nothing b)
+                    dom  = emitI Nothing d
+                in  Lam cs (makeFunctionBinding (functionBindingVariable fb) dom) body
+            _ -> internalError "share lam"
+        Kp bid -> case (nKids n, nExpr n) of
+            ([d, b], Just (Pi cs x _ _)) ->
+                let body = wrapScope bid (emitI Nothing b)
+                    dom  = emitI Nothing d
+                in  Pi cs x dom body
+            _ -> internalError "share pi"
+        Ky _ -> internalError "key-only node"
+        _ -> case nExpr n of
+            Just e ->
+                replaceKids
+                    (toInt e)
+                    (map (emitI Nothing) (nKids n))
+            Nothing -> internalError "key-only node"
 
     wrapScope bid body =
         foldr
-            (\i -> Let (makeBinding (letName i) (emitI (Just i) i)))
+            (\i ->
+                let n = nodes IntMap.! i
+                in  Let
+                        (Binding
+                            (Just (nPos n))
+                            (letName i)
+                            Nothing
+                            Nothing
+                            Nothing
+                            (emitI (Just i) i)))
             body
             (IntMap.findWithDefault [] bid blocks)
 
@@ -647,128 +678,133 @@ data Scope = RootScope | InBinder !Text
 
 data Pend a = Pend
     { pPos  :: !Int
-    , pBind :: !(Binding Void a)
+    , pBind :: !(Binding Int a)
     }
 
--- | Full decomposition search stays on for a term of at most this many nodes.
---   A larger term is searched only at a local repeated frame. Catalog terms
---   sit under the limit, so they still take the full search.
-factorSearchLimit :: Int
-factorSearchLimit = 2000
-
-factorTop :: Eq a => Expr Void a -> Expr Void a
+factorTop :: Eq a => Expr Int a -> Expr Int a
 factorTop e =
-    let deep = nodeCount e <= factorSearchLimit
-        (e1, pend, _) = State.evalState (factor deep [] e) (0 :: Int)
+    let (e1, pend) = State.evalState (factor [] [] e) (0 :: Int)
         (e2, rest) = install RootScope pend e1
     in  if null rest then e2 else internalError "let escaped its scope"
 
-nodeCount :: Expr s a -> Int
-nodeCount e = 1 + sum (map nodeCount (kids e))
-
--- | The immediate node is a repeated frame. Only heads that compare in
---   constant time: a variable applied to its own application, or the same
---   literal operand of a binary operator. A large term has already been
---   through Share, so a repeated body is a variable.
-localIter :: Expr s a -> Bool
-localIter = \case
-    App (Var v) (App (Var w) _) -> v == w
-    NaturalPlus (NaturalPlus _ (NaturalLit b)) (NaturalLit d) -> b == d
-    NaturalPlus (NaturalLit b) (NaturalPlus (NaturalLit d) _) -> b == d
-    NaturalTimes (NaturalTimes _ (NaturalLit b)) (NaturalLit d) -> b == d
-    NaturalTimes (NaturalLit b) (NaturalTimes (NaturalLit d) _) -> b == d
-    _ -> False
-
+-- | 'env' is the λ/Π binders. 'tys' is let-bound names, used only by 'synth'.
+--   Scope looks at 'env' alone: a let name is not a binder that can host a let.
 factor
     :: Eq a
-    => Bool
-    -> [(Text, Expr Void a)]
-    -> Expr Void a
-    -> State.State Int (Expr Void a, [(Scope, Pend a)], ())
-factor deep env e = case e of
-    Let {} -> factorLets deep env e
+    => [(Text, Expr Int a)]
+    -> [(Text, Expr Int a)]
+    -> Expr Int a
+    -> State.State Int (Expr Int a, [(Scope, Pend a)])
+factor env tys (Note n e) = factorAt n env tys e
+factor env tys e          = factorAt 0 env tys e
+
+factorAt
+    :: Eq a
+    => Int
+    -> [(Text, Expr Int a)]
+    -> [(Text, Expr Int a)]
+    -> Expr Int a
+    -> State.State Int (Expr Int a, [(Scope, Pend a)])
+factorAt pos env tys e0 = case e0 of
+    Note n e -> factorAt n env tys e
+    Let {} -> factorLets pos env tys e0
     Lam cs fb body -> do
-        (a, pa, _) <- factor deep env (functionBindingAnnotation fb)
+        (a, pa) <- factor env tys (functionBindingAnnotation fb)
         let x = functionBindingVariable fb
-        (b, pb, _) <- factor deep ((x, a) : env) body
+        (b, pb) <- factor ((x, a) : env) tys body
         let (b', rest) = install (InBinder x) pb b
-        pure (Lam cs fb { functionBindingAnnotation = a } b', pa ++ rest, ())
+        pure (Lam cs fb { functionBindingAnnotation = a } b', pa ++ rest)
     Pi cs x a b -> do
-        (a', pa, _) <- factor deep env a
-        (b', pb, _) <- factor deep ((x, a') : env) b
+        (a', pa) <- factor env tys a
+        (b', pb) <- factor ((x, a') : env) tys b
         let (b'', rest) = install (InBinder x) pb b'
-        pure (Pi cs x a' b'', pa ++ rest, ())
-    _ -> do
-        m <- if deep || localIter e then tryCommit deep env e else pure Nothing
+        pure (Pi cs x a' b'', pa ++ rest)
+    e -> do
+        m <- tryCommit pos env tys e
         case m of
             Just r  -> pure r
-            Nothing -> factorKids deep env e
+            Nothing -> factorKids env tys e
 
 factorLets
     :: Eq a
-    => Bool
-    -> [(Text, Expr Void a)]
-    -> Expr Void a
-    -> State.State Int (Expr Void a, [(Scope, Pend a)], ())
-factorLets deep env e = do
+    => Int
+    -> [(Text, Expr Int a)]
+    -> [(Text, Expr Int a)]
+    -> Expr Int a
+    -> State.State Int (Expr Int a, [(Scope, Pend a)])
+factorLets pos env tys e = do
     let (lets, core) = peelLets e
         openNs = openLets env lets
         (opens, closeds) = partition (\b -> variable b `elem` openNs) lets
         view = eliminate opens core
     if null opens
-        then walk lets core
+        then walk tys lets core
         else do
-            m <- if deep || localIter view then tryCommit deep env view else pure Nothing
+            m <- tryCommit (notePos view pos) env tys (dropOuter view)
             case m of
-                Just (spine, pend, _) -> pure (rewrap closeds spine, pend, ())
-                Nothing               -> walk lets core
+                Just (spine, pend) -> pure (rewrap closeds spine, pend)
+                Nothing            -> walk tys lets core
   where
-    walk [] core = factor deep env core
-    walk (b : bs) core = do
-        (v, pv, _) <- factor deep env (value b)
-        (rest, pr, _) <- walk bs core
-        pure (Let b { value = v } rest, pv ++ pr, ())
+    walk tys' [] core = factor env tys' core
+    walk tys' (b : bs) core = do
+        (v, pv) <- factor env tys' (value b)
+        let tys'' = case synth (tys' ++ env) (value b) of
+                Just t  -> (variable b, dropNotes t) : tys'
+                Nothing -> tys'
+        (rest, pr) <- walk tys'' bs core
+        pure (Let b { value = v } rest, pv ++ pr)
+
+    dropOuter (Note _ e') = dropOuter e'
+    dropOuter e'          = e'
 
 factorKids
     :: Eq a
-    => Bool
-    -> [(Text, Expr Void a)]
-    -> Expr Void a
-    -> State.State Int (Expr Void a, [(Scope, Pend a)], ())
-factorKids deep env e = do
-    stepped <- mapM (factor deep env) (kids e)
-    let ks = map (\(x, _, _) -> x) stepped
-        ps = concatMap (\(_, p, _) -> p) stepped
-    pure (replaceKids e ks, ps, ())
+    => [(Text, Expr Int a)]
+    -> [(Text, Expr Int a)]
+    -> Expr Int a
+    -> State.State Int (Expr Int a, [(Scope, Pend a)])
+factorKids env tys e = do
+    stepped <- mapM (factor env tys) (kids e)
+    let ks = map fst stepped
+        ps = concatMap snd stepped
+    pure (replaceKids e ks, ps)
 
 tryCommit
     :: Eq a
-    => Bool
-    -> [(Text, Expr Void a)]
-    -> Expr Void a
-    -> State.State Int (Maybe (Expr Void a, [(Scope, Pend a)], ()))
-tryCommit deep env e
+    => Int
+    -> [(Text, Expr Int a)]
+    -> [(Text, Expr Int a)]
+    -> Expr Int a
+    -> State.State Int (Maybe (Expr Int a, [(Scope, Pend a)]))
+tryCommit pos env tys e
     | isSkeleton e = pure Nothing
     | otherwise = case bestDec e of
         Nothing -> pure Nothing
-        Just dec -> case synth env (dSeed dec) of
+        Just dec -> case synth (tys ++ env) (dSeed dec) of
             Nothing -> pure Nothing
             Just ty -> do
                 y <- freshName "_y"
                 f <- freshName "_f"
-                pos <- nextPos
                 let bodyExpr = fill holeName (var y) (dCtx dec)
-                (s1, ps, _) <- factor deep env (dSeed dec)
-                (b1, pb, _) <- factor deep ((y, ty) : env) bodyExpr
-                let lam = Lam mempty (makeFunctionBinding y ty) b1
+                    ty' = dropNotes ty
+                (s1, ps) <- factorAt (dSeedPos dec) env tys (dSeed dec)
+                (b1, pb) <- factor ((y, ty') : env) tys bodyExpr
+                let lam = Lam mempty (makeFunctionBinding y ty') b1
                     spine = apps (var f) (dN dec) s1
                     built = Let (makeBinding f lam) spine
                     sc = scopeOf env lam
                     pend = Pend pos (makeBinding f lam)
                 pure $
                     if normInk built < normInk e
-                        then Just (spine, (sc, pend) : ps ++ pb, ())
+                        then Just (spine, (sc, pend) : ps ++ pb)
                         else Nothing
+
+notePos :: Expr Int a -> Int -> Int
+notePos (Note n _) _ = n
+notePos _          p = p
+
+toInt :: Expr s a -> Expr Int a
+toInt = denote
 
 isSkeleton :: Expr s a -> Bool
 isSkeleton = \case
@@ -797,13 +833,7 @@ freshName p = do
     State.put (n + 1)
     pure (p <> Text.pack (show n))
 
-nextPos :: State.State Int Int
-nextPos = do
-    n <- State.get
-    State.put (n + 1)
-    pure (100000 + n)
-
-scopeOf :: [(Text, Expr Void a)] -> Expr Void a -> Scope
+scopeOf :: [(Text, Expr Int a)] -> Expr Int a -> Scope
 scopeOf env lam =
     case [ n | (n, _) <- env, mentions n lam ] of
         n : _ -> InBinder n
@@ -812,16 +842,21 @@ scopeOf env lam =
 install
     :: Scope
     -> [(Scope, Pend a)]
-    -> Expr Void a
-    -> (Expr Void a, [(Scope, Pend a)])
+    -> Expr Int a
+    -> (Expr Int a, [(Scope, Pend a)])
 install scope pend e =
     let (here, rest) = partition ((== scope) . fst) pend
         (lead, core) = peelLets e
-        leadP = zipWith (\i b -> Pend i b) [0 ..] lead
+        leadP = [ Pend (bindingPos b) b | b <- lead ]
         block = reorder (leadP ++ map snd here)
     in  (wrapLets block core, rest)
 
-reorder :: [Pend a] -> [Binding Void a]
+bindingPos :: Binding Int a -> Int
+bindingPos b = case bindingSrc0 b of
+    Just n  -> n
+    Nothing -> 0
+
+reorder :: [Pend a] -> [Binding Int a]
 reorder ps = map pBind (go Set.empty [])
   where
     -- Free names of each right-hand side, computed once. Ordering used to
@@ -891,7 +926,7 @@ freeNames = go
 
     bound x e = Set.delete x (go e)
 
-eliminate :: Eq a => [Binding Void a] -> Expr Void a -> Expr Void a
+eliminate :: Eq a => [Binding Int a] -> Expr Int a -> Expr Int a
 eliminate [] core = core
 eliminate (b : bs) core =
     let v = value b
@@ -906,14 +941,15 @@ holeName :: Text
 holeName = "\0h"
 
 data Dec a = Dec
-    { dCtx  :: Expr Void a
+    { dCtx  :: Expr Int a
     , dN    :: !Int
-    , dSeed :: Expr Void a
+    , dSeed :: Expr Int a
     , dHoles :: !Int
     , dPos  :: [Int]
+    , dSeedPos :: !Int
     }
 
-bestDec :: Eq a => Expr Void a -> Maybe (Dec a)
+bestDec :: Eq a => Expr Int a -> Maybe (Dec a)
 bestDec e =
     let ok = [ d | d <- allDecs e, dN d >= 2, primitive (dCtx d) ]
     in  case ok of
@@ -937,7 +973,8 @@ instance Ord DownN where
 data Box a = Box
     { bTag  :: !Text
     , bKids :: ![Int]
-    , bExpr :: !(Expr Void a)
+    , bExpr :: !(Expr Int a)
+    , bPos  :: !Int
     }
 
 data Ix a = Ix
@@ -956,20 +993,25 @@ data IS a = IS
     , isPar  :: !(IntMap.IntMap [(Int, Int)])
     }
 
-allDecs :: Eq a => Expr Void a -> [Dec a]
+allDecs :: Eq a => Expr Int a -> [Dec a]
 allDecs e =
     let ix = indexExpr e
     in  [ d | i <- IntMap.keys (ixBox ix), Just d <- [peelIx ix i] ]
 
-indexExpr :: Expr Void a -> Ix a
+indexExpr :: Expr Int a -> Ix a
 indexExpr e =
     let (root, st) = State.runState (indexNode e) (IS 0 Map.empty IntMap.empty IntMap.empty)
     in  Ix root (isBox st) (isPar st) (treeOcc root (isBox st))
 
-indexNode :: Expr Void a -> State.State (IS a) Int
-indexNode e = do
+indexNode :: Expr Int a -> State.State (IS a) Int
+indexNode (Note n e) = indexAt n e
+indexNode e          = indexAt 0 e
+
+indexAt :: Int -> Expr Int a -> State.State (IS a) Int
+indexAt _ (Note n e) = indexAt n e
+indexAt pos e = do
     ks <- mapM indexNode (kids e)
-    (i, fresh) <- internNode (tagOf e) ks e
+    (i, fresh) <- internNode (tagOf e) ks e pos
     if fresh
         then State.modify' $ \st ->
             let add p (slot, c) = IntMap.insertWith (++) c [(i, slot)] p
@@ -977,8 +1019,8 @@ indexNode e = do
         else pure ()
     pure i
 
-internNode :: Text -> [Int] -> Expr Void a -> State.State (IS a) (Int, Bool)
-internNode tag ks e = do
+internNode :: Text -> [Int] -> Expr Int a -> Int -> State.State (IS a) (Int, Bool)
+internNode tag ks e pos = do
     st <- State.get
     let key = (tag, ks)
     case Map.lookup key (isMap st) of
@@ -988,7 +1030,7 @@ internNode tag ks e = do
             State.put st
                 { isNext = i + 1
                 , isMap = Map.insert key i (isMap st)
-                , isBox = IntMap.insert i (Box tag ks e) (isBox st)
+                , isBox = IntMap.insert i (Box tag ks e pos) (isBox st)
                 }
             pure (i, True)
 
@@ -1016,7 +1058,7 @@ peelIx ix seed
                     let (n, inner) = repeatPat ix pat
                         ctx = patToExpr ix pat
                         box = ixBox ix IntMap.! inner
-                    in  Just (Dec ctx n (bExpr box) holes (holePos ctx))
+                    in  Just (Dec ctx n (bExpr box) holes (holePos ctx) (bPos box))
 
 buildPat :: Ix a -> Int -> Pat
 buildPat ix needle =
@@ -1078,7 +1120,7 @@ isHole :: Pat -> Bool
 isHole PHole = True
 isHole _ = False
 
-patToExpr :: Ix a -> Pat -> Expr Void a
+patToExpr :: Ix a -> Pat -> Expr Int a
 patToExpr ix = \case
     PHole -> var holeName
     PSame i -> bExpr (ixBox ix IntMap.! i)
@@ -1087,6 +1129,7 @@ patToExpr ix = \case
 holePos :: (Eq s, Eq a) => Expr s a -> [Int]
 holePos e = snd (go 0 e)
   where
+    go i (Note _ x) = go i x
     go i x
         | x == var holeName = (i + 1, [i])
         | otherwise =
@@ -1104,34 +1147,208 @@ fill h e x
     | x == var h = e
     | otherwise  = onKids (fill h e) x
 
-primitive :: Eq a => Expr Void a -> Bool
+primitive :: Eq a => Expr Int a -> Bool
 primitive ctx =
     let cz = fill holeName (var "\0z") ctx
     in  not (any (\d -> dN d >= 2) (allDecs cz))
 
 synth :: [(Text, Expr s a)] -> Expr s a -> Maybe (Expr s a)
 synth env = \case
+    Note _ e -> synth env e
     Var (V n i) -> lookupVar n i env
+    Const Type -> Just (Const Kind)
+    Const Kind -> Just (Const Sort)
+    Const Sort -> Nothing
+    Lam _ fb b -> do
+        let x = functionBindingVariable fb
+            a = functionBindingAnnotation fb
+        bt <- synth ((x, a) : env) b
+        pure (Pi mempty x a bt)
+    Pi _ x a b -> do
+        at <- synth env a
+        bt <- synth ((x, a) : env) b
+        pure (arrowUniverse at bt)
+    Let b body -> do
+        t <- case annotation b of
+            Just (_, ty) -> Just ty
+            Nothing      -> synth env (value b)
+        synth ((variable b, t) : env) body
+    Annot _ t -> Just t
+    App f arg -> do
+        ft <- synth env f
+        case dropNotes ft of
+            Pi _ x _ b -> Just (substVar (V x 0) arg b)
+            _          -> Nothing
+    Bool -> Just (Const Type)
+    BoolLit _ -> Just Bool
+    BoolAnd _ _ -> Just Bool
+    BoolOr _ _ -> Just Bool
+    BoolEQ _ _ -> Just Bool
+    BoolNE _ _ -> Just Bool
+    BoolIf _ t _ -> synth env t
+    Bytes -> Just (Const Type)
+    BytesLit _ -> Just Bytes
+    Natural -> Just (Const Type)
     NaturalLit _ -> Just Natural
+    NaturalFold -> Just naturalFoldTy
+    NaturalBuild -> Just naturalBuildTy
+    NaturalIsZero -> Just (arr Natural Bool)
+    NaturalEven -> Just (arr Natural Bool)
+    NaturalOdd -> Just (arr Natural Bool)
+    NaturalToInteger -> Just (arr Natural Integer)
+    NaturalShow -> Just (arr Natural Text)
+    NaturalSubtract -> Just (arr Natural (arr Natural Natural))
     NaturalPlus _ _ -> Just Natural
     NaturalTimes _ _ -> Just Natural
+    Integer -> Just (Const Type)
     IntegerLit _ -> Just Integer
-    BoolLit _ -> Just Bool
+    IntegerClamp -> Just (arr Integer Natural)
+    IntegerNegate -> Just (arr Integer Integer)
+    IntegerShow -> Just (arr Integer Text)
+    IntegerToDouble -> Just (arr Integer Double)
+    Double -> Just (Const Type)
+    DoubleLit _ -> Just Double
+    DoubleShow -> Just (arr Double Text)
+    Text -> Just (Const Type)
     TextLit _ -> Just Text
-    BytesLit _ -> Just Bytes
+    TextAppend _ _ -> Just Text
+    TextReplace -> Just (arr Text (arr Text (arr Text Text)))
+    TextShow -> Just (arr Text Text)
+    Date -> Just (Const Type)
+    DateLiteral _ -> Just Date
+    DateShow -> Just (arr Date Text)
+    Time -> Just (Const Type)
+    TimeLiteral _ _ _ _ _ -> Just Time
+    TimeShow -> Just (arr Time Text)
+    TimeZone -> Just (Const Type)
+    TimeZoneLiteral _ -> Just TimeZone
+    TimeZoneShow -> Just (arr TimeZone Text)
+    List -> Just (arr (Const Type) (Const Type))
     ListLit (Just t) _ -> Just (App List t)
     ListLit Nothing xs -> case toList xs of
-        s : _ -> do
-            t <- synth env s
-            pure (App List t)
-        [] -> Nothing
-    Some a -> do
-        t <- synth env a
-        pure (App Optional t)
-    App f _ -> case synth env f of
-        Just (Pi _ _ _ b) -> Just b
-        _                 -> Nothing
-    _ -> Nothing
+        s : _ -> App List <$> synth env s
+        []    -> Nothing
+    ListAppend l _ -> synth env l
+    ListBuild -> Just listBuildTy
+    ListFold -> Just listFoldTy
+    ListLength -> Just (Pi mempty "a" (Const Type) (arr (App List (v "a")) Natural))
+    ListHead -> Just (Pi mempty "a" (Const Type) (arr (App List (v "a")) (App Optional (v "a"))))
+    ListLast -> Just (Pi mempty "a" (Const Type) (arr (App List (v "a")) (App Optional (v "a"))))
+    ListIndexed -> Just listIndexedTy
+    ListReverse -> Just (Pi mempty "a" (Const Type) (arr (App List (v "a")) (App List (v "a"))))
+    Optional -> Just (arr (Const Type) (Const Type))
+    Some a -> App Optional <$> synth env a
+    None -> Just (Pi mempty "a" (Const Type) (App Optional (v "a")))
+    Record _ -> Just (Const Type)
+    RecordLit m ->
+        Record . fmap (makeRecordField . dropNotes) <$> traverse (synth env . recordFieldValue) m
+    Union _ -> Just (Const Type)
+    Combine _ _ l r -> do
+        lt <- dropNotes <$> synth env l
+        rt <- dropNotes <$> synth env r
+        combineRecords lt rt
+    CombineTypes _ _ _ -> Just (Const Type)
+    Prefer _ _ l r -> do
+        lt <- dropNotes <$> synth env l
+        rt <- dropNotes <$> synth env r
+        case (lt, rt) of
+            (Record lf, Record rf) -> Just (Record (Dhall.Map.union rf lf))
+            _                      -> Nothing
+    RecordCompletion t _ -> Just t
+    Merge _ _ (Just t) -> Just t
+    Merge h _ Nothing -> do
+        ht <- dropNotes <$> synth env h
+        case ht of
+            Record m -> case toList m of
+                rf : _ -> case dropNotes (recordFieldValue rf) of
+                    Pi _ x _ b | not (mentions x b) -> Just b
+                    _ -> Nothing
+                [] -> Nothing
+            _ -> Nothing
+    ToMap _ (Just t) -> Just t
+    ToMap e Nothing -> do
+        te <- dropNotes <$> synth env e
+        case te of
+            Record m -> case toList m of
+                rf : _ ->
+                    let vt = recordFieldValue rf
+                        row =
+                            Record
+                                (Dhall.Map.fromList
+                                    [ ("mapKey", makeRecordField Text)
+                                    , ("mapValue", makeRecordField vt)
+                                    ])
+                    in  Just (App List row)
+                [] -> Nothing
+            _ -> Nothing
+    ShowConstructor _ -> Just Text
+    Field e fs -> do
+        te <- dropNotes <$> synth env e
+        case te of
+            Record m ->
+                fmap recordFieldValue (Dhall.Map.lookup (fieldSelectionLabel fs) m)
+            _ -> Nothing
+    Project _ (Right t) -> Just t
+    Project e (Left xs) -> do
+        te <- dropNotes <$> synth env e
+        case te of
+            Record m ->
+                fmap Record
+                    (Dhall.Map.fromList <$> mapM
+                        (\k ->
+                            (,) k . makeRecordField . recordFieldValue
+                                <$> Dhall.Map.lookup k m)
+                        xs)
+            _ -> Nothing
+    Assert t -> Just t
+    Equivalent _ _ _ -> Just (Const Type)
+    With e _ _ -> synth env e
+    ImportAlt l _ -> synth env l
+    Embed _ -> Nothing
+  where
+    v n = Var (V n 0)
+    arr x y = Pi mempty "_" x y
+    arrowUniverse (Const Type) (Const Kind) = Const Kind
+    arrowUniverse (Const Kind) (Const Kind) = Const Kind
+    arrowUniverse _ (Const Kind) = Const Kind
+    arrowUniverse (Const Sort) _ = Const Sort
+    arrowUniverse _ _ = Const Type
+    naturalFoldTy =
+        arr Natural
+            (Pi mempty "natural" (Const Type)
+                (Pi mempty "succ" (arr (v "natural") (v "natural"))
+                    (Pi mempty "zero" (v "natural") (v "natural"))))
+    naturalBuildTy =
+        arr
+            (Pi mempty "natural" (Const Type)
+                (Pi mempty "succ" (arr (v "natural") (v "natural"))
+                    (Pi mempty "zero" (v "natural") (v "natural"))))
+            Natural
+    listFoldTy =
+        Pi mempty "a" (Const Type)
+            (arr (App List (v "a"))
+                (Pi mempty "list" (Const Type)
+                    (Pi mempty "cons" (arr (v "a") (arr (v "list") (v "list")))
+                        (Pi mempty "nil" (v "list") (v "list")))))
+    listBuildTy =
+        Pi mempty "a" (Const Type)
+            (arr
+                (Pi mempty "list" (Const Type)
+                    (Pi mempty "cons" (arr (v "a") (arr (v "list") (v "list")))
+                        (Pi mempty "nil" (v "list") (v "list"))))
+                (App List (v "a")))
+    listIndexedTy =
+        Pi mempty "a" (Const Type)
+            (arr (App List (v "a"))
+                (App List
+                    (Record
+                        (Dhall.Map.fromList
+                            [ ("index", makeRecordField Natural)
+                            , ("value", makeRecordField (v "a"))
+                            ]))))
+    combineRecords (Record lf) (Record rf) =
+        Just (Record (Dhall.Map.union lf rf))
+    combineRecords _ _ = Nothing
 
 lookupVar :: Text -> Int -> [(Text, Expr s a)] -> Maybe (Expr s a)
 lookupVar _ _ [] = Nothing
@@ -1151,6 +1368,31 @@ apps f n s = apps f (n - 1) (App f s)
 
 var :: Text -> Expr s a
 var n = Var (V n 0)
+
+-- | Capture-avoiding substitution, the same walk as 'Dhall.Normalize.subst'.
+--   NFLB cannot import that module: Normalize imports Eval, which imports NFLB.
+substVar :: Var -> Expr s a -> Expr s a -> Expr s a
+substVar _ _ (Const c) = Const c
+substVar (V x n) e (Lam cs (FunctionBinding src0 y src1 src2 _A) b) =
+    Lam cs (FunctionBinding src0 y src1 src2 _A') b'
+  where
+    _A' = substVar (V x n) e _A
+    b'  = substVar (V x n') (shift 1 (V y 0) e) b
+    n'  = if x == y then n + 1 else n
+substVar (V x n) e (Pi cs y _A _B) = Pi cs y _A' _B'
+  where
+    _A' = substVar (V x n) e _A
+    _B' = substVar (V x n') (shift 1 (V y 0) e) _B
+    n'  = if x == y then n + 1 else n
+substVar v e (Var v') = if v == v' then e else Var v'
+substVar (V x n) e (Let (Binding src0 f src1 mt src2 r) b) =
+    Let (Binding src0 f src1 mt' src2 r') b'
+  where
+    n' = if x == f then n + 1 else n
+    b' = substVar (V x n') (shift 1 (V f 0) e) b
+    mt' = fmap (fmap (substVar (V x n) e)) mt
+    r' = substVar (V x n) e r
+substVar x e expression = Lens.over subExpressions (substVar x e) expression
 
 subst :: Text -> Expr s a -> Expr s a -> Expr s a
 subst name val = go
