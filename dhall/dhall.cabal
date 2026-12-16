@@ -399,6 +399,7 @@ Library
         Dhall.Import.Types
         Dhall.Import.Headers
         Dhall.Marshal.Internal
+        Dhall.NFLB
         Dhall.Normalize
         Dhall.Parser.Combinators
         Dhall.Parser.Grammar
@@ -474,6 +475,7 @@ Test-Suite tasty
         Dhall.Test.Freeze
         Dhall.Test.Import
         Dhall.Test.Lint
+        Dhall.Test.NFLB
         Dhall.Test.Normalization
         Dhall.Test.Package
         Dhall.Test.Parser

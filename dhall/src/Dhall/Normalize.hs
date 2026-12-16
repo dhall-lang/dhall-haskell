@@ -7,6 +7,10 @@
 module Dhall.Normalize (
       alphaNormalize
     , normalize
+    , normalizeNFLB
+    , nflbOracle
+    , nflbFastIter
+    , nflbFloat
     , normalizeWith
     , normalizeWithM
     , Normalizer
@@ -146,6 +150,18 @@ alphaNormalize = Eval.alphaNormalize
 -}
 normalize :: Eq a => Expr s a -> Expr t a
 normalize = Eval.normalize
+
+normalizeNFLB :: Eq a => Expr s a -> Expr t a
+normalizeNFLB = Eval.normalizeNFLB
+
+nflbOracle :: Eq a => Expr s a -> Expr t a
+nflbOracle = Eval.nflbOracle
+
+nflbFastIter :: Eq a => Int -> Expr s a -> Expr s a -> Expr t a
+nflbFastIter = Eval.nflbFastIter
+
+nflbFloat :: Expr s a -> Expr t a
+nflbFloat = Eval.nflbFloat
 {-# INLINE normalize #-}
 
 {-| Reduce an expression to its normal form, performing beta reduction and applying

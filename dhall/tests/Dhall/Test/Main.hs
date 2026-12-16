@@ -15,6 +15,7 @@ import qualified Dhall.Test.Format
 import qualified Dhall.Test.Freeze
 import qualified Dhall.Test.Import
 import qualified Dhall.Test.Lint
+import qualified Dhall.Test.NFLB
 import qualified Dhall.Test.Normalization
 import qualified Dhall.Test.Package
 import qualified Dhall.Test.Parser
@@ -82,6 +83,7 @@ getAllTests = do
                 , typeinferenceTests
                 , formattingTests
                 , lintTests
+                , Dhall.Test.NFLB.tests
                 , cseTests
                 , diffTests
                 , semanticHashTests

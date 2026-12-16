@@ -1,0 +1,258 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Dhall.Test.NFLB
+    ( tests
+    ) where
+
+import Data.Text     (Text)
+import Dhall.Core    (Expr (..))
+import Test.Tasty    (TestTree)
+
+import qualified Data.Text                 as Text
+import qualified Dhall.Core                as Core
+import qualified Dhall.Parser              as Parser
+import qualified Dhall.Pretty              as Pretty
+import qualified Lens.Micro                as Lens
+import qualified Prettyprinter.Render.Text as Doc.Render.Text
+import qualified Test.Tasty                as Tasty
+import qualified Test.Tasty.HUnit          as Tasty.HUnit
+
+tests :: TestTree
+tests =
+    Tasty.testGroup "NFLB"
+        [ catalog
+        , fastAgrees
+        , boundedTower
+        ]
+
+catalog :: TestTree
+catalog =
+    Tasty.testGroup "catalog"
+        [ same "S1" ["[ [0, 1], [0, 1] ]"] "let p = [0, 1] in [p, p]"
+        , same "S2" ["[ [1, 1], [1, 1] ]"] "let n = 1 in [ [n, n], [n, n] ]"
+        , same "S3a" ["[1, 1, 1]"] "[1, 1, 1]"
+        , same "S3b" ["[1, 1, 1, 1]"] "let n = 1 in [n, n, n, n]"
+        , same "S4a" ["[ λ(z : Natural) → z, λ(z : Natural) → z ]"]
+            "[ λ(z : Natural) → z, λ(z : Natural) → z ]"
+        , same "S4b"
+            ["[ λ(z : Natural) → z, λ(z : Natural) → z, λ(z : Natural) → z ]"]
+            "let id = λ(z : Natural) → z in [id, id, id]"
+        , same "S5" ["λ(x : Natural) → [0, 1, 2, 3]"]
+            "λ(x : Natural) → [0, 1, 2, 3]"
+        , same "S6" ["let t = [0, 1] in [t]"] "[ [0, 1] ]"
+        , same "S7" ["let t = [0, 1] in [t, t]"] "let p = [0, 1] in [p, p]"
+        , same "S8a" ["let t = 1 + 1 in [t, t]"] "[2, 2]"
+        , same "S8b" ["let t = 1 + 1 in [t, t, t]"] "let n = 2 in [n, n, n]"
+        , same "S9" ["let t = [0, 1] in if True then [t, t] else [t]"]
+            "let p = [0, 1] in [p, p]"
+        , same "S10" ["let p = [0, 1] in [p, p] # [ [0, 1] ]"]
+            "let p = [0, 1] in [p, p, p]"
+        , same "S11" ["λ(x : Natural) → [ \"hello\", \"hello\" ]"]
+            "let s = \"hello\" in λ(x : Natural) → [s, s]"
+        , same "S11b" ["λ(x : Natural) → [ \"hello\" ]"]
+            "λ(x : Natural) → [ \"hello\" ]"
+        , same "S12"
+            [ "[ λ(x : Natural) → [ [x, 0, 1], [x, 0, 1] ]"
+                <> ", λ(x : Natural) → [ [x, 0, 1], [x, 0, 1], 2 ] ]"
+            ]
+            ( "let z = 0 let o = 1 in [ λ(x : Natural) → let t = [x, z, o] in [t, t]"
+                <> ", λ(x : Natural) → let t = [x, z, o] in [t, t, 2] ]"
+            )
+        , same "S13"
+            ["λ(x : Natural) → [ [x, 0, 1], λ(x : Natural) → [x, 0, 1] ]"]
+            "λ(x : Natural) → [ [x, 0, 1], λ(x : Natural) → [x, 0, 1] ]"
+        , same "S14"
+            [ "[ λ(x : Natural) → [ [x, 0, 1], [x, 0, 1] ]"
+                <> ", λ(y : Natural) → [ [y, 0, 1], [y, 0, 1] ] ]"
+            ]
+            ( "let z = 0 let o = 1 "
+                <> "let f = λ(x : Natural) → let t = [x, z, o] in [t, t] in [f, f]"
+            )
+        , same "S15"
+            ["λ(x : Natural) → [ [ [0, 1], x, 2 ], [ [0, 1], x, 2 ] ]"]
+            "let p = [0, 1]\n\
+            \in  λ(x : Natural) → let q = [p, x, 2] in [q, q]"
+        , same "S16"
+            ["[ [ [0, 1], 2 ], [0, 1], [ [0, 1], 2 ] ]"]
+            "let p = [0, 1]\n\
+            \let q = [p, 2]\n\
+            \in  [q, p, q]"
+        , same "S17"
+            ["[ [2, 3], [0, 1], [2, 3], [0, 1] ]"]
+            "let a = [2, 3]\n\
+            \let b = [0, 1]\n\
+            \in  [a, b, a, b]"
+        , same "S18"
+            [ "[ { x : Natural, y : Natural } → [0, 1]"
+                <> ", { x : Natural, y : Natural } → [0, 1] ]"
+            ]
+            ( "let p = [0, 1] "
+                <> "let f = { x : Natural, y : Natural } → p in [f, f]"
+            )
+        , same "S19" ["let p = [0, 1] in { a = p, b = p }"]
+            "let p = [0, 1] in { a = p, b = p }"
+        , same "S20" ["let r = { a = [0, 1], b = [0, 1] } in r.a"] "[0, 1]"
+        , same "S21" ["let t = [0, 1] in 2"] "2"
+        , same "S22" ["[ 0x\"ffffff\", 0x\"ffffff\" ]"]
+            "let b = 0x\"ffffff\" in [b, b]"
+        , same "S22b" ["[ 0x\"ffff\", 0x\"ffff\" ]"] "[ 0x\"ffff\", 0x\"ffff\" ]"
+        , same "N1" ["[True, True]"] "[True, True]"
+        , same "N2" ["λ(x : Natural) → [x + x, x + x]"]
+            "λ(x : Natural) → [x + x, x + x]"
+        , same "N3" ["λ(x : Natural) → (λ(y : Natural) → y) x"]
+            "λ(x : Natural) → x"
+        , same "T1"
+            [ "let f = " <> stepLong <> " in λ(x : Natural) → f (f x)"
+            , "let many_f = λ(f : Natural → Natural) → λ(x : Natural) → f (f x) "
+                <> "let f = " <> stepLong <> " in many_f f"
+            , "λ(x : Natural) → " <> tower ["4", "5", "6", "7", "8", "9"] 2 "x"
+            ]
+            ( "let n4 = 4 let n5 = 5 let n6 = 6 let n7 = 7 let n8 = 8 let n9 = 9 "
+                <> "let step = λ(y : Natural) → (((((y + n4) + n5) + n6) + n7) + n8) + n9 "
+                <> "in λ(x : Natural) → step (step x)"
+            )
+        , same "T2"
+            ["let f = " <> stepShort <> " in λ(x : Natural) → f (f x)"]
+            ( "let n4 = 4 let n5 = 5 let n6 = 6 let n7 = 7 in λ(x : Natural) → "
+                <> "(((((((x + n4) + n5) + n6) + n7) + n4) + n5) + n6) + n7"
+            )
+        , same "T3"
+            [ "let f = " <> stepShort <> " in λ(x : Natural) → f (f (f x))"
+            , "let many_f = λ(f : Natural → Natural) → λ(x : Natural) → f (f (f x)) "
+                <> "let f = " <> stepShort <> " in many_f f"
+            , "λ(x : Natural) → " <> tower ["4", "5", "6", "7"] 3 "x"
+            ]
+            ( "let n4 = 4 let n5 = 5 let n6 = 6 let n7 = 7 "
+                <> "let step = λ(y : Natural) → (((y + n4) + n5) + n6) + n7 "
+                <> "in λ(x : Natural) → step (step (step x))"
+            )
+        , same "T4"
+            ["let f = λ(y : Natural) → 0 in λ(x : Natural) → f (f (f x))"]
+            "λ(x : Natural) → 0"
+        , same "T5"
+            ["let f = λ(y : Natural) → y in λ(x : Natural) → f (f (f x))"]
+            "λ(x : Natural) → x"
+        , same "T6"
+            ["let f = " <> stepLong <> " in λ(x : Natural) → f x"]
+            "λ(x : Natural) → (((((x + 4) + 5) + 6) + 7) + 8) + 9"
+        , same "T7"
+            ["let f = " <> stepShort <> " in λ(x : Natural) → f (f (f (x + 8)))"]
+            ( "let n4 = 4 let n5 = 5 let n6 = 6 let n7 = 7 "
+                <> "let step = λ(y : Natural) → (((y + n4) + n5) + n6) + n7 "
+                <> "in λ(x : Natural) → step (step (step (x + 8)))"
+            )
+        , same "T8"
+            ["let f = λ(y : Natural) → (y + y) + 4 in λ(x : Natural) → f (f (f x))"]
+            "let four = 4 let f = λ(y : Natural) → (y + y) + four in λ(x : Natural) → f (f (f x))"
+        , same "T8n2"
+            ["let f = λ(y : Natural) → (y + y) + 4 in λ(x : Natural) → f (f x)"]
+            "let four = 4 in λ(x : Natural) → let t = (x + x) + four in (t + t) + four"
+        , same "T9"
+            [ "λ(z : Natural) → let f = λ(y : Natural) → (((y + 4) + 5) + 6) + z "
+                <> "in λ(x : Natural) → f (f (f x))"
+            ]
+            ( "let n4 = 4 let n5 = 5 let n6 = 6 in λ(z : Natural) → "
+                <> "let step = λ(y : Natural) → (((y + n4) + n5) + n6) + z "
+                <> "in λ(x : Natural) → step (step (step x))"
+            )
+        , same "T10"
+            [ "λ(x : Natural) → (λ(y : Natural) → y + 4) ((λ(y : Natural) → y + 5) ((λ(y : Natural) → y + 6) x))"
+            ]
+            "λ(x : Natural) → (((x + 6) + 5) + 4)"
+        , same "T11"
+            ["let f = λ(y : Natural) → y + 0 in λ(x : Natural) → f (f x)"]
+            "λ(x : Natural) → x"
+        ]
+
+fastAgrees :: TestTree
+fastAgrees =
+    Tasty.testGroup "fast path agrees on small towers"
+        [ agree "long n=2" 2 stepLong
+        , agree "short n=2" 2 stepShort
+        , agree "short n=3" 3 stepShort
+        , agree "short n=4" 4 stepShort
+        ]
+
+boundedTower :: TestTree
+boundedTower = Tasty.HUnit.testCase "bounded tower stays compact" $ do
+    let depth = 40
+        width = 500
+        lits = map (\i -> Text.pack (show ((i `mod` 17) + 4))) [1 .. width]
+        body = "λ(y : Natural) → " <> frame lits "y"
+        src = "let f = " <> body <> " in λ(x : Natural) → " <> spine depth
+    parsed <- parseExpr src
+    let out = Core.normalizeNFLB parsed
+        size = nodeCount out
+    Tasty.HUnit.assertBool
+        ("output has " ++ show size ++ " nodes")
+        (size < width * 3 + depth + 200 && hasLet out)
+
+stepLong :: Text
+stepLong = "λ(y : Natural) → (((((y + 4) + 5) + 6) + 7) + 8) + 9"
+
+stepShort :: Text
+stepShort = "λ(y : Natural) → (((y + 4) + 5) + 6) + 7"
+
+frame :: [Text] -> Text -> Text
+frame lits hole = foldl (\acc n -> "(" <> acc <> " + " <> n <> ")") hole lits
+
+tower :: [Text] -> Int -> Text -> Text
+tower lits n hole = iterate (frame lits) hole !! n
+
+spine :: Int -> Text
+spine n = go n
+  where
+    go 0 = "x"
+    go k = "f (" <> go (k - 1) <> ")"
+
+same :: Text -> [Text] -> Text -> TestTree
+same name sources expected =
+    Tasty.HUnit.testCase (Text.unpack name) $ do
+        want <- alphaText <$> parseExpr expected
+        mapM_ (one want) sources
+  where
+    one want source = do
+        parsed <- parseExpr source
+        let oracle = Core.nflbOracle (Core.normalize parsed)
+            direct = Core.normalizeNFLB parsed
+            again  = Core.nflbOracle (Core.normalize oracle)
+        Tasty.HUnit.assertEqual "oracle" want (alphaText oracle)
+        Tasty.HUnit.assertEqual "direct" want (alphaText direct)
+        Tasty.HUnit.assertEqual "idempotent" (alphaText oracle) (alphaText again)
+
+agree :: Text -> Int -> Text -> TestTree
+agree name n step =
+    Tasty.HUnit.testCase (Text.unpack name) $ do
+        stepE <- parseExpr step
+        let src = "let f = " <> step <> " in λ(x : Natural) → " <> spine n
+        parsed <- parseExpr src
+        let oracle = alphaText (Core.nflbOracle (Core.normalize parsed))
+            raw = Core.nflbFastIter n stepE (Core.Var (Core.V "x" 0))
+            wrapped =
+                Core.Lam
+                    mempty
+                    (Core.makeFunctionBinding "x" Core.Natural)
+                    raw
+            got = alphaText (Core.nflbFloat wrapped)
+        Tasty.HUnit.assertEqual "fast" oracle got
+
+parseExpr :: Text -> IO (Expr Parser.Src Core.Import)
+parseExpr source = do
+    (_, parsed) <- Core.throws (Parser.exprAndHeaderFromText mempty source)
+    pure parsed
+
+alphaText :: Expr s Core.Import -> Text
+alphaText expr =
+    let noted =
+            Core.renote (Core.alphaNormalize (Core.denote expr))
+                :: Expr Parser.Src Core.Import
+        doc = Pretty.prettyCharacterSet Pretty.Unicode noted
+        stream = Pretty.layout (doc <> "\n")
+    in  Doc.Render.Text.renderStrict stream
+
+nodeCount :: Expr s a -> Int
+nodeCount e = 1 + sum (map nodeCount (Lens.toListOf Core.subExpressions e))
+
+hasLet :: Expr s a -> Bool
+hasLet (Let _ _) = True
+hasLet e         = any hasLet (Lens.toListOf Core.subExpressions e)

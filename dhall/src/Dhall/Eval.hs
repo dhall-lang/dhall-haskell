@@ -43,6 +43,10 @@
 module Dhall.Eval (
     judgmentallyEqual
   , normalize
+  , normalizeNFLB
+  , nflbOracle
+  , nflbFastIter
+  , nflbFloat
   , alphaNormalize
   , eval
   , quote
@@ -65,6 +69,7 @@ module Dhall.Eval (
 import Data.Bifunctor     (first)
 import Data.ByteString    (ByteString)
 import Data.Foldable      (foldr', toList)
+import Data.IORef         (IORef, newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Sequence      (Seq, ViewL (..), ViewR (..))
 import Data.Text          (Text)
@@ -74,8 +79,10 @@ import Data.Word          (Word8)
 import Dhall.Map          (Map)
 import Dhall.Set          (Set)
 import GHC.Natural        (Natural)
-import Lens.Micro         (anyOf)
+import Lens.Micro         (anyOf, toListOf)
 import Prelude            hiding (succ)
+import System.IO.Unsafe   (unsafePerformIO)
+import System.Mem.StableName (makeStableName)
 
 import Dhall.Syntax
     ( Binding (..)
@@ -97,6 +104,7 @@ import qualified Data.Text     as Text
 import qualified Data.Time     as Time
 import qualified Dhall.Map     as Map
 import qualified Dhall.Set
+import qualified Dhall.NFLB    as NFLB
 import qualified Dhall.Syntax  as Syntax
 import qualified Control.Monad.Trans.State.Strict as State
 import qualified Text.Printf   as Printf
@@ -145,9 +153,35 @@ errorMsg = unlines
     _ERROR = "\ESC[1;31mError\ESC[0m"
 
 
-data Closure a = Closure !Text !(Environment a) !(Expr Void a)
+data Closure a = Closure !Text !(Environment a) !(Expr Void a) !(IORef (Maybe (Class a)))
 
-deriving instance (Show a, Show (Val a -> Val a)) => Show (Closure a)
+instance (Show a, Show (Val a -> Val a)) => Show (Closure a) where
+    showsPrec d (Closure x env t _) =
+        showParen (d > 10) $
+            showString "Closure "
+                . showsPrec 11 x
+                . showChar ' '
+                . showsPrec 11 env
+                . showChar ' '
+                . showsPrec 11 t
+
+-- | How a λ body uses its argument. 'ClCtx' is an inert context: applying it
+-- to a neutral value is an iteration, not a builtin redex.
+data Class a
+    = ClConst (Val a)
+    | ClId
+    | ClCtx
+    | ClOther
+    | ClBusy
+
+-- The @IORef@ has to be allocated inside the @IO@ action that also
+-- mentions @x@, @env@, and @t@. A bare @unsafePerformIO (newIORef Nothing)@
+-- is a CAF, so every closure would share one classification.
+mkClosure :: Text -> Environment a -> Expr Void a -> Closure a
+mkClosure x env t = unsafePerformIO $ do
+    ref <- newIORef Nothing
+    pure (Closure x env t ref)
+{-# NOINLINE mkClosure #-}
 
 data VChunks a = VChunks ![(Text, Val a)] !Text
 
@@ -189,7 +223,7 @@ pattern VPrim f = VHLam Prim f
 -- argument is forced only if the type body mentions it. Non-dependent types
 -- are 'VHPi' and ignore the argument entirely (see 'boundVarOccurs').
 toVHPi :: Eq a => Val a -> Maybe (Text, Val a, Val a -> Val a)
-toVHPi (VPi a b@(Closure x _ _)) = Just (x, a, instantiate b)
+toVHPi (VPi a b@(Closure x _ _ _)) = Just (x, a, instantiate b)
 toVHPi (VHPi x a b             ) = Just (x, a, b)
 toVHPi  _                        = Nothing
 {-# INLINABLE toVHPi #-}
@@ -311,6 +345,10 @@ data Val a
     | VAssert !(Val a)
     | VEquivalent !(Val a) !(Val a)
     | VWith !(Val a) (NonEmpty WithComponent) !(Val a)
+    -- | @f@ iterated @n@ times on a neutral seed. @n >= 1@. The function is
+    -- the same 'VLam' closure at every step. Quote expands this; NFLB quote
+    -- keeps a large iteration compact.
+    | VIter !Int !(Val a) !(Val a)
     | VEmbed a
 
 -- | For use with "Text.Show.Functions".
@@ -344,7 +382,7 @@ countEnvironment x = go (0 :: Int)
 -- variable occurs in the body (that would be slow); non-dependent @Pi@ types
 -- are classified once as 'VHPi' via 'boundVarOccurs'.
 instantiate :: Eq a => Closure a -> Val a -> Val a
-instantiate (Closure x env t) u = eval (Extend env x u) t
+instantiate (Closure x env t _) u = eval (Extend env x u) t
 {-# INLINE instantiate #-}
 
 -- Out-of-env variables have negative de Bruijn levels.
@@ -407,12 +445,122 @@ vVar env0 (V x i0) = go env0 i0
 vApp :: Eq a => Val a -> Val a -> Val a
 vApp !t u =
     case t of
-        VLam ty t'
-            | whnfCheapType ty -> let !u' = u in instantiate t' u'
-            | otherwise        -> instantiate t' u
+        VLam ty closure
+            | whnfCheapType ty -> let !u' = u in applyUserLam ty closure u'
+            | otherwise        -> applyUserLam ty closure u
         VHLam _ t' -> t' u
         t'        -> VApp t' u
 {-# INLINE vApp #-}
+
+applyUserLam :: Eq a => Val a -> Closure a -> Val a -> Val a
+applyUserLam ty closure u =
+    case classify closure of
+        ClBusy     -> VApp (VLam ty closure) u
+        ClConst v  -> v
+        ClId       -> u
+        ClCtx      ->
+            case u of
+                VIter n f s | sameLam f closure -> VIter (n + 1) f s
+                _ | neutralArg u -> VIter 1 (VLam ty closure) u
+                _ -> instantiate closure u
+        ClOther    -> instantiate closure u
+{-# INLINE applyUserLam #-}
+
+-- 'VLam' unpacks its 'Closure', so a pattern match builds a fresh Closure
+-- record and a fresh 'IORef' box is not a reliable identity. The body and
+-- the captured environment are the pointers 'mkClosure' stored.
+sameLam :: Val a -> Closure a -> Bool
+sameLam (VLam _ (Closure _ env1 body1 _)) (Closure _ env2 body2 _) =
+    stableEq body1 body2 && stableEq env1 env2
+sameLam _ _ = False
+
+stableEq :: a -> a -> Bool
+stableEq x y = unsafePerformIO $ do
+    sx <- makeStableName x
+    sy <- makeStableName y
+    pure (sx == sy)
+{-# NOINLINE stableEq #-}
+
+neutralArg :: Val a -> Bool
+neutralArg = \case
+    VVar _ _           -> True
+    VPrimVar           -> True
+    VApp _ _           -> True
+    VIter _ _ _        -> True
+    VNaturalPlus t u   -> neutralArg t || neutralArg u
+    VNaturalTimes t u  -> neutralArg t || neutralArg u
+    _                  -> False
+
+classify :: Eq a => Closure a -> Class a
+classify closure@(Closure _ _ _ ref) = unsafePerformIO $ do
+    seen <- readIORef ref
+    case seen of
+        Just ClBusy -> pure ClBusy
+        Just cl     -> pure cl
+        Nothing     -> do
+            writeIORef ref (Just ClBusy)
+            let cl = computeClass closure
+            writeIORef ref (Just cl)
+            pure cl
+{-# NOINLINE classify #-}
+
+computeClass :: Eq a => Closure a -> Class a
+computeClass closure =
+    let probe    = "\0p"
+        bodyVal  = instantiate closure (VVar probe 0)
+        bodyExpr = quote (Bind EmptyNames probe) bodyVal
+    in  if not (mentionsVar probe bodyExpr)
+            then ClConst bodyVal
+            else if bodyExpr == Var (V probe 0)
+                then ClId
+                else if inertVar probe bodyExpr
+                    then ClCtx
+                    else ClOther
+
+mentionsVar :: Text -> Expr s a -> Bool
+mentionsVar name = go
+  where
+    go (Var (V n _)) = n == name
+    go (Lam _ fb b) =
+        go (functionBindingAnnotation fb)
+            || (functionBindingVariable fb /= name && go b)
+    go (Pi _ x a b) = go a || (x /= name && go b)
+    go (Let b body) =
+        go (value b)
+            || maybe False (go . snd) (annotation b)
+            || (variable b /= name && go body)
+    go e = any go (toListOf Syntax.subExpressions e)
+
+-- | The variable occurs, and only where substituting a neutral cannot fire a
+-- builtin or a β-redex in this one step.
+inertVar :: Text -> Expr s a -> Bool
+inertVar name = go
+  where
+    go (Var _) = True
+    go (App f a) = not (mentionsVar name f) && go a
+    go (NaturalPlus a b) = go a && go b
+    go (NaturalTimes a b) = go a && go b
+    go (ListAppend a b) = go a && go b
+    go (TextAppend a b) = go a && go b
+    go (ListLit t xs) = all go (toList t) && all go (toList xs)
+    go (Some a) = go a
+    go (Annot a b) = go a && go b
+    go (TextLit (Chunks xs _)) = all (go . snd) xs
+    go (Lam _ fb b) =
+        go (functionBindingAnnotation fb)
+            && (functionBindingVariable fb == name || go b)
+    go (Pi _ x a b) = go a && (x == name || go b)
+    go (Record m) = all (go . recordFieldValue) m
+    go (RecordLit m) = all (go . recordFieldValue) m
+    go e
+        | mentionsVar name e = False
+        | otherwise          = True
+
+expandIter :: Eq a => Int -> Val a -> Val a -> Val a
+expandIter 0 _ s = s
+expandIter n f@(VLam _ closure) s =
+    instantiate closure (expandIter (n - 1) f s)
+expandIter _ _ _ = error errorMsg
 
 vPrefer :: Eq a => Environment a -> Val a -> Val a -> Val a
 vPrefer env t u =
@@ -675,14 +823,14 @@ eval !env t0 =
         Var v ->
             vVar env v
         Lam _ (FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = a }) t ->
-            VLam (eval env a) (Closure x env t)
+            VLam (eval env a) (mkClosure x env t)
         Pi _ x a b ->
             -- Classify once: non-dependent Pis become lazy VHPi so applying
             -- the type during type-checking does not force an unused argument
             -- (e.g. @List a → List b@).  Dependent Pis stay as VPi closures.
             let !a' = eval env a
             in  if boundVarOccurs x 0 b
-                then VPi a' (Closure x env b)
+                then VPi a' (mkClosure x env b)
                 else VHPi x a' (\_ -> eval (Skip env x) b)
         App t u ->
             vApp (eval env t) (eval env u)
@@ -1200,6 +1348,12 @@ timezoneShow = Text.pack . Time.formatTime Time.defaultTimeLocale "%Ez"
 conv :: forall a. Eq a => Environment a -> Val a -> Val a -> Bool
 conv !env t0 t0' =
     case (t0, t0') of
+        (VIter n f s, VIter n' f' s') ->
+            n == n' && conv env f f' && conv env s s'
+        (VIter n f s, t') ->
+            conv env (expandIter n f s) t'
+        (t, VIter n f s) ->
+            conv env t (expandIter n f s)
         (VConst k, VConst k') ->
             k == k'
         (VVar x i, VVar x' i') ->
@@ -1384,7 +1538,7 @@ conv !env t0 t0' =
     {-# INLINE fresh #-}
 
     freshClosure :: Closure a -> (Text, Val a, Closure a)
-    freshClosure closure@(Closure x _ _) = (x, snd (fresh x), closure)
+    freshClosure closure@(Closure x _ _ _) = (x, snd (fresh x), closure)
     {-# INLINE freshClosure #-}
 
     convChunks :: VChunks a -> VChunks a -> Bool
@@ -1426,55 +1580,65 @@ countNames x = go 0
     go !acc EmptyNames         = acc
     go  acc (Bind env x') = go (if x == x' then acc + 1 else acc) env
 
+-- | How 'quoteMode' treats an iteration discovered while evaluating.
+data QuoteMode
+    = ExpandIters
+    | CompactIters !(IORef Bool)
+
 -- | Quote a value into beta-normal form.
+--
+-- Iterations are expanded, so this is today's let-free normal form.
 quote :: forall a. Eq a => Names -> Val a -> Expr Void a
-quote !env !t0 =
+quote = quoteMode ExpandIters
+
+quoteMode :: forall a. Eq a => QuoteMode -> Names -> Val a -> Expr Void a
+quoteMode mode !env !t0 =
     case t0 of
         VConst k ->
             Const k
         VVar !x !i ->
             Var (V x (countNames x env - i - 1))
         VApp t u ->
-            quote env t `qApp` u
+            quoteMode mode env t `qApp` u
         VLam a (freshClosure -> (x, v, t)) ->
             Lam
                 mempty
-                (Syntax.makeFunctionBinding x (quote env a))
+                (Syntax.makeFunctionBinding x (quoteMode mode env a))
                 (quoteBind x (instantiate t v))
         VHLam i t ->
             case i of
                 Typed (fresh -> (x, v)) a ->
                     Lam mempty
-                        (Syntax.makeFunctionBinding x (quote env a))
+                        (Syntax.makeFunctionBinding x (quoteMode mode env a))
                         (quoteBind x (t v))
                 Prim ->
-                    quote env (t VPrimVar)
+                    quoteMode mode env (t VPrimVar)
                 NaturalSubtractZero ->
                     App NaturalSubtract (NaturalLit 0)
                 TextReplaceEmpty ->
                     App TextReplace (TextLit (Chunks [] ""))
                 TextReplaceEmptyArgument replacement ->
                     App (App TextReplace (TextLit (Chunks [] "")))
-                        (quote env replacement)
+                        (quoteMode mode env replacement)
 
         VPi a (freshClosure -> (x, v, b)) ->
-            Pi mempty x (quote env a) (quoteBind x (instantiate b v))
+            Pi mempty x (quoteMode mode env a) (quoteBind x (instantiate b v))
         VHPi (fresh -> (x, v)) a b ->
-            Pi mempty x (quote env a) (quoteBind x (b v))
+            Pi mempty x (quoteMode mode env a) (quoteBind x (b v))
         VBool ->
             Bool
         VBoolLit b ->
             BoolLit b
         VBoolAnd t u ->
-            BoolAnd (quote env t) (quote env u)
+            BoolAnd (quoteMode mode env t) (quoteMode mode env u)
         VBoolOr t u ->
-            BoolOr (quote env t) (quote env u)
+            BoolOr (quoteMode mode env t) (quoteMode mode env u)
         VBoolEQ t u ->
-            BoolEQ (quote env t) (quote env u)
+            BoolEQ (quoteMode mode env t) (quoteMode mode env u)
         VBoolNE t u ->
-            BoolNE (quote env t) (quote env u)
+            BoolNE (quoteMode mode env t) (quoteMode mode env u)
         VBoolIf t u v ->
-            BoolIf (quote env t) (quote env u) (quote env v)
+            BoolIf (quoteMode mode env t) (quoteMode mode env u) (quoteMode mode env v)
         VBytes ->
             Bytes
         VBytesLit b ->
@@ -1498,9 +1662,9 @@ quote !env !t0 =
         VNaturalShow t ->
             NaturalShow `qApp` t
         VNaturalPlus t u ->
-            NaturalPlus (quote env t) (quote env u)
+            NaturalPlus (quoteMode mode env t) (quoteMode mode env u)
         VNaturalTimes t u ->
-            NaturalTimes (quote env t) (quote env u)
+            NaturalTimes (quoteMode mode env t) (quoteMode mode env u)
         VNaturalSubtract x y ->
             NaturalSubtract `qApp` x `qApp` y
         VInteger ->
@@ -1524,9 +1688,9 @@ quote !env !t0 =
         VText ->
             Text
         VTextLit (VChunks xys z) ->
-            TextLit (Chunks (fmap (fmap (quote env)) xys) z)
+            TextLit (Chunks (fmap (fmap (quoteMode mode env)) xys) z)
         VTextAppend t u ->
-            TextAppend (quote env t) (quote env u)
+            TextAppend (quoteMode mode env t) (quoteMode mode env u)
         VTextShow t ->
             TextShow `qApp` t
         VTextReplace a b c ->
@@ -1552,9 +1716,9 @@ quote !env !t0 =
         VList t ->
             List `qApp` t
         VListLit ma ts ->
-            ListLit (fmap (quote env) ma) (fmap (quote env) ts)
+            ListLit (fmap (quoteMode mode env) ma) (fmap (quoteMode mode env) ts)
         VListAppend t u ->
-            ListAppend (quote env t) (quote env u)
+            ListAppend (quoteMode mode env t) (quoteMode mode env u)
         VListBuild a t ->
             ListBuild `qApp` a `qApp` t
         VListFold a l t u v ->
@@ -1572,7 +1736,7 @@ quote !env !t0 =
         VOptional a ->
             Optional `qApp` a
         VSome t ->
-            Some (quote env t)
+            Some (quoteMode mode env t)
         VNone t ->
             None `qApp` t
         VRecord m ->
@@ -1580,33 +1744,35 @@ quote !env !t0 =
         VRecordLit m ->
             RecordLit (fmap quoteRecordField m)
         VUnion m ->
-            Union (fmap (fmap (quote env)) m)
+            Union (fmap (fmap (quoteMode mode env)) m)
         VCombine mk t u ->
-            Combine mempty mk (quote env t) (quote env u)
+            Combine mempty mk (quoteMode mode env t) (quoteMode mode env u)
         VCombineTypes t u ->
-            CombineTypes mempty (quote env t) (quote env u)
+            CombineTypes mempty (quoteMode mode env t) (quoteMode mode env u)
         VPrefer t u ->
-            Prefer mempty PreferFromSource (quote env t) (quote env u)
+            Prefer mempty PreferFromSource (quoteMode mode env t) (quoteMode mode env u)
         VMerge t u ma ->
-            Merge (quote env t) (quote env u) (fmap (quote env) ma)
+            Merge (quoteMode mode env t) (quoteMode mode env u) (fmap (quoteMode mode env) ma)
         VToMap t ma ->
-            ToMap (quote env t) (fmap (quote env) ma)
+            ToMap (quoteMode mode env t) (fmap (quoteMode mode env) ma)
         VShowConstructor t ->
-            ShowConstructor (quote env t)
+            ShowConstructor (quoteMode mode env t)
         VField t k ->
-            Field (quote env t) $ Syntax.makeFieldSelection k
+            Field (quoteMode mode env t) $ Syntax.makeFieldSelection k
         VProject t p ->
-            Project (quote env t) (first Dhall.Set.toList (fmap (quote env) p))
+            Project (quoteMode mode env t) (first Dhall.Set.toList (fmap (quoteMode mode env) p))
         VAssert t ->
-            Assert (quote env t)
+            Assert (quoteMode mode env t)
         VEquivalent t u ->
-            Equivalent mempty (quote env t) (quote env u)
+            Equivalent mempty (quoteMode mode env t) (quoteMode mode env u)
         VWith e ks v ->
-            With (quote env e) ks (quote env v)
+            With (quoteMode mode env e) ks (quoteMode mode env v)
         VInject m k Nothing ->
-            Field (Union (fmap (fmap (quote env)) m)) $ Syntax.makeFieldSelection k
+            Field (Union (fmap (fmap (quoteMode mode env)) m)) $ Syntax.makeFieldSelection k
         VInject m k (Just t) ->
-            Field (Union (fmap (fmap (quote env)) m)) (Syntax.makeFieldSelection k) `qApp` t
+            Field (Union (fmap (fmap (quoteMode mode env)) m)) (Syntax.makeFieldSelection k) `qApp` t
+        VIter n f s ->
+            quoteIter mode env n f s
         VEmbed a ->
             Embed a
         VPrimVar ->
@@ -1617,20 +1783,20 @@ quote !env !t0 =
     {-# INLINE fresh #-}
 
     freshClosure :: Closure a -> (Text, Val a, Closure a)
-    freshClosure closure@(Closure x _ _) = (x, snd (fresh x), closure)
+    freshClosure closure@(Closure x _ _ _) = (x, snd (fresh x), closure)
     {-# INLINE freshClosure #-}
 
     quoteBind :: Text -> Val a -> Expr Void a
-    quoteBind x = quote (Bind env x)
+    quoteBind x = quoteMode mode (Bind env x)
     {-# INLINE quoteBind #-}
 
     qApp :: Expr Void a -> Val a -> Expr Void a
     qApp t VPrimVar = t
-    qApp t u        = App t (quote env u)
+    qApp t u        = App t (quoteMode mode env u)
     {-# INLINE qApp #-}
 
     quoteRecordField :: Val a -> RecordField Void a
-    quoteRecordField = Syntax.makeRecordField . quote env
+    quoteRecordField = Syntax.makeRecordField . quoteMode mode env
     {-# INLINE quoteRecordField #-}
 
 -- | Quote a value, stopping after about @budget@ bytes of rendered text.
@@ -1749,7 +1915,7 @@ quoteBounded budget env0 val0 =
         VApp t u -> do
             (t', cut) <- child env t
             if cut then return (t', True) else qAppE env t' u
-        VLam a closure@(Closure x _ _) -> do
+        VLam a closure@(Closure x _ _ _) -> do
             (a', cut) <- child env a
             if cut
                 then return (Lam mempty (Syntax.makeFunctionBinding x a') marker, True)
@@ -1773,7 +1939,7 @@ quoteBounded budget env0 val0 =
                 return (App TextReplace (TextLit (Chunks [] "")), False)
             TextReplaceEmptyArgument replacement ->
                 qAppE env (App TextReplace (TextLit (Chunks [] ""))) replacement
-        VPi a closure@(Closure x _ _) -> do
+        VPi a closure@(Closure x _ _ _) -> do
             (a', cut) <- child env a
             if cut
                 then return (Pi mempty x a' marker, True)
@@ -1937,6 +2103,9 @@ quoteBounded budget env0 val0 =
             (e', c1) <- child env e
             (v', c2) <- child env v
             return (With e' ks v', c1 || c2)
+        VIter n f s
+            | n > 4 -> return (marker, True)
+            | otherwise -> go env (expandIter n f s)
         VEmbed a -> return (Embed a, False)
 
     quoteChunks _ [] = return ([], False)
@@ -1995,6 +2164,70 @@ nf !env = Syntax.renote . quote (envNames env) . eval env . Syntax.denote
 normalize :: Eq a => Expr s a -> Expr t a
 normalize = nf Empty
 {-# INLINABLE normalize #-}
+
+-- | Normal form with let-bindings.
+--
+-- Small terms are quoted and then passed through 'NFLB.shareFactor'. A
+-- large single-hole iteration is quoted from one copy of the frame.
+normalizeNFLB :: Eq a => Expr s a -> Expr t a
+normalizeNFLB e = unsafePerformIO $ do
+    ref <- newIORef False
+    let expr = quoteMode (CompactIters ref) EmptyNames (eval Empty (Syntax.denote e))
+    large <- readIORef ref
+    pure (if large then NFLB.floatClosed expr else NFLB.shareFactor expr)
+{-# NOINLINE normalizeNFLB #-}
+
+-- | Reference Share/Factor expander. Test oracle for catalog-sized terms.
+nflbOracle :: Eq a => Expr s a -> Expr t a
+nflbOracle = NFLB.shareFactor
+
+-- | Fast single-hole iteration. @n@ is the number of applications of @lam@.
+nflbFastIter :: Eq a => Int -> Expr s a -> Expr s a -> Expr t a
+nflbFastIter = NFLB.fastIter
+
+-- | Float closed @let@s out to the binder that actually captures them.
+nflbFloat :: Expr s a -> Expr t a
+nflbFloat = NFLB.floatClosed
+
+quoteIter :: Eq a => QuoteMode -> Names -> Int -> Val a -> Val a -> Expr Void a
+quoteIter mode env n f s
+    | CompactIters ref <- mode
+    , n >= 2
+    , VLam ty closure@(Closure x _ body _) <- f
+    , n * exprSize body > compactIterThreshold
+    , countFree x 0 body == 1 =
+        unsafePerformIO (writeIORef ref True)
+            `seq` NFLB.fastIter
+                n
+                (quoteMode mode env (VLam ty closure))
+                (quoteMode mode env s)
+    | otherwise = quoteMode mode env (expandIter n f s)
+
+-- | Product of iteration depth and frame size above which NFLB quote does
+-- not allocate the expanded tower.
+compactIterThreshold :: Int
+compactIterThreshold = 8000
+
+exprSize :: Expr s a -> Int
+exprSize e = 1 + sum (map exprSize (toListOf Syntax.subExpressions e))
+
+countFree :: Text -> Int -> Expr s a -> Int
+countFree name i = \case
+    Var (V y j) -> if y == name && j == i then 1 else 0
+    Lam _ fb b ->
+        countFree name i (functionBindingAnnotation fb)
+            + countFree
+                name
+                (if functionBindingVariable fb == name then i + 1 else i)
+                b
+    Pi _ x a b ->
+        countFree name i a
+            + countFree name (if x == name then i + 1 else i) b
+    Let b body ->
+        countFree name i (value b)
+            + maybe 0 (countFree name i . snd) (annotation b)
+            + countFree name (if variable b == name then i + 1 else i) body
+    e -> sum (map (countFree name i) (toListOf Syntax.subExpressions e))
 
 alphaNormalize :: Expr s a -> Expr s a
 alphaNormalize = goEnv EmptyNames
