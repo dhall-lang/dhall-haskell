@@ -24,6 +24,7 @@ tests =
         , fastAgrees
         , boundedTower
         , boundedMulti
+        , inertFold
         ]
 
 catalog :: TestTree
@@ -229,6 +230,28 @@ fastAgrees =
         , agreeSeed "multi list n=2" 2 "λ(y : List Natural) → y # y" "x"
         , agreeSeed "multi list n=3" 3 "λ(y : List Natural) → y # y" "x"
         ]
+
+-- | large2's step: @if@ / @Natural/isZero@ must stay one frame, not a tree.
+inertFold :: TestTree
+inertFold = Tasty.HUnit.testCase "inert Natural/fold stays one frame" $ do
+    let src =
+            "λ(p : Natural) →\
+            \  let h = λ(x : Natural) → λ(b : Bool) → if b then x else x + 1\
+            \  let k =\
+            \        λ(x : Natural) →\
+            \          if Natural/isZero x\
+            \          then h x (Natural/isZero x)\
+            \          else h (x + 1) (Natural/isZero x)\
+            \  in  Natural/fold 7 Natural k p"
+    parsed <- parseExpr src
+    let out = Core.normalize parsed
+        size = nodeCount out
+        beta = Core.normalizeBeta (Core.stripLets (Core.denote out))
+        betaSrc = Core.normalizeBeta parsed
+    Tasty.HUnit.assertBool
+        ("inert fold has " ++ show size ++ " nodes")
+        (size < 200 && hasLet out)
+    Tasty.HUnit.assertEqual "beta" (alphaText betaSrc) (alphaText beta)
 
 boundedTower :: TestTree
 boundedTower = Tasty.HUnit.testCase "bounded tower stays compact" $ do

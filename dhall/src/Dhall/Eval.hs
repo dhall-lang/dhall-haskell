@@ -514,14 +514,11 @@ classify closure@(Closure _ _ _ ref) = unsafePerformIO $ do
             -- by instantiating it is quadratic.  Full application still
             -- reduces the chain.
             let Closure x _ body _ = closure
-                -- A large captured application is left as 'ClOther': classifying
-                -- every step of a fold walks the accumulator. A small body is
-                -- classified with a quote budget, so one iteration of a short
-                -- captured step still suspends instead of unrolling the spine.
-                cl | appliesCaptured x body && exprSize body > classifyBodyLimit =
-                       ClOther
-                   | appliesCaptured x body =
-                       computeClassBounded probe closure
+                -- Any captured application stays 'ClOther'. Classifying it
+                -- instantiates the captured value, and a fold's accumulator
+                -- is a chain of those, so the walk is quadratic. Applying the
+                -- closure still reduces the chain one step at a time.
+                cl | appliesCaptured x body = ClOther
                    | otherwise = computeClass probe closure
             writeIORef ref (Just cl)
             pure cl
@@ -545,34 +542,39 @@ probeNames = unsafePerformIO (newIORef 0)
 
 computeClass :: Eq a => Text -> Closure a -> Class a
 computeClass probe closure =
-    let bodyVal = instantiate closure (VVar probe 0)
-    in  if returnsFunction bodyVal
+    let Closure x _ body _ = closure
+        -- The argument is unused. Keep the value; do not quote it. A wide
+        -- record or long list used to be re-evaluated on every apply once
+        -- classification refused to quote it.
+        bodyVal = instantiate closure (VVar probe 0)
+    in  if not (mentionsVar x body)
+            then ClConst bodyVal
+        else if returnsFunction bodyVal || embedsIter bodyVal
             -- Quoting a λ walks its body.  A fold accumulator is a chain of
-            -- those, so quoting every step is quadratic.  The result has to
-            -- stay a real function anyway.
+            -- those, and a list element may be a 'VIter' whose quote expands
+            -- to size @n@.  Either walk is quadratic across a fold, so skip
+            -- it.  Applying the closure still reduces one step at a time.
             then ClOther
             else classifyQuoted probe bodyVal (quote (Bind EmptyNames probe) bodyVal)
 
--- | Like 'computeClass', but stop quoting once the body is clearly not a
--- small context. A captured step whose unfolding does not fit stays 'ClOther'.
-computeClassBounded :: Eq a => Text -> Closure a -> Class a
-computeClassBounded probe closure =
-    let bodyVal = instantiate closure (VVar probe 0)
-        -- 'quoteBounded' refuses an iteration deeper than 4. A single-hole
-        -- iteration whose expansion still fits is unfolded so the step can
-        -- suspend; a multi-hole or wide one stays 'ClOther'.
-        valued = case bodyVal of
-            VIter n f@(VLam _ (Closure x _ fb _)) s
-                | n > 4
-                , countFree x 0 fb <= 1
-                , exprSize fb * n <= 8000
-                -> expandIter n f s
-            _ -> bodyVal
-    in  if returnsFunction valued
-            then ClOther
-            else case quoteBounded classifyQuoteBudget (Bind EmptyNames probe) valued of
-                (_, True) -> ClOther
-                (bodyExpr, False) -> classifyQuoted probe valued bodyExpr
+-- | A value whose quote would expand an iteration or walk a long list.
+-- Classification only needs to know the body is not a small inert frame.
+embedsIter :: Val a -> Bool
+embedsIter = \case
+    VIter n _ _ -> n > 4
+    VListLit _ xs ->
+        -- The head of a 'List/iterate' spine is the seed. Large iterations
+        -- sit further along the list; quoting those is quadratic.
+        Sequence.length xs > 8 || case Sequence.viewl xs of
+            y :< _ -> embedsIter y
+            _      -> False
+    VListAppend t u -> embedsIter t || embedsIter u
+    VSome t -> embedsIter t
+    -- Quoting a wide record just to classify the λ is the large4/large1
+    -- tax. The body is still applied one step at a time.
+    VRecordLit m -> Map.size m > 8
+    VRecord m -> Map.size m > 8
+    _ -> False
 
 classifyQuoted :: Eq a => Text -> Val a -> Expr Void a -> Class a
 classifyQuoted probe bodyVal bodyExpr
@@ -580,15 +582,6 @@ classifyQuoted probe bodyVal bodyExpr
     | bodyExpr == Var (V probe 0) = ClId
     | inertVar probe bodyExpr && suspendable bodyVal = ClCtx
     | otherwise = ClOther
-
--- | Syntax size below which a captured application is still classified.
-classifyBodyLimit :: Int
-classifyBodyLimit = 400
-
--- | Byte budget for that classification. Wider than one compact frame, short
--- of an unrolled tower.
-classifyQuoteBudget :: Int
-classifyQuoteBudget = 200000
 
 returnsFunction :: Val a -> Bool
 returnsFunction = \case
@@ -606,6 +599,17 @@ suspendable = \case
     VListAppend _ _ -> True
     VTextAppend _ _ -> True
     VApp _ _ -> True
+    -- Stuck scrutinees and record frames. 'inertVar' still rejects a hole
+    -- that would fire a builtin or a β-redex.
+    VBoolIf _ _ _ -> True
+    VNaturalIsZero _ -> True
+    VNaturalEven _ -> True
+    VNaturalOdd _ -> True
+    VField _ _ -> True
+    VProject _ _ -> True
+    VRecord _ -> True
+    VRecordLit _ -> True
+    VSome _ -> True
     -- One step may itself be an iteration of a captured context. The expanded
     -- quote is what 'inertVar' checks; this only allows that step to suspend.
     VIter _ _ _ -> True
@@ -636,6 +640,10 @@ inertVar name = go
     go (NaturalTimes a b) = go a && go b
     go (ListAppend a b) = go a && go b
     go (TextAppend a b) = go a && go b
+    go (BoolIf a b c) = go a && go b && go c
+    go (Field e _) = go e
+    go (Project e (Left _)) = go e
+    go (Project e (Right t)) = go e && go t
     go (ListLit t xs) = all go (toList t) && all go (toList xs)
     go (Some a) = go a
     go (Annot a b) = go a && go b
@@ -672,6 +680,29 @@ expandIter _ _ _ = error errorMsg
 forceIter :: Eq a => Val a -> Val a
 forceIter (VIter n f s) = expandIter n f s
 forceIter v = v
+
+-- | @Natural/fold n natural succ zero@ when one step does not simplify.
+--
+-- A neutral seed always suspends. A concrete list seed suspends too when
+-- the step is inert: the iteration is a spine, and unrolling it here would
+-- make @List/length@ of @List/iterate@ quadratic. Forcing the 'VIter'
+-- (quote, conv, a list eliminator) still expands to the β-result.
+-- A step that computes on a scalar (@+ 1@, identity) is not suspended.
+delayedIter :: Eq a => Integer -> Val a -> Val a -> Val a -> Maybe (Val a)
+delayedIter steps natural succ zero
+    | steps < 2 = Nothing
+    | steps > fromIntegral (maxBound :: Int) = Nothing
+    | not (neutralArg zero) && not (listSpine natural) = Nothing
+    | otherwise = case succ of
+        VLam ty closure
+            | ClCtx <- classify closure ->
+                Just (VIter (fromIntegral steps) (VLam ty closure) zero)
+        _ -> Nothing
+
+-- | List accumulators. An inert step only grows the spine.
+listSpine :: Val a -> Bool
+listSpine (VList _) = True
+listSpine _ = False
 
 vPrefer :: Eq a => Environment a -> Val a -> Val a -> Val a
 vPrefer env t u =
@@ -738,8 +769,8 @@ vNaturalPlus t u =
             VNaturalPlus t' u'
 {-# INLINE vNaturalPlus #-}
 
-vField :: Val a -> Text -> Val a
-vField t0 k = go t0
+vField :: Eq a => Val a -> Text -> Val a
+vField t0 k = go (forceIter t0)
   where
     go = \case
         VUnion m -> case Map.lookup k m of
@@ -1025,13 +1056,17 @@ eval !env t0 =
                                 -- (ListBench Naturals). List-typed record
                                 -- fields stay lazy (IterateAlt inner lists).
                                 -- Lazy `VHLam` cons / list-binder `VLam` keep
-                                -- Iterate *elements* unforced (#2831). The
-                                -- `succ acc ≡ acc` shortcut stays
-                                -- `boundedType`-only.
+                                -- Iterate *elements* unforced (#2831). An
+                                -- inert step on a list accumulator is a
+                                -- 'VIter' spine ('delayedIter'), not an
+                                -- unrolled element. The `succ acc ≡ acc`
+                                -- shortcut stays `boundedType`-only.
                                 let steps = fromIntegral n' :: Integer
-                                in  if boundedType natural
-                                    then shortcutFold steps
-                                    else strictFold steps
+                                in  case delayedIter steps natural succ zero of
+                                        Just v -> v
+                                        Nothing
+                                            | boundedType natural -> shortcutFold steps
+                                            | otherwise -> strictFold steps
                               where
                                 shortcutFold = go zero
                                   where
@@ -1246,18 +1281,18 @@ eval !env t0 =
                         VPrimVar -> inert
                         _ -> case a of
                             VPrimVar -> inert
-                            _ -> case as of
+                            _ -> case forceIter as of
                                 VListLit _ as' ->
                                     foldr' (\x b -> cons `vApp` x `vApp` b) nil as'
                                 _ -> inert
         ListLength ->
             VPrim $ \ a ->
-            VPrim $ \case
-                VListLit _ as -> VNaturalLit (fromIntegral (Sequence.length as))
-                as            -> VListLength a as
+            VPrim $ \as -> case forceIter as of
+                VListLit _ xs -> VNaturalLit (fromIntegral (Sequence.length xs))
+                as'           -> VListLength a as'
         ListHead ->
             VPrim $ \ a ->
-            VPrim $ \case
+            VPrim $ \as0 -> case forceIter as0 of
                 VListLit _ as ->
                     case Sequence.viewl as of
                         y :< _ -> VSome y
@@ -1266,7 +1301,7 @@ eval !env t0 =
                     VListHead a as
         ListLast ->
             VPrim $ \ a ->
-            VPrim $ \case
+            VPrim $ \as0 -> case forceIter as0 of
                 VListLit _ as ->
                     case Sequence.viewr as of
                         _ :> t -> VSome t
@@ -1274,7 +1309,7 @@ eval !env t0 =
                 as -> VListLast a as
         ListIndexed ->
             VPrim $ \ a ->
-            VPrim $ \case
+            VPrim $ \as0 -> case forceIter as0 of
                 VListLit _ as ->
                     let a' =
                             if null as
@@ -1298,7 +1333,7 @@ eval !env t0 =
                     VListIndexed a t
         ListReverse ->
             VPrim $ \ ~a ->
-            VPrim $ \case
+            VPrim $ \as0 -> case forceIter as0 of
                 VListLit t as | null as ->
                     VListLit t as
                 VListLit _ as ->
@@ -2279,16 +2314,30 @@ decimalDigits n
 --
 -- An iteration whose unshared expansion exceeds the compact threshold stays
 -- one frame plus a spine, including several holes. A smaller iteration is
--- expanded so Share sees the real term. The result then goes through Share
--- and Factor, the same pipeline as the oracle. 'quote' itself stays in the
--- expanding mode so closure classification can still read a body.
+-- expanded so Share sees the real term. Small terms then go through Share
+-- and Factor, matching the oracle. Large terms are shared and not searched.
+-- 'quote' itself stays in the expanding mode so closure classification can
+-- still read a body.
 quoteNFLB :: Eq a => Names -> Val a -> Expr t a
 quoteNFLB names val =
     -- Share places the lets it creates. A compact iteration is already one
     -- frame, so its closed lets sit where the iterator was; lift those out
     -- to the binder that captures them.
-    NFLB.floatClosed (NFLB.shareFactor (quoteMode CompactIters names val))
+    --
+    -- Factor's decomposition search is only for a small quoted term, so a
+    -- hand-expanded catalog tower still matches the oracle. A large term is
+    -- shared and not searched; its iterations must already be 'VIter'.
+    let quoted = quoteMode CompactIters names val
+        shared
+            | exprSize quoted <= factorNodeLimit = NFLB.shareFactor quoted
+            | otherwise = NFLB.share quoted
+    in  NFLB.floatClosed shared
 {-# NOINLINE quoteNFLB #-}
+
+-- | Quoted terms at or below this size still run Factor. Above it, Factor's
+-- search over every subterm dominates normalization of records and lists.
+factorNodeLimit :: Int
+factorNodeLimit = 512
 
 -- | Quote the compact normal form, then drop any tail that does not fit in
 --   @budget@ estimated bytes.

@@ -4,14 +4,16 @@
 
 -- | Normal form with let-bindings.
 --
--- 'shareFactor' is Share then Factor, used both as the oracle and as the last
--- step of production quoting. 'fastIterCompact' turns one copy of a frame
+-- 'share' is stage 1. 'shareFactor' is Share then Factor, the oracle for
+-- catalog-sized terms. Production quoting uses 'share', and Factor only on
+-- a small quoted term. 'fastIterCompact' turns one copy of a frame
 -- into a let when the unshared ink test says the tower is larger, and does
 -- not build that tower. 'fastIter' is the single-hole case of that decision;
 -- a multi-hole tower that fails the test is built so Share can see identical
 -- filled frames.
 module Dhall.NFLB
-    ( shareFactor
+    ( share
+    , shareFactor
     , fastIter
     , fastIterCompact
     , floatClosed
@@ -34,6 +36,13 @@ import qualified Data.Set                   as Set
 import qualified Data.Text                  as Text
 import qualified Dhall.Map
 import qualified Lens.Micro                 as Lens
+
+-- | Stage 1 of NFLB: one @let@ per repeated nominal subterm.
+--
+-- Does not search for uniform iterations. Production quoting uses this on
+-- any term large enough that Factor's decomposition search would dominate.
+share :: Expr s a -> Expr t a
+share e = renote (denote (shareExpr Nothing (denote e)))
 
 -- | Reference NFLB of a β-normal expression: Share, then Factor.
 --
@@ -72,7 +81,14 @@ fastIter n lam0 seed0 =
   where
     fastSingle depth cs y ty body seed =
         let shared = denote (shareUnique (Just (y, depth)) body)
-            (lets, frame) = peelLets shared
+            (lets, frame0) = peelLets shared
+            -- Lets that still mention the hole are not closed. They must sit
+            -- inside the rebuilt λ; peeling them outside captures the hole
+            -- name at the wrong scope once multiplicity is high enough to
+            -- keep Natural/isZero and similar scrutinees.
+            openNames = openLets [(y, var y)] lets
+            (opens, closeds) = partition (\b -> variable b `elem` openNames) lets
+            frame = wrapLets opens frame0
             holes = fromIntegral (countOcc y frame) :: Integer
             frameR = normInk frame
             seedE = shareFactor seed
@@ -87,10 +103,10 @@ fastIter n lam0 seed0 =
             -- the shared expansion. Several holes: identical filled frames can
             -- share for less than the factored let, and only Share of the
             -- expansion sees that.
-            factoredTerm = wrapLets lets (Let (makeBinding fName lam) spine)
+            factoredTerm = wrapLets closeds (Let (makeBinding fName lam) spine)
         in  if holes == 1 && expanded > factored
                 then renote factoredTerm
-                else shareFactor (wrapLets lets nested)
+                else shareFactor (wrapLets closeds nested)
 
 -- | Factored let for an iteration, or 'Nothing' when the ink test fails.
 --
@@ -117,7 +133,10 @@ fastIterCompact n lam0 seed0
   where
     compactSingle depth cs y ty body seed =
         let shared = denote (shareUnique (Just (y, depth)) body)
-            (lets, frame) = peelLets shared
+            (lets, frame0) = peelLets shared
+            openNames = openLets [(y, var y)] lets
+            (opens, closeds) = partition (\b -> variable b `elem` openNames) lets
+            frame = wrapLets opens frame0
             holes = fromIntegral (countOcc y frame) :: Integer
             frameR = normInk frame
             seedE = shareFactor seed
@@ -127,7 +146,7 @@ fastIterCompact n lam0 seed0
             lam = Lam cs (makeFunctionBinding y ty) frame
             spine = apps (var fName) depth seedE
             factored = normInk (Let (makeBinding fName lam) spine)
-            term = wrapLets lets (Let (makeBinding fName lam) spine)
+            term = wrapLets closeds (Let (makeBinding fName lam) spine)
         in  if holes >= 1 && expanded > factored
                 then Just (renote term)
                 else Nothing
