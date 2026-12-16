@@ -7,6 +7,8 @@
   same parser. `MegaparsecParser` does not run the Alex lexer or the Happy
   parser. The default path still uses Megaparsec only for diagnostics when Happy
   rejects the input.
+* `dhall --megaparsec` parses the input file and every imported file with that
+  legacy Megaparsec parser.
 * Unquoted `showConstructor` is a keyword, so it is no longer a variable, binder,
   or field name. Quote it as `` `showConstructor` ``.
 * Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`

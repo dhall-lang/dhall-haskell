@@ -59,6 +59,7 @@ import qualified System.IO                          as IO
 data Schemas = Schemas
     { chosenCharacterSet :: ChooseCharacterSet
     , censor             :: Censor
+    , parserImplementation :: Parser.ParserImplementation
     , input              :: Input
     , outputMode         :: OutputMode
     , schemas            :: Text
@@ -72,11 +73,17 @@ schemasCommand Schemas{..} = do
         InputFile file -> (,) file <$> Text.IO.readFile file
         StandardInput  -> (,) "(input)" <$> Text.IO.getContents
 
-    (Header header, expression) <- Util.getExpressionAndHeaderFromStdinText censor inputName originalText
+    (Header header, expression) <-
+        Util.getExpressionAndHeaderFromStdinTextWith
+            parserImplementation
+            censor
+            inputName
+            originalText
 
     let characterSet = chooseCharsetOrUseDefault (detectCharacterSet expression) chosenCharacterSet
 
-    schemasRecord <- Core.throws (Parser.exprFromText "(schemas)" schemas)
+    schemasRecord <-
+        Core.throws (Parser.exprFromTextWith parserImplementation "(schemas)" schemas)
 
     schemasExpression <-
         rewriteWithSchemasLogging

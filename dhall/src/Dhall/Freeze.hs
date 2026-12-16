@@ -325,7 +325,12 @@ freezeWithSettings settings outputMode transitivity0 inputs scope intent chosenC
 
                 return ("(input)", text, NonTransitive)
 
-        (Header header, parsedExpression) <- Util.getExpressionAndHeaderFromStdinText censor inputName originalText
+        (Header header, parsedExpression) <-
+            Util.getExpressionAndHeaderFromStdinTextWith
+                (view Dhall.parserImplementation settings)
+                censor
+                inputName
+                originalText
 
         let characterSet = chooseCharsetOrUseDefault (detectCharacterSet parsedExpression) chosenCharacterSet
 
