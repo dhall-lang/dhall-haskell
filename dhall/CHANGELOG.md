@@ -9,6 +9,11 @@
   rejects the input.
 * `dhall --megaparsec` parses the input file and every imported file with that
   legacy Megaparsec parser.
+* `dhall-lsp-server` reads `vscode-dhall-lsp-server.megaparsec` (default
+  false). When set, diagnostics, hover, completion, formatting, and import
+  resolution use the legacy Megaparsec parser and do not run the Alex lexer
+  or the Happy parser. Changing the setting drops resolved imports and
+  rechecks open files.
 * Unquoted `showConstructor` is a keyword, so it is no longer a variable, binder,
   or field name. Quote it as `` `showConstructor` ``.
 * Add `-v`/`--verbose`, `--log-import`, `--log-typecheck`, and `--log-nf`

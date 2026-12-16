@@ -74,8 +74,8 @@ data ServerConfig = ServerConfig
   , megaparsec :: Bool
   -- ^ When 'True', parse with the legacy Megaparsec parser instead of the
   --   Happy parser.  The Alex lexer is not used either.  Off by default.
-  --   Read on each parse so a configuration change applies without
-  --   restarting the server.
+  --   Read on each parse.  Changing it drops resolved imports and rechecks
+  --   open files, so a result from the other parser is not reused.
   } deriving (Eq, Show)
 
 instance Default ServerConfig where

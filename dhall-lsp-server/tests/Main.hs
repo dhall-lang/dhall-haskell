@@ -80,8 +80,13 @@ import qualified Data.Aeson         as Aeson
 import qualified Data.Map.Strict    as Map
 import Data.Default               (def)
 import Dhall.LSP.Backend.Diagnostics (clipUserText, stripTrailingComments)
-import Dhall.LSP.State            (ServerConfig (..))
-import Dhall.Parser               (ParserImplementation (HappyParser))
+import Dhall.LSP.State
+    ( ServerConfig (..)
+    , parserImplementationFromConfig
+    )
+import Dhall.Parser
+    ( ParserImplementation (HappyParser, MegaparsecParser)
+    )
 import qualified Dhall.LSP.Backend.Dhall as Backend
 import qualified Dhall.LSP.Handlers      as Handlers
 import Dhall.Pretty               (CharacterSet (..), ChooseCharacterSet (..))
@@ -621,6 +626,23 @@ configSpec =
     it "defaults megaparsec to off" $
       Aeson.fromJSON (Aeson.object [])
         `shouldBe` Aeson.Success (def { megaparsec = False } :: ServerConfig)
+    it "megaparsec selects the legacy parser" $ do
+      -- Happy rejects this; the character-level Megaparsec parser accepts it.
+      let snippet = "let x = 3let y = x in y"
+      parserImplementationFromConfig (def { megaparsec = True })
+        `shouldBe` MegaparsecParser
+      parserImplementationFromConfig def
+        `shouldBe` HappyParser
+      case Backend.parse HappyParser snippet of
+        Left _ ->
+          pure ()
+        Right _ ->
+          expectationFailure "Happy parser accepted a Megaparsec-only input"
+      case Backend.parse MegaparsecParser snippet of
+        Right _ ->
+          pure ()
+        Left _ ->
+          expectationFailure "Megaparsec parser rejected the input"
     it "reads logging toggles" $ do
       let parsed =
             Aeson.fromJSON

@@ -44,6 +44,7 @@ import Dhall.LSP.Backend.Dhall
     , loadCollected
     , indexImportBodies
     , indexImportChains
+    , emptyCache
     , fileIdentifierFromChained
     , parse
     , parseWithHeader
@@ -191,6 +192,24 @@ parseDocWithHeader
 parseDocWithHeader txt = do
     backend <- askParserImplementation
     return (parseWithHeader backend txt)
+
+-- | Drop import results and per-file analysis from the previous parser, then
+--   recheck every open file.  'getConfig' already has the new choice.
+refreshAfterParserChange :: EvaluateSettings -> HandlerM ()
+refreshAfterParserChange settings = do
+    modifyImportCache (const emptyCache)
+    docsRef <- use documents
+    liftIO $ IORef.modifyIORef' docsRef $
+        Map.map
+            (\snap -> snap
+                { snapResolved = Nothing
+                , snapPrefixNames = []
+                , snapPrefixValueKeys = []
+                , snapPrefixValues = []
+                , snapPrefixContexts = []
+                })
+    uris <- liftIO (Map.keys <$> IORef.readIORef docsRef)
+    forM_ uris (diagnosticsHandler settings)
 
 formatLogMessage :: Dhall.LogPhase -> Text -> Text
 formatLogMessage phase msg = Util.logPrefix phase <> msg
