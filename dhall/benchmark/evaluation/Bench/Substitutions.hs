@@ -535,7 +535,8 @@ manyImportsLeafExpr i =
 
 manyImportsLeafHashCode :: Int -> Text
 manyImportsLeafHashCode i =
-    Import.hashExpressionToCode (Core.alphaNormalize (manyImportsLeafExpr i))
+    Import.hashExpressionToCode
+        (Core.alphaNormalize (Core.normalize (manyImportsLeafExpr i)))
 
 writeComposerProxyManyImportsFixture :: FilePath -> IO ()
 writeComposerProxyManyImportsFixture root = do

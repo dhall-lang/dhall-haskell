@@ -4,7 +4,7 @@
 -- typechecking this file evaluates long-eval once (~0.5 seconds)
 let long-eval =
       ./eval.dhall
-        sha256:860dc8715d1ea8e6aa086947916560dc5a4daed89c573734c17f51c6338455e2
+        sha256:d4d8b16f58a9d7d2edeb9a918281fc31ded784796e24827b2d0110c9a5b1114d
 
 let _ = assert : long-eval 1 === 0
 
