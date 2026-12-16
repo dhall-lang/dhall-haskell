@@ -19,14 +19,8 @@ type ParseFunction =
 
 -- | Parser implementations to compare.
 --
--- `exprAndHeaderFromText` is the Happy parser on any input these benchmarks
--- accept, so timing it separately would repeat the "happy" group.  Megaparsec
--- runs only after Happy rejects the input.
-implementations :: [(String, ParseFunction)]
-implementations =
-    [ ("megaparsec" , Dhall.megaparsecExprAndHeaderFromText)
-    , ("happy"      , Dhall.happyExprAndHeaderFromText)
-    ]
+-- The default (Happy) benches are ungrouped so their names match older
+-- records such as @All.Whitespace@.  Megaparsec stays in its own group.
 
 parseWith :: ParseFunction -> Text -> Either Dhall.ParseError (Dhall.Expr Dhall.Src Dhall.Import)
 parseWith parse text = fmap snd (parse "(input)" text)
@@ -100,7 +94,8 @@ main =
             , env cpkgExample $ \cpkg ->
                 bench "CPkg lex" $ whnf lexPhase cpkg
             ]
-        <>  [ bgroup name (textBenchmarks parse) | (name, parse) <- implementations ]
+        <>  textBenchmarks Dhall.happyExprAndHeaderFromText
+        <>  [ bgroup "megaparsec" (textBenchmarks Dhall.megaparsecExprAndHeaderFromText) ]
         )
     where
         lexPhase text =
