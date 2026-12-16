@@ -108,14 +108,33 @@ normalizeCapped outputBytes expression =
 --   when it is interrupted.
 withAllocationLimit :: Maybe Int64 -> IO a -> IO a
 withAllocationLimit Nothing action = action
-withAllocationLimit (Just bytes) action
+withAllocationLimit limit@(Just bytes) action
     | bytes <= 0 = throwIO AllocationLimitExceeded
-    | otherwise = bracket_ arm disarm action
-  where
-    arm = do
+    | otherwise = bracket_ (armAllocationLimit limit) disarmAllocationLimit action
+
+-- | Turn the per-thread allocation limit on.  A missing budget does nothing.
+-- A non-positive budget is already exceeded.
+armAllocationLimit :: Maybe Int64 -> IO ()
+armAllocationLimit Nothing = return ()
+armAllocationLimit (Just bytes)
+    | bytes <= 0 = throwIO AllocationLimitExceeded
+    | otherwise = do
         setAllocationCounter bytes
         enableAllocationLimit
-    disarm = disableAllocationLimit
+
+-- | Turn the allocation limit off before any further allocation.
+--
+-- After 'AllocationLimitExceeded' the RTS restores only a small grace, about
+-- 100KB ('+RTS -xq').  The test suite is not linked with @-rtsopts@, so it
+-- cannot raise that grace.  Reporting the outcome allocates, and a further
+-- chunk on Windows can be larger than what remains of the grace.  The second
+-- exception is raised outside the handler that was supposed to catch the
+-- first one.  The counter is raised before the flag is cleared so that check
+-- cannot fire in between.
+disarmAllocationLimit :: IO ()
+disarmAllocationLimit = do
+    setAllocationCounter maxBound
+    disableAllocationLimit
 
 -- | Normalize @expression@.
 --
@@ -186,12 +205,14 @@ runLimited :: Maybe Int64 -> Maybe Int -> IO a -> IO (Either WorkLimit a)
 runLimited allocation timeoutMicros action = mask $ \restore -> do
     box <- newEmptyMVar
     worker <- forkIO $ restore $ do
-        case allocation of
-            Nothing -> return ()
-            Just bytes -> do
-                setAllocationCounter bytes
-                enableAllocationLimit
-        outcome <- try action
+        -- 'bracket_' clears the limit inside the handler, before 'try'
+        -- builds its result.  Leaving the limit armed across that allocation
+        -- is what killed the worker on Windows and left this thread blocked
+        -- on 'box'.
+        outcome <- try $ bracket_
+            (armAllocationLimit allocation)
+            disarmAllocationLimit
+            action
         void $ tryPutMVar box $ case outcome of
             Right value ->
                 Got value

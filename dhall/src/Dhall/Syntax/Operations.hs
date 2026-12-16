@@ -227,6 +227,7 @@ reservedKeywords =
         , "assert"
         , "forall"
         , "with"
+        , "showConstructor"
         ]
 
 -- | The set of reserved identifiers for the Dhall language

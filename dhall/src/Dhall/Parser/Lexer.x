@@ -334,6 +334,28 @@ isHexU :: Int -> Bool
 isHexU u = isDigitU u || (65 <= u && u <= 70) || (97 <= u && u <= 102)
 {-# INLINE isHexU #-}
 
+-- ASCII bytes that occupy one column and are neither newline nor tab.
+isAsciiRun :: Int -> Bool
+isAsciiRun u = u >= 0x20 && u < 0x80
+{-# INLINE isAsciiRun #-}
+
+-- Like 'isAsciiRun', but stops before a comment delimiter character.
+isBlockRun :: Int -> Bool
+isBlockRun u = isAsciiRun u && u /= 45 && u /= 123
+{-# INLINE isBlockRun #-}
+
+tabCol :: Int -> Int
+tabCol col = col + 8 - ((col - 1) `rem` 8)
+{-# INLINE tabCol #-}
+
+spanUnits :: (Int -> Bool) -> A.Array -> Int -> Int -> Int
+spanUnits predicate arr end = go
+  where
+    go !i
+        | i < end && predicate (unitAt arr i) = go (i + 1)
+        | otherwise                           = i
+{-# INLINE spanUnits #-}
+
 #if __GLASGOW_HASKELL__ >= 902
 type Pair = (# Int, Int #)
 pattern Pair :: Int -> Int -> Pair
@@ -345,6 +367,9 @@ data Pair = Pair !Int !Int
 #endif
 
 -- | Line and column after the code units @[from, to)@.
+--
+-- A run of bytes in @0x20@–@0x7F@ is one column each, so the column moves by
+-- the length of the run.
 advance :: A.Array -> Int -> Int -> Int -> Int -> Pair
 advance arr from line0 col0 to = go from line0 col0
   where
@@ -352,10 +377,14 @@ advance arr from line0 col0 to = go from line0 col0
         | i >= to   = Pair line col
         | otherwise =
             let u = unitAt arr i
-            in  if u == 10
+            in  if isAsciiRun u
+                    then
+                        let j = spanUnits isAsciiRun arr to i
+                        in  go j line (col + (j - i))
+                else if u == 10
                     then go (i + 1) (line + 1) 1
                 else if u == 9
-                    then go (i + 1) line (col + 8 - ((col - 1) `rem` 8))
+                    then go (i + 1) line (tabCol col)
                 else if u < 128
                     then go (i + 1) line (col + 1)
                 else if isCharStart u
@@ -393,14 +422,14 @@ initLexState file (TI.Text arr off len) =
     case shebangs off of
         Left err -> Left err
         Right i  ->
-            case skipWhitespace arr end i of
-                Pair wsEnd resume
-                    | wsEnd < 0 -> Left (LexError resume "invalid whitespace or comment")
-                    | otherwise ->
-                        let Pair line col = advance arr off 1 1 resume
-                        in  Right
+            let Pair sLine sCol = advance arr off 1 1 i
+            in  case skipWhitespace arr end i sLine sCol of
+                    Ws wsEnd resume _ _ rLine rCol
+                        | wsEnd < 0 -> Left (LexError resume "invalid whitespace or comment")
+                        | otherwise ->
+                            Right
                                 ( slice env off wsEnd
-                                , LexState env end resume line col []
+                                , LexState env end resume rLine rCol []
                                 )
   where
     end = off + len
@@ -431,63 +460,102 @@ initLexState file (TI.Text arr off len) =
                     let U.Iter c d = charAt arr j
                     in  if validNonAscii c then lineEnd (j + d) else Nothing
 
-{-| Skip whitespace and comments starting at an offset.
+-- | Where whitespace ended, and the line and column there and at the resume point.
+--
+-- A negative 'wsOff' means the comment is malformed at 'wsNext'.
+data Ws = Ws
+    { wsOff      :: !Int
+    , wsNext     :: !Int
+    , wsLine     :: !Int
+    , wsCol      :: !Int
+    , wsNextLine :: !Int
+    , wsNextCol  :: !Int
+    }
 
-    Returns @wsEnd@ and @resume@: lexing resumes at @resume@, and the
-    whitespace in the sense of the grammar's @whsp@ ends at @wsEnd@.  The two
-    differ only for a final line comment without an end-of-line, which the
-    grammar allows at the end of a file but not as part of @whsp@.
+{-| Skip whitespace and comments starting at an offset and a source position.
 
-    A negative @wsEnd@ means that a comment is malformed at @resume@.
+    Lexing resumes at 'wsNext', and the whitespace in the sense of the
+    grammar's @whsp@ ends at 'wsOff'.  The two differ only for a final line
+    comment without an end-of-line, which the grammar allows at the end of a
+    file but not as part of @whsp@.
+
+    Positions are tracked while scanning, including a bulk column update for a
+    run of spaces.  Block comments skip a run that cannot contain @{-@ or @-}@.
 -}
-skipWhitespace :: A.Array -> Int -> Int -> Pair
-skipWhitespace arr end = go
+skipWhitespace :: A.Array -> Int -> Int -> Int -> Int -> Ws
+skipWhitespace arr end i0 line0 col0 = go i0 line0 col0
   where
-    go !i
-        | i >= end  = Pair i i
+    go !i !line !col
+        | i >= end  = here i line col
         | otherwise =
             case unitAt arr i of
-                32  -> go (i + 1)
-                10  -> go (i + 1)
-                9   -> go (i + 1)
-                13  | i + 1 < end && unitAt arr (i + 1) == 10 -> go (i + 2)
-                45  | i + 1 < end && unitAt arr (i + 1) == 45 -> lineComment i (i + 2)
-                123 | i + 1 < end && unitAt arr (i + 1) == 45 -> blockComment (1 :: Int) (i + 2)
-                _   -> Pair i i
+                32 ->
+                    let j = spanUnits (== 32) arr end i
+                    in  go j line (col + (j - i))
+                10 -> go (i + 1) (line + 1) 1
+                9  -> go (i + 1) line (tabCol col)
+                13 | i + 1 < end && unitAt arr (i + 1) == 10 ->
+                    go (i + 2) (line + 1) 1
+                45 | i + 1 < end && unitAt arr (i + 1) == 45 ->
+                    lineComment i line col (i + 2) line (col + 2)
+                123 | i + 1 < end && unitAt arr (i + 1) == 45 ->
+                    blockComment (1 :: Int) (i + 2) line (col + 2)
+                _ -> here i line col
 
-    lineComment !start !j
-        | j >= end  = Pair start j
+    here i line col = Ws i i line col line col
+
+    bad j = Ws (-1) j 0 0 0 0
+
+    lineComment !wsAt !wsLn !wsCl !j !line !col
+        | j >= end  = Ws wsAt j wsLn wsCl line col
         | otherwise =
             let u = unitAt arr j
-            in  if u == 10 then go (j + 1)
+            in  if u == 10 then go (j + 1) (line + 1) 1
                 else if u == 13 then
                     if j + 1 < end && unitAt arr (j + 1) == 10
-                        then go (j + 2)
-                        else Pair (-1) j
-                else if u == 9 || (0x20 <= u && u < 0x80) then lineComment start (j + 1)
-                else if u < 0x20 then Pair (-1) j
+                        then go (j + 2) (line + 1) 1
+                        else bad j
+                else if u == 9 then
+                    lineComment wsAt wsLn wsCl (j + 1) line (tabCol col)
+                else if isAsciiRun u then
+                    let k = spanUnits isAsciiRun arr end j
+                    in  lineComment wsAt wsLn wsCl k line (col + (k - j))
+                else if u < 0x20 then bad j
                 else
                     let U.Iter c d = charAt arr j
-                    in  if validNonAscii c then lineComment start (j + d) else Pair (-1) j
+                    in  if validNonAscii c
+                            then lineComment wsAt wsLn wsCl (j + d) line (col + columnIncrement c)
+                            else bad j
 
-    blockComment !depth !j
-        | j >= end  = Pair (-1) j
+    blockComment !depth !j !line !col
+        | j >= end  = bad j
         | otherwise =
             let u = unitAt arr j
             in  if u == 45 && j + 1 < end && unitAt arr (j + 1) == 125 then
-                    if depth == 1 then go (j + 2) else blockComment (depth - 1) (j + 2)
+                    if depth == 1
+                        then go (j + 2) line (col + 2)
+                        else blockComment (depth - 1) (j + 2) line (col + 2)
                 else if u == 123 && j + 1 < end && unitAt arr (j + 1) == 45 then
-                    blockComment (depth + 1) (j + 2)
-                else if u == 10 || u == 9 || (0x20 <= u && u < 0x80) then
-                    blockComment depth (j + 1)
+                    blockComment (depth + 1) (j + 2) line (col + 2)
+                else if u == 10 then
+                    blockComment depth (j + 1) (line + 1) 1
+                else if u == 9 then
+                    blockComment depth (j + 1) line (tabCol col)
                 else if u == 13 then
                     if j + 1 < end && unitAt arr (j + 1) == 10
-                        then blockComment depth (j + 2)
-                        else Pair (-1) j
-                else if u < 0x20 then Pair (-1) j
+                        then blockComment depth (j + 2) (line + 1) 1
+                        else bad j
+                else if isBlockRun u then
+                    let k = spanUnits isBlockRun arr end j
+                    in  blockComment depth k line (col + (k - j))
+                else if isAsciiRun u then
+                    blockComment depth (j + 1) line (col + 1)
+                else if u < 0x20 then bad j
                 else
                     let U.Iter c d = charAt arr j
-                    in  if validNonAscii c then blockComment depth (j + d) else Pair (-1) j
+                    in  if validNonAscii c
+                            then blockComment depth (j + d) line (col + columnIncrement c)
+                            else bad j
 
 ------------------------------------------------------------------------------
 -- Tokens
@@ -513,17 +581,13 @@ emit :: LexState -> TokKind -> Int -> [Frame] -> Next
 emit (LexState env end off line col _) kind tokenEnd stack =
     case advance arr off line col tokenEnd of
         Pair eLine eCol ->
-            case skipWhitespace arr end tokenEnd of
-                Pair wsEnd resume
+            case skipWhitespace arr end tokenEnd eLine eCol of
+                Ws wsEnd resume _ _ _ _
                     | wsEnd < 0 -> NextError resume "invalid whitespace or comment"
-                    | otherwise ->
-                        case advance arr tokenEnd eLine eCol wsEnd of
-                            Pair wLine wCol ->
-                                case advance arr wsEnd wLine wCol resume of
-                                    Pair rLine rCol ->
-                                        Next
-                                            (Tok kind off tokenEnd wsEnd line col eLine eCol wLine wCol env)
-                                            (LexState env end resume rLine rCol stack)
+                Ws wsEnd resume wLine wCol rLine rCol ->
+                    Next
+                        (Tok kind off tokenEnd wsEnd line col eLine eCol wLine wCol env)
+                        (LexState env end resume rLine rCol stack)
   where
     arr = bufferArray env
 {-# INLINE emit #-}
@@ -876,7 +940,9 @@ scanText single arr end start
     build acc runStart i =
         case flush acc runStart i of
             []  -> ""
-            [t] -> t
+            -- A single slice shares the input array.  Copy it so a string
+            -- literal does not keep the whole source alive.
+            [t] -> Text.copy t
             ts  -> Text.concat (reverse ts)
 
     nonAscii i k =
