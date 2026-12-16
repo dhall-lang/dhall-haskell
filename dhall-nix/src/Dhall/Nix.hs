@@ -27,7 +27,7 @@
     ... and you can also convert Dhall functions to Nix functions, too:
 
 > $ dhall-to-nix <<< "λ(x : Bool) → x == False"
-> x: x == false
+> b0: b0 == false
 
     Many Dhall expressions have a straightforward translation to Nix expressions
     but there are some translations that are not as obvious.  The following
@@ -59,15 +59,15 @@
     Church-encoded application as a union.  Instead it becomes a null check:
 
 > $ dhall-to-nix <<< "λ(v : Optional Natural) → merge { None = 0, Some = λ(n : Natural) → n } v"
-> v:
->   if v == null then 0 else (n: n) v
+> b0:
+>   if b0 == null then 0 else (b1: b1) b0
 
     The compiler distinguishes this from a union whose alternatives happen to
     be named @None@/@Some@ by re-typechecking the @merge@ scrutinee:
 
 > $ dhall-to-nix <<< "λ(u : < None | Some : Natural >) → merge { None = 0, Some = λ(n : Natural) → n } u"
-> u:
->   u { None = 0; Some = n: n; }
+> b0:
+>   b0 { None = 0; Some = b1: b1; }
 
     Unions are Church-encoded as functions of a handler record (Nix has no
     sum types).  A constructor becomes a function that selects and applies the
@@ -78,15 +78,15 @@
 >   u.Left true
 
 > $ dhall-to-nix <<< "λ(u : < Left : Bool | Right : Natural >) → merge { Left = λ(b : Bool) → 0, Right = λ(n : Natural) → n } u"
-> u:
->   u { Left = b: 0; Right = n: n; }
+> b0:
+>   b0 { Left = b1: 0; Right = b2: b2; }
 
     Nix binds field selection more tightly than function application, so a field
     projection of a call is parenthesized:
 
 > $ dhall-to-nix <<< "λ(fn : Text → { a : Text }) → (fn \"hi\").a"
-> fn:
->   (fn "hi").a
+> b1:
+>   (b1 "hi").a
 
     Also, all Dhall expressions are normalized before translation to Nix:
 
@@ -124,14 +124,17 @@ module Dhall.Nix (
     ) where
 
 import Control.Exception (Exception)
+import Control.Monad.Trans.State.Strict (State, evalState, get, put)
 import Data.Fix (Fix (..), foldFix)
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Foldable (toList)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Text (Text)
 import qualified  Data.Text as Text
 import Data.Typeable (Typeable)
 import Data.Void (Void, absurd)
-import Lens.Micro (toListOf, rewriteOf, traverseOf)
+import Lens.Micro (toListOf, traverseOf)
 import Prettyprinter (Doc)
 import Numeric (showHex)
 import Data.Char (ord, isDigit, isAsciiLower, isAsciiUpper)
@@ -297,90 +300,98 @@ instance Exception CompileError
 
 {-| Convert a Dhall expression to the equivalent Nix expression
 
->>> :set -XOverloadedStrings
->>> dhallToNix (Lam "x" Natural (Lam "y" Natural (NaturalPlus "x" "y")))
-Right (NAbs (Param "x") (NAbs (Param "y") (NBinary NPlus (NSym "x") (NSym "y"))))
->>> fmap Nix.Pretty.prettyNix it
-Right x: y: x + y
+>>> import qualified Dhall.Core
+>>> import qualified Dhall.Parser
+>>> expr <- Dhall.Core.throws (Dhall.Parser.exprFromText "(test)" "λ(x : Natural) → λ(y : Natural) → x + y")
+>>> fmap Nix.Pretty.prettyNix (dhallToNix expr)
+Right b0:
+  b1:
+    b0 + b1
 
     Precondition: You must first type-check the Dhall expression before passing
     the expression to `dhallToNix`
 -}
 dhallToNix :: Expr s Void -> Either CompileError NExpr
 dhallToNix e = do
-    -- `denote` forgets source spans so re-typechecking @merge@ scrutinees does
-    -- not require a `Pretty s` constraint.
+    -- Every binder gets a fresh name before emit. Nix symbols have no index,
+    -- so a let right-hand side that still said @x@ would be captured by an
+    -- inner @x@. `denote` drops source spans so re-typechecking a @merge@
+    -- scrutinee does not need a `Pretty s` constraint.
     annotated <- annotateMergeScrutinees Dhall.Context.empty
-        (Dhall.Core.denote (rewriteShadowed (Dhall.Core.normalize e)))
+        (uniquifyBinders (Dhall.Core.normalize e))
     go [] annotated
   where
     untranslatable = Nix.attrsE []
 
-    -- This is an intermediate utility used to remove all occurrences of
-    -- shadowing (since Nix does not support references to shadowed variables)
-    --
-    -- This finds how many bound variables of the same name that we need to
-    -- descend past to reach the "deepest" reference to the current bound
-    -- variable.  In other words, the result is the "depth" of the deepest
-    -- reference.
-    --
-    -- If `Nothing` then the current bound variable doesn't need to be renamed.
-    -- If any other number, then rename the variable to include the maximum
-    -- depth.
-    maximumDepth :: Var -> Expr s Void -> Maybe Int
-    maximumDepth v@(V x n) (Lam _ FunctionBinding {functionBindingVariable = x', functionBindingAnnotation = a} b)
-        | x == x' =
-            max (maximumDepth v a) (fmap (+ 1) (maximumDepth (V x (n + 1)) b))
-    maximumDepth v@(V x n) (Pi _ x' a b)
-        | x == x' =
-            max (maximumDepth v a) (fmap (+ 1) (maximumDepth (V x (n + 1)) b))
-    maximumDepth (V x n) (Let (Binding { variable = x' }) a)
-        | x == x' = fmap (+ 1) (maximumDepth (V x (n + 1)) a)
-    maximumDepth v (Var v')
-        | v == v' = Just 0
-    maximumDepth v expression =
-        foldr max Nothing
-            (map
-                (maximumDepth v)
-                (toListOf Dhall.Core.subExpressions expression)
-            )
+    uniquifyBinders :: Expr t a -> Expr Void a
+    uniquifyBinders expression =
+        evalState (renameBinders (freeNames e0) [] e0) (0 :: Int)
+      where
+        e0 = Dhall.Core.denote expression
 
-    -- Higher-level utility that builds on top of `maximumDepth` to rename a
-    -- variable if there are shadowed references to that variable
-    rename :: (Text, Expr s Void) -> Maybe (Text, Expr s Void)
-    rename (x, expression) =
-        case maximumDepth (V x 0) expression of
-            Nothing ->
-                Nothing
-            Just 0 ->
-                Nothing
-            Just n ->
-                Just
-                  ( x'
-                  , Dhall.Core.subst (V x 0) (Var (V x' 0)) (Dhall.Core.shift 1 (V x' 0) expression)
-                  )
-              where
-                x' = x <> Data.Text.pack (show n)
+    renameBinders
+        :: Set Text
+        -> [(Text, Text)]
+        -> Expr Void a
+        -> State Int (Expr Void a)
+    renameBinders banned = goBind
+      where
+        goBind env (Lam cs fb b) = do
+            dom <- goBind env (functionBindingAnnotation fb)
+            u <- fresh
+            body <- goBind ((functionBindingVariable fb, u) : env) b
+            let fb' = fb
+                    { functionBindingVariable = u
+                    , functionBindingAnnotation = dom
+                    }
+            pure (Lam cs fb' body)
+        goBind env (Pi cs x a b) = do
+            a' <- goBind env a
+            u <- fresh
+            b' <- goBind ((x, u) : env) b
+            pure (Pi cs u a' b')
+        goBind env (Let b body) = do
+            ann <- traverse (traverse (goBind env)) (annotation b)
+            val <- goBind env (value b)
+            u <- fresh
+            body' <- goBind ((variable b, u) : env) body
+            pure (Let b { annotation = ann, value = val, variable = u } body')
+        goBind env (Var (V x i)) =
+            pure $ case resolve x i env of
+                Just u  -> Var (V u 0)
+                Nothing -> Var (V x i)
+        goBind env e' =
+            traverseOf Dhall.Core.subExpressions (goBind env) e'
 
-    renameShadowed :: Expr s Void -> Maybe (Expr s Void)
-    renameShadowed (Lam cs FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = a} b) = do
-        (x', b') <- rename (x, b)
+        fresh = do
+            n <- get
+            put (n + 1)
+            let name = "b" <> Text.pack (show n)
+            if Set.member name banned then fresh else pure name
 
-        return (Lam cs (Dhall.Core.makeFunctionBinding x' a) b')
-    renameShadowed (Pi cs x a b) = do
-        (x', b') <- rename (x, b)
+        resolve _ _ [] = Nothing
+        resolve x i ((n, u) : rest)
+            | n == x    = if i == 0 then Just u else resolve x (i - 1) rest
+            | otherwise = resolve x i rest
 
-        return (Pi cs x' a b')
-    renameShadowed (Let Binding{ variable = x, .. } a) = do
-        (x' , a') <- rename (x, a)
-
-        return (Let Binding{ variable = x', .. } a')
-    renameShadowed _ =
-        Nothing
-
-    -- Even higher-level utility that renames all shadowed references
-    rewriteShadowed =
-        rewriteOf Dhall.Core.subExpressions renameShadowed
+    freeNames :: Expr s a -> Set Text
+    freeNames = goFree
+      where
+        goFree (Var (V n _)) = Set.singleton n
+        goFree (Lam _ fb b) =
+            Set.union
+                (goFree (functionBindingAnnotation fb))
+                (Set.delete (functionBindingVariable fb) (goFree b))
+        goFree (Pi _ x a b) =
+            Set.union (goFree a) (Set.delete x (goFree b))
+        goFree (Let b body) =
+            Set.union (goFree (value b))
+                (Set.union
+                    (maybe Set.empty (goFree . snd) (annotation b))
+                    (Set.delete (variable b) (goFree body))
+                )
+        goFree e' =
+            Set.unions (map goFree (toListOf Dhall.Core.subExpressions e'))
 
     go env0 e0 =
         let (env, e1) = Dhall.Core.exposeLets env0 e0
@@ -860,8 +871,8 @@ dhallToNix e = do
 >>> import qualified Dhall.Parser
 >>> expr <- Dhall.Import.assertNoImports =<< Dhall.Core.throws (Dhall.Parser.exprFromText "(test)" "\\(fn : Text -> Text -> { a : Text }) -> let out = fn \"a word\" \"another word\" in out.a")
 >>> fmap prettyNix (dhallToNix expr)
-Right fn:
-  (fn "a word" "another word").a
+Right b2:
+  (b2 "a word" "another word").a
 -}
 prettyNix :: NExpr -> Doc ann
 prettyNix = Nix.Pretty.prettyNix . parenthesizeSelectApps

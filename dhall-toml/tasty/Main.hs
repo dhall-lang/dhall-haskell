@@ -1,7 +1,10 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 module Main where
 
 import Control.Monad     (unless)
-import Data.Text         (unpack)
+import Data.Text         (isInfixOf, unpack)
+import qualified Data.Text as Text
 import Data.Void         (Void)
 import Dhall.DhallToToml (dhallToToml)
 import Dhall.Import      (RemoteImportMode (..))
@@ -15,6 +18,9 @@ import Toml.Type.TOML    (TOML, tomlDiff)
 
 import qualified Data.Text.IO
 import qualified Dhall.Core       as Core
+import qualified Dhall.Import
+import qualified Dhall.Parser
+import qualified Dhall.TypeCheck
 import qualified GHC.IO.Encoding
 import qualified Test.Tasty
 import qualified Test.Tasty.HUnit
@@ -32,6 +38,7 @@ testTree =
     Test.Tasty.testGroup "dhall-toml"
         [ Test.Tasty.testGroup "dhall-to-toml" dhallToTomlTests
         , Test.Tasty.testGroup "toml-to-dhall" tomlToDhallTests
+        , sharedRecord
         ]
     where
         dhallToTomlTests = map testDhallToToml
@@ -108,6 +115,34 @@ assertTomlEq prefix expected actual  = unless (expected == actual) (assertFailur
             "Diff:\nMissing:\n" ++ pretty' (tomlDiff expected actual) ++
             "\nExtra:\n" ++ pretty' (tomlDiff actual expected) ++
             "AST:\nExpected:\n" ++ show expected ++ "\nActual:\n" ++ show actual
+
+-- | A duplicated record is shared, and the TOML is the let-free record.
+sharedRecord :: TestTree
+sharedRecord = Test.Tasty.HUnit.testCase "shared record" $ do
+    let text = "{ a = { x = 1, y = 2 }, b = { x = 1, y = 2 } }"
+    parsed <- Core.throws (Dhall.Parser.exprFromText "(test)" text)
+    expr <- Dhall.Import.assertNoImports parsed
+    _ <- Core.throws (Dhall.TypeCheck.typeOf expr)
+    let norm = Core.pretty (Core.normalize expr)
+    Test.Tasty.HUnit.assertBool
+        "normal form shares the record"
+        (isInfixOf "let " norm)
+    actual <- Core.throws (dhallToToml expr)
+    expected <- case Toml.Parser.parse expectedToml of
+        Left tomlErr -> assertFailure (show tomlErr)
+        Right toml   -> pure toml
+    assertTomlEq "shared record" expected actual
+  where
+    expectedToml =
+        Text.unlines
+            [ "[a]"
+            , "x = 1"
+            , "y = 2"
+            , ""
+            , "[b]"
+            , "x = 1"
+            , "y = 2"
+            ]
 
 assertDhallEq :: HasCallStack => String -> Core.Expr Src Void -> Core.Expr Src Void -> Assertion
 assertDhallEq prefix expected actual = unless (expected == actual) (assertFailure msg)

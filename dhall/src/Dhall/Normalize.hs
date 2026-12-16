@@ -107,22 +107,26 @@ data OpenBinding s a
 
 -- | Expose the head constructor of an NFLB term.
 --
--- Leading @let@s are pushed onto the environment instead of substituted. A
--- variable bound by one of those @let@s continues in the environment that was
--- in scope at the binding, so the right-hand side is not copied into the
--- surrounding term. A variable that refers to a λ or Π binder is returned
--- with an index that counts only those binders.
+-- Leading @let@s are pushed onto the environment instead of substituted.
+-- Resolving one shifts the right-hand side by every binder between the use
+-- and the binding, and continues in the use-site environment. A reference to
+-- a λ or Π is returned with an index that counts only those binders.
+--
+-- The peeled @let@ is removed from the index space of its name. Its uses
+-- become a fresh marker, so a λ that α-normalization also named @\"_\"@ is
+-- still index 0 at the use.
 exposeLets
     :: [OpenBinding s a]
     -> Expr s a
     -> ([OpenBinding s a], Expr s a)
 exposeLets env = \case
     Let (Binding _ x _ _ _ r) b ->
-        exposeLets (OpenLet x r : env) b
+        let marker = "\0" <> Text.pack (show (length env))
+        in  exposeLets (OpenLet marker r : env) (forgetLet x marker b)
     Var (V x i) ->
-        case resolveVar x i env of
-            Right (v, env') -> exposeLets env' v
-            Left j -> (env, Var (V x j))
+        case resolveVar x i env [] of
+            Right v -> exposeLets env v
+            Left j  -> (env, Var (V x j))
     Annot a _ ->
         exposeLets env a
     Note _ a ->
@@ -130,19 +134,61 @@ exposeLets env = \case
     e ->
         (env, e)
   where
-    resolveVar _ i [] =
+    -- `passed` is the binders between the use and the candidate, closest to
+    -- the binding first. Shifting in that order is the walk from the binding
+    -- out to the use.
+    resolveVar _ i [] _ =
         Left i
-    resolveVar x i (OpenLet y v : rest)
-        | x == y && i == 0 = Right (v, rest)
-        | x == y = resolveVar x (i - 1) rest
-        | otherwise = resolveVar x i rest
-    resolveVar x i (OpenLam y : rest)
+    resolveVar x i (OpenLet y v : rest) passed
+        | x == y && i == 0 = Right (shiftPast passed v)
+        | x == y = resolveVar x (i - 1) rest (OpenLet y v : passed)
+        | otherwise = resolveVar x i rest (OpenLet y v : passed)
+    resolveVar x i (OpenLam y : rest) passed
         | x == y && i == 0 = Left 0
         | x == y =
-            case resolveVar x (i - 1) rest of
+            case resolveVar x (i - 1) rest (OpenLam y : passed) of
                 Left j -> Left (j + 1)
-                other -> other
-        | otherwise = resolveVar x i rest
+                found  -> found
+        | otherwise = resolveVar x i rest (OpenLam y : passed)
+
+    shiftPast [] v = v
+    shiftPast (b : rest) v =
+        shiftPast rest (Syntax.shift 1 (V (openName b) 0) v)
+
+    openName (OpenLet x _) = x
+    openName (OpenLam x)   = x
+
+-- | Take the binder @x@ out of the index space of @body@.
+--
+-- An occurrence of this binding becomes @marker\@0@. An outer @x@ loses one
+-- index. Binders of any other name are unchanged.
+forgetLet :: Text.Text -> Text.Text -> Expr s a -> Expr s a
+forgetLet x marker = go 0
+  where
+    go depth (Var (V y i))
+        | y == x && i == depth = Var (V marker 0)
+        | y == x && i > depth  = Var (V y (i - 1))
+        | otherwise            = Var (V y i)
+    go depth (Lam cs fb b) =
+        Lam cs
+            (fb
+                { functionBindingAnnotation =
+                    go depth (functionBindingAnnotation fb)
+                }
+            )
+            (go (next depth (functionBindingVariable fb)) b)
+    go depth (Pi cs y a b) =
+        Pi cs y (go depth a) (go (next depth y) b)
+    go depth (Let (Binding s0 y s1 ann s2 r) body) =
+        Let
+            (Binding s0 y s1 (fmap (fmap (go depth)) ann) s2 (go depth r))
+            (go (next depth y) body)
+    go depth e =
+        Lens.over Syntax.subExpressions (go depth) e
+
+    next depth y
+        | y == x    = depth + 1
+        | otherwise = depth
 
 -- | Substitute every @let@.
 --

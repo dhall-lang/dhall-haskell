@@ -63,11 +63,38 @@ testTree =
             [ testJSONToDhall "./tasty/data/unionKeys"
             , testDhallToJSON "./tasty/data/unionKeys"
             ]
+        , testLetUnderEncoding
         ]
     where
         defaultConversion = JSONToDhall.defaultConversion
         omissibleLists = defaultConversion{JSONToDhall.omissibleLists = True}
         strictRecs = defaultConversion{JSONToDhall.strictRecs = True}
+
+-- | A shared subterm under the JSON encoding lambdas converts to the same
+-- JSON as the let-free value.
+testLetUnderEncoding :: TestTree
+testLetUnderEncoding = Test.Tasty.HUnit.testCase "let under encoding" $ do
+    let text =
+            "λ(_ : Type) → λ(_ : { array : List _ → _@1, bool : Bool → _@1, null : _, double : Double → _@1, integer : Integer → _@1, object : List { mapKey : Text, mapValue : _ } → _@1, string : Text → _@1 }) → _.array [ _.string \"hi\", _.string \"hi\" ]"
+
+    parsed <- Core.throws (Dhall.Parser.exprFromText "(test)" text)
+    resolved <- Dhall.Import.assertNoImports parsed
+    _ <- Core.throws (Dhall.TypeCheck.typeOf resolved)
+
+    let norm = Core.pretty (Core.normalize resolved)
+    Test.Tasty.HUnit.assertBool
+        "normal form shares under the encoding"
+        (Data.Text.isInfixOf "let " norm)
+
+    let converted =
+            Dhall.JSON.convertToHomogeneousMaps Dhall.JSON.defaultConversion resolved
+    actual <- Core.throws (Dhall.JSON.dhallToJSON converted)
+    beta <- Core.throws (Dhall.JSON.dhallToJSON (Core.normalizeBeta resolved))
+
+    let expected = Aeson.toJSON (["hi", "hi"] :: [Data.Text.Text])
+
+    Test.Tasty.HUnit.assertEqual "let-free json" expected actual
+    Test.Tasty.HUnit.assertEqual "normalizeBeta" beta actual
 
 testDhallToJSON :: String -> TestTree
 testDhallToJSON prefix = Test.Tasty.HUnit.testCase prefix $ do

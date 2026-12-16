@@ -34,7 +34,8 @@ Library
         microlens                 >= 0.4      && < 0.6 ,
         neat-interpolation                       < 0.6 ,
         prettyprinter             >= 1.7.0    && < 1.8 ,
-        text                      >= 0.8.0.0  && < 2.2
+        text                      >= 0.8.0.0  && < 2.2 ,
+        transformers              >= 0.5.2.0  && < 0.7
     Exposed-Modules:
         Dhall.Nix
     GHC-Options: -Wall
@@ -57,6 +58,24 @@ Executable dhall-to-nix
         optparse-generic >= 1.1.1   && < 1.6,
         text                                ,
         transformers     >= 0.5.2.0 && < 0.7
+    GHC-Options: -Wall
+    Default-Language: Haskell2010
+    if os(windows)
+        Buildable: False
+
+Test-Suite tasty
+    Type: exitcode-stdio-1.0
+    Hs-Source-Dirs: tasty
+    Main-Is: Main.hs
+    Build-Depends:
+        base         >= 4.11.0.0 && < 5 ,
+        data-fix                     < 0.4 ,
+        dhall                             ,
+        dhall-nix                         ,
+        hnix                              ,
+        tasty                        < 1.6 ,
+        tasty-hunit  >= 0.2              ,
+        text
     GHC-Options: -Wall
     Default-Language: Haskell2010
     if os(windows)
