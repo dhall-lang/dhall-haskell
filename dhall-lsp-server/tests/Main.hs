@@ -81,6 +81,7 @@ import qualified Data.Map.Strict    as Map
 import Data.Default               (def)
 import Dhall.LSP.Backend.Diagnostics (clipUserText, stripTrailingComments)
 import Dhall.LSP.State            (ServerConfig (..))
+import Dhall.Parser               (ParserImplementation (HappyParser))
 import qualified Dhall.LSP.Backend.Dhall as Backend
 import qualified Dhall.LSP.Handlers      as Handlers
 import Dhall.Pretty               (CharacterSet (..), ChooseCharacterSet (..))
@@ -608,6 +609,18 @@ configSpec =
                 ])
       parsed `shouldBe`
         Aeson.Success (def { noRemote = True } :: ServerConfig)
+    it "reads megaparsec" $ do
+      let parsed =
+            Aeson.fromJSON
+              (Aeson.object
+                [ "vscode-dhall-lsp-server" Aeson..= Aeson.object
+                    [ "megaparsec" Aeson..= True ]
+                ])
+      parsed `shouldBe`
+        Aeson.Success (def { megaparsec = True } :: ServerConfig)
+    it "defaults megaparsec to off" $
+      Aeson.fromJSON (Aeson.object [])
+        `shouldBe` Aeson.Success (def { megaparsec = False } :: ServerConfig)
     it "reads logging toggles" $ do
       let parsed =
             Aeson.fromJSON
@@ -657,7 +670,7 @@ documentLinkSpec :: Spec
 documentLinkSpec =
   describe "document links" $
     it "logs the URI and the parse error location" $
-      case Backend.parse "let x = \n" of
+      case Backend.parse HappyParser "let x = \n" of
         Right _ ->
           expectationFailure "expected a parse error"
         Left err -> do

@@ -21,7 +21,7 @@ import Dhall.Core
     , pretty
     )
 import Dhall.Import (chainedImport, localToPath)
-import Dhall.Parser (Src (..))
+import Dhall.Parser (Header, ParserImplementation, Src (..))
 
 import Dhall.LSP.Backend.Completion
     ( Completion (..)
@@ -174,6 +174,24 @@ remoteImportModeFromConfig = do
             then Import.RejectRemoteImports
             else Import.AllowRemoteImports
 
+-- | Parser implementation from the current client configuration.
+askParserImplementation :: HandlerM ParserImplementation
+askParserImplementation =
+    fmap parserImplementationFromConfig (liftLSP LSP.getConfig)
+
+-- | Parse buffer text with the configured parser.
+parseDoc :: Text -> HandlerM (Either DhallError (Expr Src Import))
+parseDoc txt = do
+    backend <- askParserImplementation
+    return (parse backend txt)
+
+-- | Parse buffer text and its header with the configured parser.
+parseDocWithHeader
+    :: Text -> HandlerM (Either DhallError (Header, Expr Src Import))
+parseDocWithHeader txt = do
+    backend <- askParserImplementation
+    return (parseWithHeader backend txt)
+
 formatLogMessage :: Dhall.LogPhase -> Text -> Text
 formatLogMessage phase msg = Util.logPrefix phase <> msg
 
@@ -191,7 +209,7 @@ phaseEnabled Dhall.LogNF        = logNF
 --   send progress logs to both the LSP client and the server log sink.
 settingsWithLogging :: EvaluateSettings -> HandlerM EvaluateSettings
 settingsWithLogging settings = do
-    ServerConfig { logImport, logTypecheck, logNF } <- liftLSP LSP.getConfig
+    cfg@ServerConfig { logImport, logTypecheck, logNF } <- liftLSP LSP.getConfig
     envRef <- use lspEnv
     let flags = Dhall.defaultLogFlags
             { Dhall._logImport = logImport
@@ -207,6 +225,7 @@ settingsWithLogging settings = do
     return
         ( Lens.set Dhall.logFlags flags
         . Lens.set Dhall.reportLog report
+        . Lens.set Dhall.parserImplementation (parserImplementationFromConfig cfg)
         $ settings
         )
 
@@ -243,7 +262,8 @@ loadFile settings uri_ = do
   fileIdentifier <- fileIdentifierFromUri uri_
   cache <- readImportCache
 
-  expr <- case parse txt of
+  parsed <- parseDoc txt
+  expr <- case parsed of
     Right e -> return e
     _ -> throwE (Error, "Failed to parse Dhall file.")
 
@@ -280,15 +300,17 @@ loadFile settings uri_ = do
 loadForTyping :: EvaluateSettings -> Uri -> HandlerM (Maybe (Expr Src Void))
 loadForTyping settings uri_ = do
     txt <- readUri uri_
-    case parse txt of
+    parsedCurrent <- parseDoc txt
+    case parsedCurrent of
         Right parsed ->
             tryLoadForTyping settings uri_ parsed
         Left _ -> do
             docs <- use documents
             snaps <- liftIO (IORef.readIORef docs)
             case Map.lookup uri_ snaps >>= snapLastGood of
-                Just good ->
-                    case parse good of
+                Just good -> do
+                    parsedGood <- parseDoc good
+                    case parsedGood of
                         Right parsed ->
                             tryLoadForTyping settings uri_ parsed
                         Left _ ->
@@ -460,8 +482,9 @@ lastGoodTypeHover settings uri_ pos current = do
     cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
     let cseOpts = cseOptionsFromServerConfig cfg
     case Map.lookup uri_ snaps of
-        Just snap | Just good <- snapLastGood snap, good /= current ->
-            case parse good of
+        Just snap | Just good <- snapLastGood snap, good /= current -> do
+            parsedGood <- parseDoc good
+            case parsedGood of
                 Left _ ->
                     return Nothing
                 Right parsed -> do
@@ -488,7 +511,8 @@ currentTypeHover
 currentTypeHover settings uri_ pos current = do
     docs <- use documents
     snaps <- liftIO (IORef.readIORef docs)
-    case parse current of
+    parsedCurrent <- parseDoc current
+    case parsedCurrent of
         Left _ ->
             return Nothing
         Right parsed -> do
@@ -564,14 +588,16 @@ documentLinkHandler =
 
         -- A syntax error has no AST.  Navigation already reuses the last
         -- buffer that parsed; document links do the same.
-        source <- case parse txt of
+        parsedCurrent <- parseDoc txt
+        source <- case parsedCurrent of
             Right _ ->
                 return txt
             Left _ -> do
                 snaps <- liftIO . IORef.readIORef =<< use documents
                 return (fromMaybe txt (Map.lookup uri_ snaps >>= snapLastGood))
 
-        case parse source of
+        parsedSource <- parseDoc source
+        case parsedSource of
             Left _ ->
                 respond (Right (InL []))
             Right expr -> do
@@ -930,7 +956,8 @@ diagnoseDocument settings _uri txt = do
   errorsRef <- use errors
   previousErrors <- liftIO $ Map.lookup _uri <$> IORef.readIORef errorsRef
 
-  (parseErrors, importErrors, typeErrors, semanticText) <- case parse txt of
+  parsedDocument <- parseDoc txt
+  (parseErrors, importErrors, typeErrors, semanticText) <- case parsedDocument of
       Left err -> do
           let parseStart =
                   case [ left | Diagnosis _ (Just (Range left _)) _ <- diagnose Nothing err ] of
@@ -1006,7 +1033,7 @@ diagnoseDocument settings _uri txt = do
               return ([], collected, typeErrs, txt)
 
   let suggestions =
-        case parse txt of
+        case parsedDocument of
           Right expr -> suggest expr
           _ -> []
 
@@ -1063,7 +1090,8 @@ documentFormattingHandler =
 
         txt <- readUri _uri
 
-        (header, expr) <- case parseWithHeader txt of
+        headerAndExpr <- parseDocWithHeader txt
+        (header, expr) <- case headerAndExpr of
           Right res -> return res
           _ -> throwE (Warning, "Failed to format dhall code; parse error.")
 
@@ -1128,7 +1156,8 @@ executeLintAndFormat request respond = do
   uri_ <- getCommandArguments request
   txt <- readUri uri_
 
-  (header, expr) <- case parseWithHeader txt of
+  headerAndExpr <- parseDocWithHeader txt
+  (header, expr) <- case headerAndExpr of
     Right res -> return res
     _ -> throwE (Warning, "Failed to lint dhall code; parse error.")
 
@@ -1231,7 +1260,8 @@ executeFreezeAllImports settings request = do
 
   fileIdentifier <- fileIdentifierFromUri uri_
   txt <- readUri uri_
-  expr <- case parse txt of
+  parsed <- parseDoc txt
+  expr <- case parsed of
     Right e -> return e
     Left _ -> throwE (Warning, "Could not freeze imports; did not parse.")
 
@@ -1283,7 +1313,8 @@ executeFreezeImport settings request = do
   let col_  = fromIntegral (args ^. position . character)
 
   txt <- readUri uri_
-  expr <- case parse txt of
+  parsed <- parseDoc txt
+  expr <- case parsed of
     Right e -> return e
     Left _ -> throwE (Warning, "Could not freeze import; did not parse.")
 
@@ -1332,7 +1363,8 @@ executeCheckImportHash settings request = do
   let col_  = fromIntegral (args ^. position . character)
 
   txt <- readUri uri_
-  expr <- case parse txt of
+  parsed <- parseDoc txt
+  expr <- case parsed of
     Right e -> return e
     Left _ -> throwE (Warning, "Could not check import hash; did not parse.")
 
@@ -1378,7 +1410,8 @@ executeUnfreezeImport request = do
   let col_  = fromIntegral (args ^. position . character)
 
   txt <- readUri uri_
-  expr <- case parse txt of
+  parsed <- parseDoc txt
+  expr <- case parsed of
     Right e -> return e
     Left _ -> throwE (Warning, "Could not unfreeze import; did not parse.")
 
@@ -1411,7 +1444,8 @@ executeUnfreezeAllImports
 executeUnfreezeAllImports request = do
   uri_ <- getCommandArguments request
   txt <- readUri uri_
-  expr <- case parse txt of
+  parsed <- parseDoc txt
+  expr <- case parsed of
     Right e -> return e
     Left _ -> throwE (Warning, "Could not unfreeze imports; did not parse.")
 
@@ -1469,8 +1503,9 @@ completeBeforeDot settings uri_ txt (line_, col_) = do
                     case loadedBinders of
                         Left _ ->
                             return []
-                        Right (cache', bindersExpr') ->
-                            case parse targetText of
+                        Right (cache', bindersExpr') -> do
+                            parsedTarget <- parseDoc targetText
+                            case parsedTarget of
                                 Left _ ->
                                     return []
                                 Right targetExpr -> do
@@ -1525,7 +1560,8 @@ completionHandler settings =
 
             let completionContext = buildCompletionContext bindersExpr'
 
-            case parse (Text.dropEnd 1 target_) of
+            parsedTarget <- parseDoc (Text.dropEnd 1 target_)
+            case parsedTarget of
               Left _ ->
                   return []
               Right targetExpr -> do
@@ -1691,7 +1727,8 @@ executeNormalize settings request respond = do
     if Text.null (Text.strip selected)
         then throwE (Info, "The selection is empty, so there is nothing to normalize.")
         else return ()
-    expr <- case parse selected of
+    parsedSelection <- parseDoc selected
+    expr <- case parsedSelection of
         Right e -> return e
         Left err ->
             throwE
@@ -1789,13 +1826,14 @@ executeShowOriginal
 executeShowOriginal settings request respond = do
     uri_ <- getCommandArguments request :: HandlerM Uri
     txt <- readUri uri_
-    parsed <- case parse txt of
+    parsed <- parseDoc txt
+    parsedExpr <- case parsed of
         Right e -> return e
         Left _ -> throwE (Warning, "Could not parse this file.")
     let hashed =
             [ imp
             | (Core.Note _ (Core.Embed imp@(Import (ImportHashed (Just _) _) _))) <-
-                toListOf Core.subExpressions parsed
+                toListOf Core.subExpressions parsedExpr
             ]
     (imp, hash) <- case hashed of
         imp@(Import (ImportHashed (Just hash) _) _) : _ -> return (imp, hash)
