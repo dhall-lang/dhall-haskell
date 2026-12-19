@@ -19,7 +19,7 @@ import Data.Void         (Void)
 #if __GLASGOW_HASKELL__ >= 906
 import Data.Default      (def)
 #endif
-import System.Environment (setEnv, unsetEnv)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath    ((</>))
 import Test.Tasty         (TestTree)
 
@@ -105,6 +105,7 @@ getTests = do
                 , sharedCacheReuseNormalizes
                 , nestedLoadWithThenSharedNormalizes
                 , urlHeadersThenCodeImportNormalizes
+                , merkleHashRestoredOnCacheReuse
                 , defaultStatusRecordsSources
                 , omittingImportSourcesLeavesResolutionUnchanged
                 , invalidSubstitutionKeepsParseSource
@@ -543,6 +544,69 @@ urlHeadersThenCodeImportNormalizes =
     Tasty.HUnit.testCase "URL headers and a code import of the same file" $
         pure ()
 #endif
+
+-- | A parent whose children come from a copied memory cache should still hit
+--   the semisemantic disk cache written by the first load.
+merkleHashRestoredOnCacheReuse :: TestTree
+merkleHashRestoredOnCacheReuse =
+    Tasty.HUnit.testCase "memory-cache reuse restores the parent disk-cache key" $
+        Temp.withSystemTempDirectory "dhall-merkle-cache" $ \cacheDir ->
+            Temp.withSystemTempDirectory "dhall-merkle-src" $ \dir -> do
+                originalCache <- lookupEnv "XDG_CACHE_HOME"
+                Exception.bracket
+                    (setEnv "XDG_CACHE_HOME" cacheDir)
+                    (\_ ->
+                        maybe
+                            (unsetEnv "XDG_CACHE_HOME")
+                            (setEnv "XDG_CACHE_HOME")
+                            originalCache)
+                    $ \_ -> do
+                        Text.IO.writeFile (dir </> "child.dhall") "1 + 1\n"
+                        Text.IO.writeFile (dir </> "parent.dhall") "./child.dhall\n"
+                        parentParsed <-
+                            Core.throws
+                                (Parser.exprFromText "(test)" "./parent.dhall\n")
+                        let status0 = Import.emptyStatus dir
+                        (_, firstStatus) <-
+                            State.runStateT
+                                (Import.loadWithShared parentParsed)
+                                status0
+                        let cacheFiles dir' = do
+                                let disk = dir' </> "dhall-haskell-v2"
+                                exists <- Directory.doesDirectoryExist disk
+                                if exists
+                                    then Directory.listDirectory disk
+                                    else pure []
+                        filesAfterFirst <- cacheFiles cacheDir
+                        Tasty.HUnit.assertBool
+                            "first load should write a semisemantic cache entry"
+                            (not (null filesAfterFirst))
+                        -- Keep the child in memory, but drop the parent so the
+                        -- reload has to rebuild the parent's disk-cache key.
+                        let withoutParent =
+                                Map.fromList
+                                    [ (chained, sem)
+                                    | (chained, sem) <-
+                                        Map.toList (Import._cache firstStatus)
+                                    , let Import.Chained imp = chained
+                                    , not
+                                        ( "parent.dhall"
+                                            `Text.isInfixOf` Import.prettyImport imp
+                                        )
+                                    ]
+                            reused =
+                                (Import.emptyStatus dir)
+                                    { Import._cache = withoutParent
+                                    , Import._importTypes = Import._importTypes firstStatus
+                                    , Import._graph = Import._graph firstStatus
+                                    }
+                        _ <-
+                            State.runStateT
+                                (Import.loadWithShared parentParsed)
+                                reused
+                        filesAfterReuse <- cacheFiles cacheDir
+                        List.sort filesAfterReuse
+                            Tasty.HUnit.@?= List.sort filesAfterFirst
 
 defaultStatusRecordsSources :: TestTree
 defaultStatusRecordsSources =

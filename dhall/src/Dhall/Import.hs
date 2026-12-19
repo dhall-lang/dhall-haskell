@@ -170,6 +170,7 @@ module Dhall.Import (
     , NormalizationStatus (..)
     , importSemantics
     , importNormalizationStatus
+    , importEdgeHash
     , alphaBetaNormalForIntegrityHash
     , singleCodeImport
     , prettyImport
@@ -779,6 +780,7 @@ loadImport import_ = do
                     -- A later Status may reuse `_cache` with empty
                     -- `_importBodies`.  Shared evaluation still needs a body
                     -- for the allocated reference.
+                    restoreMerkleHash import_ sem
                     when _sharedEvaluation $ do
                         ref <- ensureImportRef import_
                         when _keepImportBodies $
@@ -793,13 +795,37 @@ loadImport import_ = do
                         LoadHole hole -> do
                             zoom importHoles (State.modify' (Dhall.Map.insert import_ hole))
                             return loaded
-                        LoadOk sem -> do
+                        LoadOk sem0 -> do
+                            sem <- attachEdgeHash import_ sem0
                             zoom cache (State.modify' (Dhall.Map.insert import_ sem))
                             when _sharedEvaluation $ do
                                 ref <- ensureImportRef import_
                                 when _keepImportBodies $
                                     rememberImportBody ref (retwin (Core.renote (importSemantics sem)))
-                            return loaded
+                            return (LoadOk sem)
+
+-- | Copy a cached edge hash back into '_merkleHashCache' when that map has
+--   no entry.  A later 'Status' that reuses '_cache' starts with an empty
+--   merkle map.
+restoreMerkleHash :: Chained -> ImportSemantics -> StateT Status IO ()
+restoreMerkleHash import_ ImportSemantics { importEdgeHash } =
+    case importEdgeHash of
+        Nothing ->
+            return ()
+        Just hash -> do
+            Status { _merkleHashCache } <- State.get
+            case Dhall.Map.lookup import_ _merkleHashCache of
+                Just _ ->
+                    return ()
+                Nothing ->
+                    zoom merkleHashCache
+                        (State.modify' (Dhall.Map.insert import_ hash))
+
+-- | Record the edge hash computed while this import was loaded.
+attachEdgeHash :: Chained -> ImportSemantics -> StateT Status IO ImportSemantics
+attachEdgeHash import_ sem = do
+    Status { _merkleHashCache } <- State.get
+    return sem { importEdgeHash = Dhall.Map.lookup import_ _merkleHashCache }
 
 -- | The reference used for this import in the shared evaluation environment.
 --   Allocated once per import.
@@ -929,7 +955,7 @@ ensureNormalized :: Chained -> ImportSemantics -> StateT Status IO ImportSemanti
 ensureNormalized _ importSemantics@ImportSemantics
     { importNormalizationStatus = AlreadyNormalized } =
         return importSemantics
-ensureNormalized import_ ImportSemantics { importSemantics } = do
+ensureNormalized import_ ImportSemantics { importSemantics, importEdgeHash } = do
     logWhen _logNF LogNF ("Normalizing " <> prettyChained import_)
     Status { _normalizer } <- State.get
 
@@ -940,6 +966,7 @@ ensureNormalized import_ ImportSemantics { importSemantics } = do
             ImportSemantics
                 { importSemantics = normalized
                 , importNormalizationStatus = AlreadyNormalized
+                , importEdgeHash
                 }
 
     zoom cache (State.modify' (Dhall.Map.insert import_ normalizedSemantics))
@@ -985,6 +1012,7 @@ loadImportWithSemanticCache
                         ( LoadOk ImportSemantics
                             { importSemantics
                             , importNormalizationStatus = AlreadyNormalized
+                            , importEdgeHash = Nothing
                             }
                         )
                 else do
@@ -1046,6 +1074,7 @@ loadImportWithSemanticCache
                 ( LoadOk ImportSemantics
                     { importSemantics
                     , importNormalizationStatus = AlreadyNormalized
+                    , importEdgeHash = Nothing
                     }
                 )
 
@@ -1333,6 +1362,7 @@ finishTypecheckedImport parsedImport resolvedExpr twinExpr = do
         ( LoadOk ImportSemantics
             { importSemantics = semantics
             , importNormalizationStatus = TypecheckedOnly
+            , importEdgeHash = Nothing
             }
         )
 
@@ -1576,6 +1606,7 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
         ( LoadOk ImportSemantics
             { importSemantics
             , importNormalizationStatus = AlreadyNormalized
+            , importEdgeHash = Nothing
             }
         )
 loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importType) RawBytes)) = do
@@ -1592,6 +1623,7 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
         ( LoadOk ImportSemantics
             { importSemantics
             , importNormalizationStatus = AlreadyNormalized
+            , importEdgeHash = Nothing
             }
         )
 
@@ -1626,6 +1658,7 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
         ( LoadOk ImportSemantics
             { importSemantics
             , importNormalizationStatus = AlreadyNormalized
+            , importEdgeHash = Nothing
             }
         )
 

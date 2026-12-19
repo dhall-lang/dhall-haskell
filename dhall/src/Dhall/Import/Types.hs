@@ -83,6 +83,11 @@ data ImportSemantics = ImportSemantics
 
     , importNormalizationStatus :: NormalizationStatus
     -- ^ Whether 'importSemantics' has already been beta-normalized.
+
+    , importEdgeHash :: Maybe SHA256Digest
+    -- ^ Hash this import contributes to a parent's disk-cache key, when one
+    --   was computed.  A memory-cache hit restores this into
+    --   '_merkleHashCache'.  Frozen imports use their integrity hash instead.
     }
 
 -- | `parent` imports (i.e. depends on) `child`
