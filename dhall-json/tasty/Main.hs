@@ -63,6 +63,13 @@ testTree =
             [ testJSONToDhall "./tasty/data/unionKeys"
             , testDhallToJSON "./tasty/data/unionKeys"
             ]
+        , Test.Tasty.HUnit.testCase "Schema delayed let normalizes" $ do
+            schema <-
+                JSONToDhall.resolveSchemaExpr
+                    Dhall.Import.AllowRemoteImports
+                    "let T = List Natural in T"
+            Core.denote schema
+                Test.Tasty.HUnit.@?= (Core.App Core.List Core.Natural :: Core.Expr Void Void)
         ]
     where
         defaultConversion = JSONToDhall.defaultConversion

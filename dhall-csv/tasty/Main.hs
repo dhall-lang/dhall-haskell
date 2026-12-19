@@ -26,6 +26,7 @@ import qualified Dhall.Csv.Util
 import qualified Dhall.CsvToDhall  as CsvToDhall
 import qualified GHC.IO.Encoding
 import qualified Test.Tasty
+import qualified Test.Tasty.HUnit
 import qualified Test.Tasty.Silver as Silver
 
 
@@ -45,6 +46,11 @@ goldenTests = do
         [ dhallToCsvTree
         , csvToDhallTree
         , noHeaderCsvToDhallTree
+        , Test.Tasty.HUnit.testCase "schema delayed let normalizes" $ do
+            schema <-
+                resolveSchemaExpr AllowRemoteImports "let T = List Natural in T"
+            D.denote schema
+                Test.Tasty.HUnit.@?= (D.App D.List D.Natural :: Expr Void Void)
         ]
 
 dhallToCsvGolden :: IO TestTree

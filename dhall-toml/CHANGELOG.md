@@ -1,5 +1,6 @@
 1.0.5
 
+* `fileToDhall`, `inputToDhall`, and `textToDhall` return a normal form.
 * `fileToDhall`, `inputToDhall`, and `textToDhall` take a `RemoteImportMode`.
   `dhall-to-toml` and `toml-to-dhall` accept `--no-remote`, which rejects http
   and https imports used as code, as Text, or as Bytes, including
