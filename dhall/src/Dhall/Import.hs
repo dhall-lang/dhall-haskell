@@ -152,7 +152,9 @@ module Dhall.Import (
     , normalizer
     , startingContext
     , typecheckWithAlreadyCheckedImports
+    , typecheckWithAlreadyCheckedImportsBounded
     , typecheckLoaded
+    , typecheckLoadedBounded
     , loadRelativeToAndTypecheck
     , loadRelativeToTypecheckAndNormalize
     , loadRelativeToTypecheckAndNormalizeWith
@@ -1207,6 +1209,18 @@ typecheckWithAlreadyCheckedImports
     -> Expr Src Import
     -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void)))
 typecheckWithAlreadyCheckedImports starting parsed = do
+    checked <- typecheckWithAlreadyCheckedImportsBounded Nothing starting parsed
+    return (fmap (fmap fst) checked)
+
+-- | Like 'typecheckWithAlreadyCheckedImports', but quote the inferred type
+--   under an optional byte budget.  The 'Bool' is 'True' when quoting was
+--   cut short.
+typecheckWithAlreadyCheckedImportsBounded
+    :: Maybe Int
+    -> Dhall.Context.Context (Expr Src Void)
+    -> Expr Src Import
+    -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void, Bool)))
+typecheckWithAlreadyCheckedImportsBounded budget starting parsed = do
     Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
     chosen <- chooseResolvedArm parent parsed
@@ -1223,15 +1237,28 @@ typecheckWithAlreadyCheckedImports starting parsed = do
                     Nothing ->
                         return Nothing
                     Just (types, semantics) ->
-                        case Dhall.TypeCheck.typeWithImports
-                                (embedTyper types)
-                                semantics
-                                (unsafeCoerce starting)
-                                substituted of
-                            Left _ ->
-                                return Nothing
-                            Right typ ->
-                                return (importFreeType typ)
+                        case budget of
+                            Nothing ->
+                                case Dhall.TypeCheck.typeWithImports
+                                        (embedTyper types)
+                                        semantics
+                                        (unsafeCoerce starting)
+                                        substituted of
+                                    Left _ ->
+                                        return Nothing
+                                    Right typ ->
+                                        return (importFreeTypeBounded (typ, False))
+                            Just nbytes ->
+                                case Dhall.TypeCheck.typeWithImportsBounded
+                                        nbytes
+                                        (embedTyper types)
+                                        semantics
+                                        (unsafeCoerce starting)
+                                        substituted of
+                                    Left _ ->
+                                        return Nothing
+                                    Right quoted ->
+                                        return (importFreeTypeBounded quoted)
 
 -- | 'typecheckWithAlreadyCheckedImports' for the root expression, falling
 --   back to 'Dhall.TypeCheck.typeWith' of the inlined tree.
@@ -1240,23 +1267,52 @@ typecheckLoaded
     -> Expr Src Void
     -> StateT Status IO (Either (TypeError Src Void) (Expr Src Void))
 typecheckLoaded parsed inlined = do
+    checked <- typecheckLoadedBounded Nothing parsed inlined
+    return (fmap fst checked)
+
+-- | Like 'typecheckLoaded', but quote the inferred type under an optional
+--   byte budget.  The 'Bool' is 'True' when quoting was cut short.
+typecheckLoadedBounded
+    :: Maybe Int
+    -> Expr Src Import
+    -> Expr Src Void
+    -> StateT Status IO (Either (TypeError Src Void) (Expr Src Void, Bool))
+typecheckLoadedBounded budget parsed inlined = do
     Status { _startingContext } <- State.get
-    checked <- typecheckWithAlreadyCheckedImports _startingContext parsed
+    checked <-
+        typecheckWithAlreadyCheckedImportsBounded budget _startingContext parsed
     case checked of
-        Just (Right typ) ->
-            return (Right typ)
+        Just (Right quoted) ->
+            return (Right quoted)
         Just (Left err) ->
             return (Left err)
         Nothing ->
-            return (Dhall.TypeCheck.typeWith _startingContext inlined)
+            case budget of
+                Nothing ->
+                    return
+                        ( fmap
+                            (\typ -> (typ, False))
+                            (Dhall.TypeCheck.typeWith _startingContext inlined)
+                        )
+                Just nbytes ->
+                    case startingTypingContext _startingContext of
+                        Left err ->
+                            return (Left err)
+                        Right ctx ->
+                            return
+                                (Dhall.TypeCheck.typeWithContextBounded
+                                    nbytes
+                                    ctx
+                                    inlined
+                                )
 
-importFreeType
-    :: Expr Src Import
-    -> Maybe (Either (TypeError Src Void) (Expr Src Void))
-importFreeType typ =
+importFreeTypeBounded
+    :: (Expr Src Import, Bool)
+    -> Maybe (Either (TypeError Src Void) (Expr Src Void, Bool))
+importFreeTypeBounded (typ, cut) =
     case traverse (const Nothing) typ of
         Just typ' ->
-            Just (Right typ')
+            Just (Right (typ', cut))
         Nothing ->
             Nothing
 

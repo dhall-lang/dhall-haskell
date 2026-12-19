@@ -15,6 +15,7 @@ module Dhall.TypeCheck (
     , typeOf
     , typeWithA
     , typeWithImports
+    , typeWithImportsBounded
     , TypingContext
     , emptyTypingContext
     , extendLet
@@ -168,7 +169,34 @@ typeWithImports
     -> Expr s a
     -> Either (TypeError s a) (Expr s a)
 typeWithImports typer semantics context expression =
-    fmap (Dhall.Core.renote . Eval.quote EmptyNames) (infer typer ctx expression)
+    fmap (Dhall.Core.renote . Eval.quote EmptyNames)
+        (inferWithImports typer semantics context expression)
+
+-- | Like 'typeWithImports', but stop quoting the inferred type once the
+--   estimated rendered size reaches @budget@ bytes.  The 'Bool' is 'True'
+--   when quoting was cut short.
+typeWithImportsBounded
+    :: (Eq a, Ord a, Pretty a)
+    => Int
+    -> Typer a
+    -> Data.Map.Map a (Expr Void a)
+    -> Context (Expr s a)
+    -> Expr s a
+    -> Either (TypeError s a) (Expr s a, Bool)
+typeWithImportsBounded budget typer semantics context expression = do
+    typeVal <- inferWithImports typer semantics context expression
+    let (quoted, cut) = Eval.quoteBounded budget Eval.EmptyNames typeVal
+    return (Dhall.Core.renote quoted, cut)
+
+inferWithImports
+    :: (Eq a, Ord a, Pretty a)
+    => Typer a
+    -> Data.Map.Map a (Expr Void a)
+    -> Context (Expr s a)
+    -> Expr s a
+    -> Either (TypeError s a) (Val a)
+inferWithImports typer semantics context expression =
+    infer typer ctx expression
   where
     Ctx baseValues types = contextToCtx context
 

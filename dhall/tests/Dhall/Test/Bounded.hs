@@ -8,6 +8,9 @@ import Data.Void (Void)
 import Dhall.Bounded (Bound (..))
 import GHC.Clock (getMonotonicTime)
 import Dhall.Main (Options (..), parserInfoOptions)
+import qualified Control.Monad.Trans.State.Strict
+import qualified Dhall.Context
+import qualified Dhall.Import
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, renderFailure)
 import Test.Tasty (TestTree)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
@@ -26,6 +29,7 @@ tests =
         , truncatedRenderingEndsWithEllipsis
         , allocationLimitStopsNormalization
         , outputBudgetStopsQuoting
+        , compositionalTypeHonorsOutputBudget
         , timeLimitInterruptsPureWork
         ]
 
@@ -153,6 +157,62 @@ outputBudgetStopsQuoting = testCase "output bytes stop quoting a large record ea
                         (Text.length text < 400)
                 Truncated text ->
                     assertFailure ("prettyBounded unexpectedly truncated " <> Text.unpack text)
+
+-- | Compositional type-checking used to quote the full inferred type even
+--   when @--max-output-size@ was set.  A large record type should still stop
+--   quoting on that fast path.
+compositionalTypeHonorsOutputBudget :: TestTree
+compositionalTypeHonorsOutputBudget =
+    testCase "compositional type path honors --max-output-size" $ do
+        let fields =
+                Text.intercalate ", "
+                    [ "f" <> Text.pack (show i) <> " = " <> Text.pack (show i)
+                    | i <- [1 .. 80 :: Int]
+                    ]
+            source = "{ " <> fields <> " }"
+        parsed <- case Parser.exprFromText mempty source of
+            Left err -> assertFailure (show err)
+            Right expression -> return expression
+        ((resolved, _), status) <-
+            Control.Monad.Trans.State.Strict.runStateT
+                (Dhall.Import.loadWithShared parsed)
+                (Dhall.Import.emptyStatus ".")
+        checked <-
+            Control.Monad.Trans.State.Strict.evalStateT
+                ( Dhall.Import.typecheckWithAlreadyCheckedImportsBounded
+                    (Just 80)
+                    Dhall.Context.empty
+                    parsed
+                )
+                status
+        case checked of
+            Just (Right (quoted, True)) -> do
+                let doc = Pretty.prettyCharacterSet Pretty.ASCII quoted
+                case Bounded.prettyBounded (maxBound :: Int) doc of
+                    Complete text ->
+                        assertBool
+                            ("quoted type is still too large: " <> show (Text.length text))
+                            (Text.length text < 400)
+                    Truncated text ->
+                        assertFailure
+                            ("prettyBounded unexpectedly truncated " <> Text.unpack text)
+            Just (Right (_, False)) ->
+                assertFailure "compositional type quoting should stop at the budget"
+            Just (Left err) ->
+                assertFailure (show err)
+            Nothing ->
+                assertFailure "compositional type-checking should succeed for a record literal"
+        loaded <-
+            Control.Monad.Trans.State.Strict.evalStateT
+                (Dhall.Import.typecheckLoadedBounded (Just 80) parsed resolved)
+                status
+        case loaded of
+            Right (_, True) ->
+                return ()
+            Right (_, False) ->
+                assertFailure "typecheckLoadedBounded should report a cut quote"
+            Left err ->
+                assertFailure (show err)
 
 truncatedRenderingEndsWithEllipsis :: TestTree
 truncatedRenderingEndsWithEllipsis = testCase "truncation ends with an ellipsis" $ do

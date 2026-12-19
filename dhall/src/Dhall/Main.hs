@@ -1209,14 +1209,15 @@ command (Options {..}) = do
                             Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
                         checked <-
                             State.evalStateT
-                                (Dhall.Import.typecheckWithAlreadyCheckedImports
+                                (Dhall.Import.typecheckWithAlreadyCheckedImportsBounded
+                                    (Just nbytes)
                                     (view Dhall.Import.startingContext status)
                                     expression
                                 )
                                 status
                         case checked of
-                            Just (Right inferredType) ->
-                                return (inferredType, False)
+                            Just (Right quoted) ->
+                                return quoted
                             _ ->
                                 Dhall.Core.throws
                                     (Dhall.TypeCheck.typeWithContextBounded
