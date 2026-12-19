@@ -223,14 +223,29 @@ loadHere
     => Dhall.Expr Dhall.Src Dhall.Import
     -> m (Dhall.Expr Dhall.Src Void)
 loadHere expression = do
-    Env { envRemoteImportMode, envLogFlags, envParserImplementation } <- get
+    Env { envRemoteImportMode, envLogFlags, envParserImplementation, envBindings, envIt } <- get
     let status =
             (Dhall.emptyStatus ".")
                 { Dhall._remoteImportMode = envRemoteImportMode
                 , Dhall._logFlags = envLogFlags
                 , Dhall._parserImplementation = envParserImplementation
                 }
-    liftIO (State.evalStateT (Dhall.loadWith expression) status)
+        closedInput = null (Dhall.Context.toList envBindings) && null envIt
+    liftIO $ do
+        ((resolved, _), status') <-
+            State.runStateT (Dhall.loadWithShared expression) status
+        -- Session bindings live in a typing context the shared checker does
+        -- not see.  A closed input can still use 'typecheckLoaded'.
+        if closedInput
+            then do
+                inferred <-
+                    State.evalStateT
+                        (Dhall.typecheckLoaded expression resolved)
+                        status'
+                case inferred of
+                    Left err -> throwIO err
+                    Right _ -> return resolved
+            else return resolved
 
 
 eval :: ( MonadIO m, MonadState Env m ) => String -> m ()

@@ -106,10 +106,7 @@ main = do
                     errOutput exception
                 Right parsedExpression -> do
                   mode <- Data.IORef.readIORef modeRef
-                  let load = case mode of
-                          Dhall -> Dhall.Import.loadRelativeToTypecheckAndNormalize
-                          Hash  -> Dhall.Import.loadRelativeToTypecheckAndNormalize
-                          _     -> Dhall.Import.loadRelativeToAndTypecheck
+                  let load = Dhall.Import.loadRelativeToTypecheckAndNormalize
                   eitherResolvedExpression <-
                       Control.Exception.try
                           (load

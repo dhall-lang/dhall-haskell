@@ -59,8 +59,8 @@ main = handle (Dhall.detailed (do
             (Dhall.Import.emptyStatus ".")
                 { Dhall.Import._remoteImportMode = remoteImportMode }
 
-    (expr', status') <-
-        State.runStateT (Dhall.Import.loadWith expr) status
+    ((expr', shared), status') <-
+        State.runStateT (Dhall.Import.loadWithShared expr) status
 
     inferred <-
         State.evalStateT
@@ -71,7 +71,10 @@ main = handle (Dhall.detailed (do
         Left  err -> Control.Exception.throwIO err
         Right _   -> return ()
 
-    nix <- case Dhall.Nix.dhallToNix expr' of
+    normalized <-
+        Control.Exception.evaluate (Dhall.Import.normalizeLoaded status' shared)
+
+    nix <- case Dhall.Nix.dhallToNix normalized of
         Left err  -> Control.Exception.throwIO err
         Right nix -> return nix
     print (Dhall.Nix.prettyNix nix) ))

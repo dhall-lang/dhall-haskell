@@ -215,7 +215,7 @@ module Dhall.JSON (
     ) where
 
 import Control.Applicative (empty, (<|>))
-import Control.Exception   (Exception, throwIO)
+import Control.Exception   (Exception, evaluate, throwIO)
 import Control.Monad       (guard)
 import Data.Aeson          (ToJSON (..), Value (..))
 import Data.Maybe          (fromMaybe)
@@ -1201,13 +1201,15 @@ loadRelativeToWithMode remoteImportMode rootDirectory expression = do
                 { Dhall.Import._semanticCacheMode = UseSemanticCache
                 , Dhall.Import._remoteImportMode = remoteImportMode
                 }
-    (resolved, status') <-
-        State.runStateT (Dhall.Import.loadWith expression) status
+    ((resolved, shared), status') <-
+        State.runStateT (Dhall.Import.loadWithShared expression) status
     inferred <-
         State.evalStateT
             (Dhall.Import.typecheckLoaded expression resolved)
             status'
-    pure (resolved, inferred)
+    normalized <-
+        evaluate (Dhall.Import.normalizeLoaded status' shared)
+    pure (normalized, inferred)
 
 {-| Convert a piece of Text carrying a Dhall inscription to an equivalent JSON Value
 
