@@ -102,6 +102,9 @@ getTests = do
                 , customNormalizerEvaluatesInlinedTree
                 , customNormalizerSharedTreeStillNormalizes
                 , sharedImportRefsHaveBodies
+                , sharedCacheReuseNormalizes
+                , nestedLoadWithThenSharedNormalizes
+                , urlHeadersThenCodeImportNormalizes
                 , defaultStatusRecordsSources
                 , omittingImportSourcesLeavesResolutionUnchanged
                 , invalidSubstitutionKeepsParseSource
@@ -382,6 +385,164 @@ sharedImportRefsHaveBodies =
 
     importRefs (Core.Embed ref) = [ref]
     importRefs expr = concatMap importRefs (Lens.toListOf Core.subExpressions expr)
+
+-- | A later 'Status' that reuses '_cache' starts with empty '_importBodies'.
+--   Shared evaluation of a cache hit must still restore a body.
+sharedCacheReuseNormalizes :: TestTree
+sharedCacheReuseNormalizes =
+    Tasty.testGroup "shared cache reuse across Status values"
+        [ Tasty.HUnit.testCase "normalizeLoaded succeeds after reusing _cache" $
+            Temp.withSystemTempDirectory "dhall-cache-reuse" $ \dir -> do
+                Text.IO.writeFile (dir </> "child.dhall") "1 + 1\n"
+                firstParsed <-
+                    Core.throws
+                        (Parser.exprFromText "(test)" "{ a = ./child.dhall, b = ./child.dhall }\n")
+                secondParsed <-
+                    Core.throws
+                        (Parser.exprFromText "(test)" "{ c = ./child.dhall }\n")
+                let status0 =
+                        (Import.emptyStatus dir)
+                            { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+                ((_, firstTwin), firstStatus) <-
+                    State.runStateT (Import.loadWithShared firstParsed) status0
+                let reused =
+                        (Import.emptyStatus dir)
+                            { Import._semanticCacheMode = Import.IgnoreSemanticCache
+                            , Import._cache = Import._cache firstStatus
+                            , Import._importTypes = Import._importTypes firstStatus
+                            , Import._graph = Import._graph firstStatus
+                            }
+                ((secondResolved, secondTwin), secondStatus) <-
+                    State.runStateT (Import.loadWithShared secondParsed) reused
+                let refs = importRefsOf secondTwin
+                Tasty.HUnit.assertBool "second twin has an import" (not (null refs))
+                mapM_ (assertHasBody secondStatus) refs
+                freshNF <- freshSharedNF dir secondParsed
+                let reusedNF =
+                        Core.denote (Import.normalizeLoaded secondStatus secondTwin)
+                            :: Core.Expr Void Void
+                    firstNF =
+                        Core.denote (Import.normalizeLoaded firstStatus firstTwin)
+                            :: Core.Expr Void Void
+                reusedNF Tasty.HUnit.@?= freshNF
+                firstNF
+                    Tasty.HUnit.@?= Core.RecordLit
+                        ( Map.fromList
+                            [ ("a", Core.makeRecordField (Core.NaturalLit 2))
+                            , ("b", Core.makeRecordField (Core.NaturalLit 2))
+                            ]
+                        )
+                checked <-
+                    State.evalStateT
+                        (Import.typecheckLoaded secondParsed secondResolved)
+                        secondStatus
+                case checked of
+                    Right _ ->
+                        pure ()
+                    Left err ->
+                        Tasty.HUnit.assertFailure (show err)
+        ]
+  where
+    freshSharedNF dir parsed = do
+        let status =
+                (Import.emptyStatus dir)
+                    { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+        ((_, twin), status') <-
+            State.runStateT (Import.loadWithShared parsed) status
+        pure
+            ( Core.denote (Import.normalizeLoaded status' twin)
+                :: Core.Expr Void Void
+            )
+
+    assertHasBody status ref =
+        Tasty.HUnit.assertBool "missing import body" $
+            Map.member ref (Import._importBodies status)
+
+    importRefsOf (Core.Embed ref) = [ref]
+    importRefsOf expr =
+        concatMap importRefsOf (Lens.toListOf Core.subExpressions expr)
+
+headersNormalForm :: FilePath -> IO (Core.Expr Void Void)
+headersNormalForm dir = do
+    text <- Text.IO.readFile (dir </> "headers.dhall")
+    parsed <- Core.throws (Parser.exprFromText "headers.dhall" text)
+    resolved <- Import.assertNoImports parsed
+    pure (Core.denote (Core.normalize resolved))
+
+-- | Nested 'loadWith' used to cache a file with no shared body.  A later
+--   shared load of that file on the same 'Status' must still normalize.
+nestedLoadWithThenSharedNormalizes :: TestTree
+nestedLoadWithThenSharedNormalizes =
+    Tasty.HUnit.testCase "loadWith then loadWithShared of the same file normalizes" $
+        Temp.withSystemTempDirectory "dhall-nested-loadwith" $ \dir -> do
+            Text.IO.writeFile
+                (dir </> "headers.dhall")
+                "[ { mapKey = \"User-Agent\", mapValue = \"Dhall\" } ]\n"
+            headersParsed <-
+                Core.throws (Parser.exprFromText "(test)" "./headers.dhall\n")
+            sharedParsed <-
+                Core.throws
+                    (Parser.exprFromText "(test)" "{ h = ./headers.dhall }\n")
+            let status0 =
+                    (Import.emptyStatus dir)
+                        { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+            status1 <-
+                State.execStateT (Import.loadWith headersParsed) status0
+            ((_, twin), status2) <-
+                State.runStateT (Import.loadWithShared sharedParsed) status1
+            expected <- headersNormalForm dir
+            let nf =
+                    Core.denote (Import.normalizeLoaded status2 twin)
+                        :: Core.Expr Void Void
+            nf
+                Tasty.HUnit.@?= Core.RecordLit
+                    (Map.fromList [ ("h", Core.makeRecordField expected) ])
+
+-- | URL headers load the same file that a later code import uses.
+urlHeadersThenCodeImportNormalizes :: TestTree
+urlHeadersThenCodeImportNormalizes =
+#if defined(WITH_HTTP)
+    Tasty.testGroup "URL headers and a code import of the same file"
+        [ headersThenCode
+            "headers first"
+            ( Text.unlines
+                [ "let remote ="
+                , "      https://localhost:18443/cors/NoCORS.dhall using ./headers.dhall"
+                , "in  ./headers.dhall"
+                ]
+            )
+        , headersThenCode
+            "code import first"
+            ( Text.unlines
+                [ "let headers = ./headers.dhall"
+                , "let remote ="
+                , "      https://localhost:18443/cors/NoCORS.dhall using ./headers.dhall"
+                , "in  headers"
+                ]
+            )
+        ]
+  where
+    headersThenCode name code =
+        Tasty.HUnit.testCase name $
+            Temp.withSystemTempDirectory "dhall-url-headers" $ \dir -> do
+                Text.IO.writeFile
+                    (dir </> "headers.dhall")
+                    "[ { mapKey = \"User-Agent\", mapValue = \"Dhall\" } ]\n"
+                parsed <- Core.throws (Parser.exprFromText "(test)" code)
+                let status =
+                        (importStatus dir)
+                            { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+                ((_, twin), status') <-
+                    State.runStateT (Import.loadWithShared parsed) status
+                expected <- headersNormalForm dir
+                let nf =
+                        Core.denote (Import.normalizeLoaded status' twin)
+                            :: Core.Expr Void Void
+                nf Tasty.HUnit.@?= expected
+#else
+    Tasty.HUnit.testCase "URL headers and a code import of the same file" $
+        pure ()
+#endif
 
 defaultStatusRecordsSources :: TestTree
 defaultStatusRecordsSources =

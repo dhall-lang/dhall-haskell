@@ -776,9 +776,15 @@ loadImport import_ = do
         Nothing ->
             case Dhall.Map.lookup import_ _cache of
                 Just sem -> do
+                    -- A later Status may reuse `_cache` with empty
+                    -- `_importBodies`.  Shared evaluation still needs a body
+                    -- for the allocated reference.
                     when _sharedEvaluation $ do
-                        _ <- ensureImportRef import_
-                        return ()
+                        ref <- ensureImportRef import_
+                        when _keepImportBodies $
+                            rememberImportBody
+                                ref
+                                (retwin (Core.renote (importSemantics sem)))
                     return (LoadOk sem)
                 Nothing -> do
                     logWhen _logImport LogImport ("Resolving " <> prettyChained import_)
@@ -2083,7 +2089,10 @@ getCacheBaseDirectory report = alternative₀ <|> alternative₁ <|> alternative
 normalizeHeadersIn :: URL -> StateT Status IO URL
 normalizeHeadersIn url@URL { headers = Just headersExpression } = do
     Status { _stack } <- State.get
-    loadedExpr <- loadWith headersExpression
+    -- Keep the outer load's shared-evaluation flag.  `loadWith` would turn it
+    -- off, cache the header file with no body, and a later code import of
+    -- that same file would then fail in `normalizeLoaded`.
+    loadedExpr <- loadInlinedKeepingShared headersExpression
     let handler (e :: SomeException) = throwMissingImport (Imported _stack e)
     normalized <- liftIO $ handle handler (normalizeHeaders loadedExpr)
     return url { headers = Just (fmap absurd normalized) }
@@ -2234,6 +2243,14 @@ loadWith expression = do
     State.modify' (\s -> s { _sharedEvaluation = False })
     fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveImports expression)
         `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
+
+-- | Resolve imports and return only the inlined expression.
+--
+--   Unlike 'loadWith', this leaves '_sharedEvaluation' unchanged.  Nested
+--   header loads use it so a shared outer load still records import bodies.
+loadInlinedKeepingShared :: Expr Src Import -> StateT Status IO (Expr Src Void)
+loadInlinedKeepingShared expression =
+    fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveImports expression)
 
 -- | 'loadWith' for 'CollectErrors'.
 --
