@@ -1237,29 +1237,32 @@ typecheckWithAlreadyCheckedImportsBounded budget starting parsed = do
                 case prepared of
                     Nothing ->
                         return Nothing
-                    Just (types, semantics) ->
-                        case budget of
-                            Nothing ->
-                                case Dhall.TypeCheck.typeWithImports
-                                        (embedTyper types)
-                                        semantics
-                                        (unsafeCoerce starting)
-                                        substituted of
-                                    Left _ ->
-                                        return Nothing
-                                    Right typ ->
-                                        return (importFreeTypeBounded (typ, False))
-                            Just nbytes ->
-                                case Dhall.TypeCheck.typeWithImportsBounded
-                                        nbytes
-                                        (embedTyper types)
-                                        semantics
-                                        (unsafeCoerce starting)
-                                        substituted of
-                                    Left _ ->
-                                        return Nothing
-                                    Right quoted ->
-                                        return (importFreeTypeBounded quoted)
+                    Just (types, semantics)
+                        | not (embedsHaveTypes types substituted) ->
+                            return Nothing
+                        | otherwise ->
+                            case budget of
+                                Nothing ->
+                                    case Dhall.TypeCheck.typeWithImports
+                                            (embedTyper types)
+                                            semantics
+                                            (unsafeCoerce starting)
+                                            substituted of
+                                        Left _ ->
+                                            return Nothing
+                                        Right typ ->
+                                            return (importFreeTypeBounded (typ, False))
+                                Just nbytes ->
+                                    case Dhall.TypeCheck.typeWithImportsBounded
+                                            nbytes
+                                            (embedTyper types)
+                                            semantics
+                                            (unsafeCoerce starting)
+                                            substituted of
+                                        Left _ ->
+                                            return Nothing
+                                        Right quoted ->
+                                            return (importFreeTypeBounded quoted)
 
 -- | Type-check a parsed fragment in an existing typing context, leaving
 --   each child import as an 'Embed'.  Returns 'Nothing' when a child has
@@ -1281,19 +1284,22 @@ typecheckParsedInContext ctx parsed = do
             case prepared of
                 Nothing ->
                     return Nothing
-                Just (types, semantics) ->
-                    case Dhall.TypeCheck.typeWithImportsContext
-                            (embedTyper types)
-                            semantics
-                            ctx
-                            substituted of
-                        Left _ ->
-                            -- A type error here may still mention an import.
-                            -- The caller falls back to the inlined checker,
-                            -- which reports the same error without imports.
-                            return Nothing
-                        Right typ ->
-                            return (importFreeType typ)
+                Just (types, semantics)
+                    | not (embedsHaveTypes types substituted) ->
+                        return Nothing
+                    | otherwise ->
+                        case Dhall.TypeCheck.typeWithImportsContext
+                                (embedTyper types)
+                                semantics
+                                ctx
+                                substituted of
+                            Left _ ->
+                                -- A type error here may still mention an import.
+                                -- The caller falls back to the inlined checker,
+                                -- which reports the same error without imports.
+                                return Nothing
+                            Right typ ->
+                                return (importFreeType typ)
 
 -- | 'typecheckWithAlreadyCheckedImports' for the root expression, falling
 --   back to 'Dhall.TypeCheck.typeWith' of the inlined tree.
@@ -1386,9 +1392,18 @@ importCheckEnvironment parent expr = do
                 typ <- cachedImportType child sem
                 return (Just (imp, typ, importSemantics sem))
 
+-- | Type of an import already loaded for this file.
+--
+--   The compositional checkers return 'Nothing' before calling this when an
+--   import is missing from @types@, so a missing import is not given type
+--   @Type@.
 embedTyper :: Map.Map Import (Expr Src Void) -> Dhall.TypeCheck.Typer Import
 embedTyper types imp =
-    unsafeCoerce (Map.findWithDefault (Const Syntax.Type) imp types)
+    case Map.lookup imp types of
+        Just typ ->
+            unsafeCoerce typ
+        Nothing ->
+            Core.internalError "embedTyper: import is missing from the type map"
 
 startingTypingContext
     :: Dhall.Context.Context (Expr Src Void)
@@ -1401,13 +1416,21 @@ startingTypingContext context =
 
 -- | Keep the arm of @?@ that resolution kept.
 --
---   The parsed expression still contains both arms.  The arm that loaded is
+--   The parsed expression still contains both arms.  When resolution recorded
+--   which arm it kept, that record is used.  Otherwise the arm that loaded is
 --   the one whose imports are all in the cache.  Checking the other arm would
 --   require imports that were never fetched, and the caller would then
 --   type-check the inlined file instead.
 chooseResolvedArm :: Chained -> Expr Src Import -> StateT Status IO (Expr Src Import)
-chooseResolvedArm parent (Note src expr) =
-    fmap (Note src) (chooseResolvedArm parent expr)
+chooseResolvedArm parent (Note src expr) = do
+    Status { _resolvedAlts } <- State.get
+    case (Core.shallowDenote expr, Dhall.Map.lookup src _resolvedAlts) of
+        (ImportAlt left _, Just KeptLeftArm) ->
+            Note src <$> chooseResolvedArm parent left
+        (ImportAlt _ right, Just KeptRightArm) ->
+            Note src <$> chooseResolvedArm parent right
+        _ ->
+            Note src <$> chooseResolvedArm parent expr
 chooseResolvedArm parent (ImportAlt left right) = do
     chosenLeft <- chooseResolvedArm parent left
     ready <- childrenCached parent chosenLeft
@@ -1428,6 +1451,23 @@ importsOf :: Expr Src Import -> [Import]
 importsOf (Embed imp) = [imp]
 importsOf (Note _ e) = importsOf e
 importsOf e = concatMap importsOf (toListOf Syntax.subExpressions e)
+
+-- | Whether every import in this expression has a type in the map.
+embedsHaveTypes :: Map.Map Import (Expr Src Void) -> Expr Src Import -> Bool
+embedsHaveTypes types expr =
+    all (`Map.member` types) (importsOf expr)
+
+-- | Remember which arm of @?@ resolution kept, when that alternative has a
+--   source span.
+recordResolvedAlt :: ResolvedAltArm -> StateT Status IO ()
+recordResolvedAlt arm = do
+    Status { _resolvingAltSrc } <- State.get
+    case _resolvingAltSrc of
+        Nothing ->
+            return ()
+        Just src ->
+            State.modify'
+                (\s -> s { _resolvedAlts = Dhall.Map.insert src arm (_resolvedAlts s) })
 
 -- | Reuse the type of the one import this file contains.
 --
@@ -2525,7 +2565,10 @@ In any expression `p ? q` the opportunistic caching rule says:
     let restore =
             State.modify' (\s -> s { _insideImportAlt = wasInside })
     result <-
-        (resolveImports a `catch` handler₀) `catch` \(e :: SomeException) -> do
+        (do kept <- resolveImports a
+            recordResolvedAlt KeptLeftArm
+            return kept
+        ) `catch` handler₀ `catch` \(e :: SomeException) -> do
             restore
             throwM e
     restore
@@ -2545,6 +2588,7 @@ In any expression `p ? q` the opportunistic caching rule says:
               throwM exception₀
           | otherwise = do
               (inlined, shared, copied) <- resolveImports b `catch` handler₁
+              recordResolvedAlt KeptRightArm
 
               -- If the left side was a frozen import
               -- and the right side succeeded
@@ -2632,7 +2676,16 @@ In any expression `p ? q` the opportunistic caching rule says:
                   else throwM (SourcedException a (MissingImports es))
 
       (do
-          (inlined, shared, copied) <- resolveImports b
+          Status { _resolvingAltSrc = savedAltSrc } <- State.get
+          case Core.shallowDenote b of
+              ImportAlt _ _ ->
+                  State.modify' (\s -> s { _resolvingAltSrc = Just a })
+              _ ->
+                  return ()
+          resolved <-
+              resolveImports b
+                  `finally` State.modify' (\s -> s { _resolvingAltSrc = savedAltSrc })
+          let (inlined, shared, copied) = resolved
           let noted = Note a inlined
           return $
               if copied

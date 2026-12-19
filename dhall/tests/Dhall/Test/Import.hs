@@ -108,6 +108,7 @@ getTests = do
                 , merkleHashRestoredOnCacheReuse
                 , hashedImportIntegrityOnSharedPath
                 , opportunisticFillWritesSemanticCache
+                , alternativeTypecheckFollowsLoadedArm
                 , defaultStatusRecordsSources
                 , omittingImportSourcesLeavesResolutionUnchanged
                 , invalidSubstitutionKeepsParseSource
@@ -739,6 +740,80 @@ opportunisticFillWritesSemanticCache =
                         hashedNF Tasty.HUnit.@?= Core.NaturalLit 3
                         Core.denote hashedResolved
                             Tasty.HUnit.@?= (Core.NaturalLit 3 :: Core.Expr Void Void)
+
+-- | Type-checking a @?@ expression follows the arm that resolution kept.
+--   A left arm that later appears in '_cache' must not change that choice.
+alternativeTypecheckFollowsLoadedArm :: TestTree
+alternativeTypecheckFollowsLoadedArm =
+    Tasty.testGroup "? type-checking follows the loaded arm"
+        [ Tasty.HUnit.testCase "missing ? ./ok.dhall still type-checks" $
+            Temp.withSystemTempDirectory "dhall-alt-right" $ \dir -> do
+                Text.IO.writeFile (dir </> "ok.dhall") "1\n"
+                parsed <-
+                    Core.throws
+                        (Parser.exprFromText "(test)" "missing ? ./ok.dhall\n")
+                let status0 =
+                        (Import.emptyStatus dir)
+                            { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+                ((resolved, _), status') <-
+                    State.runStateT (Import.loadWithShared parsed) status0
+                checked <-
+                    State.evalStateT (Import.typecheckLoaded parsed resolved) status'
+                case checked of
+                    Right typ ->
+                        Core.denote typ
+                            Tasty.HUnit.@?= (Core.Natural :: Core.Expr Void Void)
+                    Left err ->
+                        Tasty.HUnit.assertFailure (show err)
+        , Tasty.HUnit.testCase "./ok.dhall ? missing still type-checks" $
+            Temp.withSystemTempDirectory "dhall-alt-left" $ \dir -> do
+                Text.IO.writeFile (dir </> "ok.dhall") "1\n"
+                parsed <-
+                    Core.throws
+                        (Parser.exprFromText "(test)" "./ok.dhall ? missing\n")
+                let status0 =
+                        (Import.emptyStatus dir)
+                            { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+                ((resolved, _), status') <-
+                    State.runStateT (Import.loadWithShared parsed) status0
+                checked <-
+                    State.evalStateT (Import.typecheckLoaded parsed resolved) status'
+                case checked of
+                    Right typ ->
+                        Core.denote typ
+                            Tasty.HUnit.@?= (Core.Natural :: Core.Expr Void Void)
+                    Left err ->
+                        Tasty.HUnit.assertFailure (show err)
+        , Tasty.HUnit.testCase "later cache fill does not switch the kept arm" $
+            Temp.withSystemTempDirectory "dhall-alt-later" $ \dir -> do
+                Text.IO.writeFile (dir </> "right.dhall") "1\n"
+                parsed <-
+                    Core.throws
+                        ( Parser.exprFromText
+                            "(test)"
+                            "./left.dhall ? ./right.dhall\n"
+                        )
+                let status0 =
+                        (Import.emptyStatus dir)
+                            { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+                ((resolved, _), status1) <-
+                    State.runStateT (Import.loadWithShared parsed) status0
+                Core.denote resolved
+                    Tasty.HUnit.@?= (Core.NaturalLit 1 :: Core.Expr Void Void)
+                Text.IO.writeFile (dir </> "left.dhall") "True\n"
+                leftParsed <-
+                    Core.throws (Parser.exprFromText "(test)" "./left.dhall\n")
+                (_, status2) <-
+                    State.runStateT (Import.loadWithShared leftParsed) status1
+                checked <-
+                    State.evalStateT (Import.typecheckLoaded parsed resolved) status2
+                case checked of
+                    Right typ ->
+                        Core.denote typ
+                            Tasty.HUnit.@?= (Core.Natural :: Core.Expr Void Void)
+                    Left err ->
+                        Tasty.HUnit.assertFailure (show err)
+        ]
 
 defaultStatusRecordsSources :: TestTree
 defaultStatusRecordsSources =

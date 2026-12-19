@@ -67,6 +67,12 @@ newtype Chained = Chained
 instance Pretty Chained where
     pretty (Chained import_) = pretty import_
 
+-- | Which side of @?@ resolution kept.
+data ResolvedAltArm
+    = KeptLeftArm
+    | KeptRightArm
+    deriving (Eq, Show)
+
 -- | Whether an imported expression has already been beta-normalized.
 data NormalizationStatus
     = AlreadyNormalized
@@ -314,6 +320,14 @@ data Status = Status
     -- ^ When 'True', a hashed import is normalized and rejected if its
     --   semantic hash differs.  The language server leaves this 'False'
     --   during ordinary loads and checks a hash only when asked.
+
+    , _resolvedAlts :: Map Src ResolvedAltArm
+    -- ^ Arm of @?@ that resolution kept, keyed by the source span of that
+    --   alternative.  Type-checking uses this record when it is present.
+
+    , _resolvingAltSrc :: Maybe Src
+    -- ^ Span of the @?@ currently being resolved, if that alternative was
+    --   wrapped in a 'Note'.  Nested alternatives save and restore this.
     }
 
 -- | How 'Dhall.Import.loadWith' treats a failed import.
@@ -425,6 +439,10 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
     _sharedEvaluation = False
 
     _verifySemanticHash = True
+
+    _resolvedAlts = Map.empty
+
+    _resolvingAltSrc = Nothing
 
 -- | Lens from a `Status` to its `_stack` field
 stack :: Lens' Status (NonEmpty Chained)
