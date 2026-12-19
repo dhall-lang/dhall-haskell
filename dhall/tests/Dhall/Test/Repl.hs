@@ -177,6 +177,10 @@ tests =
         , sessionCase "uses a Unicode prompt" Unicode
             "1 + 1\n:quit\n" $ \session ->
                 assertHas session "unicode prompt" "⊢"
+        , sessionCase "loads a closed import and types a later binding" Unicode
+            ":save child.dhall = 1\n./child.dhall\n:let x = 2\n:type x\n:quit\n" $ \session -> do
+                assertHas session "imported value" "\n1\n"
+                assertHas session "binding type" "Natural"
         , sessionCase "creates a history file" Unicode
             "1 + 1\n:quit\n" $ \session ->
                 assertBool

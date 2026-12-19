@@ -34,8 +34,10 @@ import qualified Dhall.Crypto
 import qualified Dhall.Map                        as Map
 import qualified Dhall
 import qualified Lens.Micro                       as Lens
+import qualified Dhall.Context                    as Context
 import qualified Dhall.Import                     as Import
 import qualified Dhall.Parser                     as Parser
+import qualified Dhall.TypeCheck                  as TypeCheck
 import qualified Dhall.Test.Util                  as Test.Util
 import qualified System.Directory                 as Directory
 import qualified System.FilePath                  as FilePath
@@ -109,9 +111,14 @@ getTests = do
                 , hashedImportIntegrityOnSharedPath
                 , opportunisticFillWritesSemanticCache
                 , alternativeTypecheckFollowsLoadedArm
+                , compositionalTypeErrorIsImportFree
+                , compositionalTypeErrorKeepsContextOrder
+                , compositionalCheckerGivesUpBeforeLoad
                 , defaultStatusRecordsSources
                 , omittingImportSourcesLeavesResolutionUnchanged
                 , invalidSubstitutionKeepsParseSource
+                , chainedSubstitutionDoesNotTypecheckTwice
+                , compositionalSubstitutionErrorKeepsParseSource
                 , noRemoteTests
                 , logFlagsTests
                 ]
@@ -815,6 +822,99 @@ alternativeTypecheckFollowsLoadedArm =
                         Tasty.HUnit.assertFailure (show err)
         ]
 
+-- | A compositional type error should come back import-free, so the caller
+--   does not have to re-check the inlined tree just to print the error.
+compositionalTypeErrorIsImportFree :: TestTree
+compositionalTypeErrorIsImportFree =
+    Tasty.HUnit.testCase "compositional type error is import-free" $
+        Temp.withSystemTempDirectory "dhall-compositional-error" $ \dir -> do
+            Text.IO.writeFile (dir </> "child.dhall") "1\n"
+            parsed <-
+                Core.throws
+                    (Parser.exprFromText "(test)" "./child.dhall : Bool\n")
+            let status0 =
+                    (Import.emptyStatus dir)
+                        { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+            (_, status') <-
+                State.runStateT (Import.loadWithShared parsed) status0
+            checked <-
+                State.evalStateT
+                    (Import.typecheckWithAlreadyCheckedImports Context.empty parsed)
+                    status'
+            case checked of
+                Just (Left err) -> do
+                    -- The source listing still quotes the parent text, which
+                    -- mentions the import.  The grafted expression is the
+                    -- child's value.
+                    Core.denote (TypeCheck.current err)
+                        Tasty.HUnit.@?=
+                            ( Core.Annot (Core.NaturalLit 1) Core.Bool
+                                :: Core.Expr Void Void
+                            )
+                    Tasty.HUnit.assertBool (show err) $
+                        "Natural" `List.isInfixOf` show err
+                Just (Right _) ->
+                    Tasty.HUnit.assertFailure
+                        "ill-typed parent should not succeed"
+                Nothing ->
+                    Tasty.HUnit.assertFailure
+                        "compositional checker should report the type error"
+
+-- | Grafting a type error must keep the latest binding first.
+compositionalTypeErrorKeepsContextOrder :: TestTree
+compositionalTypeErrorKeepsContextOrder =
+    Tasty.HUnit.testCase "compositional type error keeps context order" $
+        Temp.withSystemTempDirectory "dhall-compositional-context" $ \dir -> do
+            Text.IO.writeFile (dir </> "child.dhall") "1\n"
+            parsed <-
+                Core.throws
+                    ( Parser.exprFromText
+                        "(test)"
+                        "let n = ./child.dhall in let b = True in b + n\n"
+                    )
+            let status0 =
+                    (Import.emptyStatus dir)
+                        { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+            (_, status') <-
+                State.runStateT (Import.loadWithShared parsed) status0
+            checked <-
+                State.evalStateT
+                    (Import.typecheckWithAlreadyCheckedImports Context.empty parsed)
+                    status'
+            case checked of
+                Just (Left err) ->
+                    fmap fst (Context.toList (TypeCheck.context err))
+                        Tasty.HUnit.@?= [ "b", "n" ]
+                Just (Right _) ->
+                    Tasty.HUnit.assertFailure
+                        "ill-typed let should not succeed"
+                Nothing ->
+                    Tasty.HUnit.assertFailure
+                        "compositional checker should report the type error"
+
+-- | Before the child is loaded, the compositional checker cannot run.
+compositionalCheckerGivesUpBeforeLoad :: TestTree
+compositionalCheckerGivesUpBeforeLoad =
+    Tasty.HUnit.testCase "compositional checker gives up before the child is loaded" $
+        Temp.withSystemTempDirectory "dhall-compositional-unloaded" $ \dir -> do
+            Text.IO.writeFile (dir </> "child.dhall") "1\n"
+            parsed <-
+                Core.throws
+                    (Parser.exprFromText "(test)" "./child.dhall : Bool\n")
+            let status0 =
+                    (Import.emptyStatus dir)
+                        { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+            checked <-
+                State.evalStateT
+                    (Import.typecheckWithAlreadyCheckedImports Context.empty parsed)
+                    status0
+            case checked of
+                Nothing ->
+                    pure ()
+                Just _ ->
+                    Tasty.HUnit.assertFailure
+                        "compositional checker should give up before load"
+
 defaultStatusRecordsSources :: TestTree
 defaultStatusRecordsSources =
     Tasty.HUnit.testCase "the default status records import sources" $
@@ -884,6 +984,58 @@ invalidSubstitutionKeepsParseSource =
                 Left err ->
                     Tasty.HUnit.assertBool (show err) $
                         "(substitution)" `List.isInfixOf` show err
+
+-- | Substitution chaining is forward-only, so a second pass must not turn
+--   an unbound name into a successful type-check.
+chainedSubstitutionDoesNotTypecheckTwice :: TestTree
+chainedSubstitutionDoesNotTypecheckTwice =
+    Tasty.HUnit.testCase "a chained substitution is not applied twice" $ do
+        true <-
+            Import.assertNoImports
+                =<< Core.throws (Parser.exprFromText "(substitution)" "True\n")
+        let settings =
+                Lens.set
+                    Dhall.substitutions
+                    (Map.fromList [("B", true), ("A", Core.Var "B")])
+                    Dhall.defaultInputSettings
+        result <-
+            Exception.try @SomeException $
+                Dhall.inputExprWithSettings settings "A"
+        case result of
+            Right expr ->
+                Tasty.HUnit.assertFailure
+                    ("expected an unbound variable, got " <> show expr)
+            Left err ->
+                Tasty.HUnit.assertBool (show err) $
+                    "Unbound variable" `List.isInfixOf` show err
+                    && "B" `List.isInfixOf` show err
+
+-- | The compositional checker itself keeps a substitution parse source,
+--   including when the language server calls it directly.
+compositionalSubstitutionErrorKeepsParseSource :: TestTree
+compositionalSubstitutionErrorKeepsParseSource =
+    Tasty.HUnit.testCase "a compositional substitution error keeps its parse source" $ do
+        bad <-
+            Import.assertNoImports
+                =<< Core.throws (Parser.exprFromText "(substitution)" "1 : Bool\n")
+        parsed <- Core.throws (Parser.exprFromText "(test)" "Bad : Natural\n")
+        let status0 =
+                (Import.emptyStatus ".")
+                    { Import._substitutions = Map.fromList [("Bad", bad)] }
+        checked <-
+            State.evalStateT
+                (Import.typecheckWithAlreadyCheckedImports Context.empty parsed)
+                status0
+        case checked of
+            Just (Left err) ->
+                Tasty.HUnit.assertBool (show err) $
+                    "(substitution)" `List.isInfixOf` show err
+            Just (Right _) ->
+                Tasty.HUnit.assertFailure
+                    "ill-typed substitution should not succeed"
+            Nothing ->
+                Tasty.HUnit.assertFailure
+                    "compositional checker should report the type error"
 
 resolveShared
     :: FilePath

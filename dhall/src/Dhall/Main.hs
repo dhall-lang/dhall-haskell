@@ -69,7 +69,6 @@ import Dhall.Schemas       (Schemas (..))
 import Dhall.TypeCheck     (Censored (..), DetailedTypeError (..), TypeError)
 import Dhall.Version       (dhallVersionString)
 import Lens.Micro          (set)
-import Lens.Micro.Extras   (view)
 import Options.Applicative (Parser, ParserInfo)
 import Prettyprinter       (Doc, Pretty)
 import GHC.Show            (showLitChar)
@@ -1207,23 +1206,14 @@ command (Options {..}) = do
                     (Just nbytes, Nothing) -> do
                         when (Dhall.Import.Types._logTypecheck logFlags) $
                             Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
-                        checked <-
-                            State.evalStateT
-                                (Dhall.Import.typecheckWithAlreadyCheckedImportsBounded
+                        Dhall.Core.throws
+                            =<< State.evalStateT
+                                (Dhall.Import.typecheckLoadedBounded
                                     (Just nbytes)
-                                    (view Dhall.Import.startingContext status)
                                     expression
+                                    resolvedExpression
                                 )
                                 status
-                        case checked of
-                            Just (Right quoted) ->
-                                return quoted
-                            _ ->
-                                Dhall.Core.throws
-                                    (Dhall.TypeCheck.typeWithContextBounded
-                                        nbytes
-                                        Dhall.TypeCheck.emptyTypingContext
-                                        resolvedExpression)
                     _ -> do
                         when (Dhall.Import.Types._logTypecheck logFlags) $
                             Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)

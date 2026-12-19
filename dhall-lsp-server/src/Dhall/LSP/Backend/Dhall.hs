@@ -116,6 +116,9 @@ type ImportGraph = [Import.Depends]
 -- | A cache maps Dhall imports to loaded 'Import.ImportSemantics'. Unhashed
 --   Code imports may be typechecked but not β-normal; hashed Code imports are
 --   β-normal. By reusing caches we can speed up diagnostics etc. significantly!
+--   A later load restores '_cache', '_importTypes', '_graph', '_importRefs',
+--   '_importBodies', '_importRefCount', and '_merkleHashCache' onto a fresh
+--   'Import.Status'.
 data Cache =
     Cache
         { cacheGraph :: ImportGraph
@@ -245,6 +248,10 @@ parseWithHeader backend =
     first ErrorParse . Dhall.exprAndHeaderFromTextWith backend ""
 
 -- | Resolve all imports in an expression.
+--
+--   The next 'Status' reuses '_graph', '_cache', '_importTypes',
+--   '_importRefs', '_importBodies', '_importRefCount', and
+--   '_merkleHashCache' from the previous load.
 load
     :: EvaluateSettings
     -> Import.RemoteImportMode
