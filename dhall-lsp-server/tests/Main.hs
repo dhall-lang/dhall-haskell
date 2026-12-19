@@ -556,6 +556,39 @@ diagnosticsSpec fixtureDir = do
         liftIO $ do
           _severity diag `shouldBe` Just DiagnosticSeverity_Error
           T.unpack (_message diag) `shouldContain` "Expression doesn't match annotation"
+    it "accepts a ? expression that keeps the right arm"
+      $ runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir
+      $ do
+        _ <- openDoc "AltRight.dhall" "dhall"
+        diags <- waitForDiagnostics
+        liftIO $ diags `shouldBe` []
+    it "keeps a ? arm after reopening a cached file"
+      $ runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir
+      $ do
+        _ <- openDoc "AltRight.dhall" "dhall"
+        _ <- waitForDiagnostics
+        _ <- openDoc "DuplicateImport.dhall" "dhall"
+        _ <- waitForDiagnostics
+        _ <- openDoc "AltRight.dhall" "dhall"
+        diags <- waitForDiagnostics
+        liftIO $ diags `shouldBe` []
+    it "drops a ? arm after the file is invalidated"
+      $ runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir
+      $ do
+        docId <- openDoc "AltRight.dhall" "dhall"
+        _ <- waitForDiagnostics
+        let replacement =
+#if MIN_VERSION_lsp_types(2,2,0)
+                TextDocumentContentChangeEvent
+                    (InR (TextDocumentContentChangeWholeDocument "./NonExistent.dhall\n"))
+#else
+                TextDocumentContentChangeEvent (InR (#text .== "./NonExistent.dhall\n"))
+#endif
+        changeDoc docId [replacement]
+        [diag] <- waitForDiagnosticsSource "Dhall.Import"
+        liftIO $ do
+          _severity diag `shouldBe` Just DiagnosticSeverity_Error
+          T.unpack (_message diag) `shouldContain` "Missing file"
   describe "Dhall.Parser"
     $ it "reports invalid syntax"
     $ runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir
@@ -953,6 +986,35 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
   it "normalizes a second file after reusing a cached child" $
     runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
       _ <- openDoc "FirstImport.dhall" "dhall"
+      _ <- waitForDiagnostics
+      docId <- openDoc "SecondImport.dhall" "dhall"
+      _ <- waitForDiagnostics
+      let TextDocumentIdentifier uri_ = docId
+          normalize = Command
+            { _title = "Normalize selection"
+            , _command = "dhall.server.normalize"
+            , _arguments =
+                Just
+                    [ Aeson.toJSON uri_
+                    , Aeson.toJSON (Range (Position 0 0) (Position 0 21))
+                    ]
+            }
+      normalized <- applyCommand docId normalize
+      liftIO $ normalized `shouldBe` "{ c = 2 }\n"
+  it "normalizes a second file after the first file's import is invalidated" $
+    runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
+      firstId <- openDoc "FirstImport.dhall" "dhall"
+      _ <- waitForDiagnostics
+      _ <- openDoc "SecondImport.dhall" "dhall"
+      _ <- waitForDiagnostics
+      let replacement =
+#if MIN_VERSION_lsp_types(2,2,0)
+                TextDocumentContentChangeEvent
+                    (InR (TextDocumentContentChangeWholeDocument "1\n"))
+#else
+                TextDocumentContentChangeEvent (InR (#text .== "1\n"))
+#endif
+      changeDoc firstId [replacement]
       _ <- waitForDiagnostics
       docId <- openDoc "SecondImport.dhall" "dhall"
       _ <- waitForDiagnostics

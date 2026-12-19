@@ -2,8 +2,10 @@
 
 module Main (main) where
 
+import Control.Exception (SomeException, try)
 import Data.Text         (Text)
 import Data.Void         (Void)
+import System.Timeout    (timeout)
 import Dhall.Core        (Expr)
 import Dhall.Import      (RemoteImportMode (..))
 import Dhall.CsvToDhall
@@ -51,6 +53,23 @@ goldenTests = do
                 resolveSchemaExpr AllowRemoteImports "let T = List Natural in T"
             D.denote schema
                 Test.Tasty.HUnit.@?= (D.App D.List D.Natural :: Expr Void Void)
+        , Test.Tasty.HUnit.testCase "schema type error is reported before normalizing" $ do
+            outcome <-
+                timeout 5000000 $
+                    try
+                        ( resolveSchemaExpr
+                            AllowRemoteImports
+                            "let f = \\(x : Natural) -> x x in f f"
+                        ) :: IO (Maybe (Either SomeException (Expr Src Void)))
+            case outcome of
+                Nothing ->
+                    Test.Tasty.HUnit.assertFailure
+                        "schema type error should be reported without normalizing"
+                Just (Left _) ->
+                    pure ()
+                Just (Right _) ->
+                    Test.Tasty.HUnit.assertFailure
+                        "ill-typed schema should not succeed"
         ]
 
 dhallToCsvGolden :: IO TestTree

@@ -2,7 +2,7 @@
 
 * `resolveSchemaExpr` loads a schema with
   `loadRelativeToTypecheckAndNormalizeWithMode` and returns its normal
-  form.
+  form. A schema type error is reported before the schema is normalized.
 * `codeToValue`, `codeToHeaderAndValue`, and `resolveSchemaExpr` take a
   `RemoteImportMode`. `dhall-to-json`, `json-to-dhall`, `dhall-to-yaml`, and
   `dhall-to-yaml-ng` accept `--no-remote`, which rejects http and https

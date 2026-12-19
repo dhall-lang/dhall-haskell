@@ -2,7 +2,7 @@
 
 * `resolveSchemaExpr` loads a schema with
   `loadRelativeToTypecheckAndNormalizeWithMode` and returns its normal
-  form.
+  form. A schema type error is reported before the schema is normalized.
 * `codeToValue` and `resolveSchemaExpr` take a `RemoteImportMode`.
   `dhall-to-csv` and `csv-to-dhall` accept `--no-remote`, which rejects http
   and https imports used as code, as Text, or as Bytes, including

@@ -350,9 +350,10 @@ data Status = Status
     --   semantic hash differs.  The language server leaves this 'False'
     --   during ordinary loads and checks a hash only when asked.
 
-    , _resolvedAlts :: Map Src ResolvedAltArm
-    -- ^ Arm of @?@ that resolution kept, keyed by the source span of that
-    --   alternative.  Type-checking uses this record when it is present.
+    , _resolvedAlts :: Map (Chained, Src) ResolvedAltArm
+    -- ^ Arm of @?@ that resolution kept, keyed by the file that contains the
+    --   alternative and that alternative's source span.  Type-checking uses
+    --   this record when it is present.
 
     , _resolvingAltSrc :: Maybe Src
     -- ^ Span of the @?@ currently being resolved, if that alternative was

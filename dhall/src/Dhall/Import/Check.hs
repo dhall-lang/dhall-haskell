@@ -336,14 +336,15 @@ embedTyper types imp =
 -- | Keep the arm of @?@ that resolution kept.
 --
 --   The parsed expression still contains both arms.  When resolution recorded
---   which arm it kept, that record is used.  Otherwise the arm that loaded is
---   the one whose imports are all in the cache.  Checking the other arm would
---   require imports that were never fetched, and the caller would then
---   type-check the inlined file instead.
+--   which arm it kept, that record is used.  The key is the file that
+--   contains the alternative and that alternative's source span.  Otherwise
+--   the arm that loaded is the one whose imports are all in the cache.
+--   Checking the other arm would require imports that were never fetched,
+--   and the caller would then type-check the inlined file instead.
 chooseResolvedArm :: Chained -> Expr Src Import -> StateT Status IO (Expr Src Import)
 chooseResolvedArm parent (Note src expr) = do
     Status { _resolvedAlts } <- State.get
-    case (Core.shallowDenote expr, Dhall.Map.lookup src _resolvedAlts) of
+    case (Core.shallowDenote expr, Dhall.Map.lookup (parent, src) _resolvedAlts) of
         (ImportAlt left _, Just KeptLeftArm) ->
             Note src <$> chooseResolvedArm parent left
         (ImportAlt _ right, Just KeptRightArm) ->
@@ -377,16 +378,25 @@ embedsHaveTypes types expr =
     all (`Map.member` types) (importsOf expr)
 
 -- | Remember which arm of @?@ resolution kept, when that alternative has a
---   source span.
+--   source span.  The record is keyed by the file currently being resolved
+--   and that span.
 recordResolvedAlt :: ResolvedAltArm -> StateT Status IO ()
 recordResolvedAlt arm = do
-    Status { _resolvingAltSrc } <- State.get
+    Status { _resolvingAltSrc, _stack } <- State.get
     case _resolvingAltSrc of
         Nothing ->
             return ()
         Just src ->
             State.modify'
-                (\s -> s { _resolvedAlts = Dhall.Map.insert src arm (_resolvedAlts s) })
+                ( \s ->
+                    s
+                        { _resolvedAlts =
+                            Dhall.Map.insert
+                                (NonEmpty.head _stack, src)
+                                arm
+                                (_resolvedAlts s)
+                        }
+                )
 
 -- | Reuse the type of the one import this file contains.
 --

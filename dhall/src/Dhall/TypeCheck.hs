@@ -64,6 +64,7 @@ import Dhall.Pretty                      (Ann, UnescapedLabel (..))
 import Dhall.Src                         (Src)
 import Lens.Micro                        (anyOf, over)
 import Prettyprinter                     (Doc, Pretty (..), vsep)
+import Unsafe.Coerce                     (unsafeCoerce)
 
 import Dhall.Syntax
     ( Binding (..)
@@ -96,7 +97,6 @@ import qualified Dhall.Syntax                as Syntax
 import qualified Dhall.Util
 import qualified Prettyprinter               as Pretty
 import qualified Prettyprinter.Render.String as Pretty
-import Unsafe.Coerce                         (unsafeCoerce)
 
 {-| A type synonym for `Void`
 
@@ -203,10 +203,11 @@ typeWithImportsContext typer semantics (TypingContext ctx0) expression =
     fmap (Dhall.Core.renote . Eval.quote EmptyNames)
         (infer typer ctx expression)
   where
-    -- 'TypingContext' stores import-free values.  Coercing the phantom
-    -- import parameter lets those values sit beside 'Embed's in the
-    -- fragment being checked.
-    ctx = installImports typer semantics (unsafeCoerce ctx0 :: Ctx a)
+    -- 'TypingContext' stores import-free values.  The import parameter of
+    -- those stored expressions is phantom, so coercing 'Ctx X' to 'Ctx a'
+    -- is the same pointer with a different type.  That lets those values
+    -- sit beside 'Embed's in the fragment being checked.
+    ctx = installImports semantics (unsafeCoerce ctx0 :: Ctx a)
 
 inferWithImports
     :: (Eq a, Ord a, Pretty a)
@@ -216,15 +217,14 @@ inferWithImports
     -> Expr s a
     -> Either (TypeError s a) (Val a)
 inferWithImports typer semantics context expression =
-    infer typer (installImports typer semantics (contextToCtx context)) expression
+    infer typer (installImports semantics (contextToCtx context)) expression
 
 installImports
     :: (Eq a, Ord a)
-    => Typer a
-    -> Data.Map.Map a (Expr Void a)
+    => Data.Map.Map a (Expr Void a)
     -> Ctx a
     -> Ctx a
-installImports _ semantics (Ctx baseValues types) =
+installImports semantics (Ctx baseValues types) =
     Ctx env types
   where
     env = install baseValues

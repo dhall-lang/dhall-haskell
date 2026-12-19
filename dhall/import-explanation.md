@@ -88,8 +88,11 @@ in-memory `_cache` entry as `importEdgeHash`. A later `Status` that reuses
 entry, so a parent rebuilt from cached children still names the same
 `dhall-haskell-v2/` file.
 - `_resolvedAlts` records which arm of each `?` resolution kept, keyed by
-that alternative's source span. Type-checking uses this record when it is
-present. `_resolvingAltSrc` is the span of the `?` currently being resolved.
+the file that contains the alternative and that alternative's source span.
+Type-checking uses this record when it is present. `_resolvingAltSrc` is
+the span of the `?` currently being resolved. Nested file loads and header
+loads clear that span so an inner alternative cannot record under an outer
+file's span.
 `Status` gained both fields. `ImportSemantics` gained `importEdgeHash`.
 `Status` also stores `_normalizeHeadersIn` and `_resolveImports`, installed
 by `emptyStatus`. Callers that construct those records must fill the new
@@ -182,8 +185,8 @@ Every other form is walked by visiting its parts.
     as URL headers. That restored body is import-free: it is the inlined
     `_cache` value. Nested sharing is kept only when the caller also kept
     `_importBodies`. The language server already persists bodies, refs, and
-    merkle hashes. The cache hit also restores `importEdgeHash` into
-    `_merkleHashCache` when that map has no entry.
+    merkle hashes, and recorded `?` arms. The cache hit also restores
+    `importEdgeHash` into `_merkleHashCache` when that map has no entry.
 3. Otherwise load from disk caches or from the file, store the value in
 
    `_cache`, and, when the shared tree is being built, store a body for its
@@ -334,7 +337,7 @@ the imports it mentions.
 
 It first picks the side of each `?` that actually loaded
 (`chooseResolvedArm`). When resolution recorded the kept arm for that
-source span, that record is used. An `ImportAlt` with no surrounding `Note`
+file and source span, that record is used. An `ImportAlt` with no surrounding `Note`
 still uses the cache heuristic: the arm whose imports are all in `_cache`.
 Parsed source is noted by both parsers. It then asks whether every import
 in that choice is already in `_cache`. If any is missing, it gives up and
@@ -351,7 +354,8 @@ type-checking. The inferred type is stored in `_importTypes`.
 `typecheckLoaded` is the same check for the root expression the user wrote.
 It needs the `Status` from the same load, including `_resolvedAlts`. A later
 `Status` that copies only `_cache` falls back to the cache heuristic for
-`?`. The parsed root is still unsubstituted: the checker applies the
+`?`. The language server restores `_resolvedAlts` with the other cache
+maps, so a later load of a cached file still follows the arm that loaded. The parsed root is still unsubstituted: the checker applies the
 substitution map itself. The inlined tree from a public load already has
 those substitutions, so the fallback type-checks that tree as it is. A
 compositional type error is returned after every import in the error has
@@ -456,8 +460,9 @@ If the successful side contains a placeholder from a collected error, nothing
 is written.
 
 A fill simplifies the fallback the same way `ensureNormalized` does: the
-shared twin when no custom simplifier is set and a body exists, otherwise
-`normalizeWith` of the inlined tree.
+shared twin when no custom simplifier is set and bodies were kept,
+otherwise `normalizeWith` of the inlined tree. A load that dropped bodies,
+such as `resolveWithSettings`, still fills the cache from the inlined tree.
 
 ---
 
@@ -504,23 +509,26 @@ imports. `--all` includes local ones.
 - Schema rewriting (`Dhall.Schemas.rewriteWithSchemas`).
 - `dhall-to-csv`.
 - `dhall-to-json` and `dhall-to-yaml`. YAML goes through the JSON loader.
-- `json-to-dhall` and `csv-to-dhall` load a schema with `loadWithShared`,
-`typecheckLoaded`, and `normalizeLoaded`, and convert against that normal
-form.
+- `json-to-dhall` and `csv-to-dhall` load a schema with
+`loadRelativeToTypecheckAndNormalizeWithMode` and convert against that
+normal form. A schema type error is reported before the schema is
+normalized.
 - `dhall-to-toml`. `fileToDhall`, `inputToDhall`, and `textToDhall` return
 the normal form.
 - `dhall-to-nix` and `dhall-to-bash`.
-- Every mode of `dhall-try`, including Type, JSON, and YAML.
+- `dhall-try` Type mode loads with `loadRelativeToAndTypecheck`. Dhall,
+Hash, JSON, and YAML modes use `loadRelativeToTypecheckAndNormalize`.
 - The language server, when no custom simplifier is set. It keeps shared
-bodies, references, and merkle hashes in its cache, and restores them onto
-the next `Status`, so a later hash or normalize request can simplify that
-body. With a custom simplifier it uses `loadWith` and does not keep a body.
-Ordinary loads do not check integrity hashes. Diagnostics type-check with
-the compositional checker when that check can run.
+bodies, references, merkle hashes, and recorded `?` arms in its cache, and
+restores them onto the next `Status`, so a later hash or normalize request
+can simplify that body. With a custom simplifier it uses `loadWith` and
+does not keep a body. Ordinary loads do not check integrity hashes.
+Diagnostics type-check with the compositional checker when that check can
+run.
 
 `loadRelativeToTypecheckAndNormalize` is the helper that loads the shared
 tree, type-checks, and simplifies, for callers that have no custom
-simplifier.
+simplifier. A type error is returned without normalizing.
 
 ### Inlined expression for a different reason
 
@@ -535,8 +543,8 @@ value.
 file. It does not load them.
 - `dhall normalize` rejects imports. It type-checks and simplifies the
 expression as it was written.
-- The REPL loads with `loadWith`. Closed input is type-checked with
-`typecheckLoaded`. Evaluation still uses `normalizeWithContext`, because
+- The REPL loads with `loadWith`. Type-checking happens later under the
+allocation limit. Evaluation still uses `normalizeWithContext`, because
 earlier REPL bindings live in a typing context the shared evaluator does
 not see. The load does not build a shared twin.
 

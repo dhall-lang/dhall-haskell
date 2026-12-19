@@ -1207,9 +1207,15 @@ loadRelativeToWithMode remoteImportMode rootDirectory expression = do
         State.evalStateT
             (Dhall.Import.typecheckLoaded expression resolved)
             status'
-    normalized <-
-        evaluate (Dhall.Import.normalizeLoaded status' shared)
-    pure (normalized, inferred)
+    -- Normalize only after a successful type-check, so an ill-typed
+    -- expression that would not terminate is not evaluated.
+    case inferred of
+        Left _ ->
+            pure (resolved, inferred)
+        Right _ -> do
+            normalized <-
+                evaluate (Dhall.Import.normalizeLoaded status' shared)
+            pure (normalized, inferred)
 
 {-| Convert a piece of Text carrying a Dhall inscription to an equivalent JSON Value
 

@@ -58,6 +58,10 @@ import Dhall.Import.Fetch
     ( emptyOriginHeaders
     , headersSrc
     )
+import Dhall.Import.Headers
+    ( normalizeHeaders
+    , toOriginHeaders
+    )
 import Dhall.Import.Load
     ( loadImport
     )
@@ -68,7 +72,7 @@ import Dhall.Import.Shared
     , retwin
     , unusedTwin
     , ensureImportRef
-    , normalizeLoaded
+    , normalizeImportForHash
     )
 import Dhall.Import.Subst
     ( applyStatusSubstitutions
@@ -109,12 +113,8 @@ import Dhall.Syntax
     )
 import Dhall.TypeCheck            (TypeError)
 import Dhall.Util                 (LogPhase (..))
+import Lens.Micro                 (toListOf)
 import Unsafe.Coerce              (unsafeCoerce)
-
-import Dhall.Import.Headers
-    ( normalizeHeaders
-    , toOriginHeaders
-    )
 
 import qualified Control.Exception                as Exception
 import qualified Control.Monad.State.Strict       as State
@@ -124,7 +124,6 @@ import qualified Dhall.Core                       as Core
 import qualified Dhall.Crypto
 import qualified Dhall.Map
 import qualified Dhall.Syntax                     as Syntax
-import Lens.Micro                                 (toListOf)
 
 substitutePlaceholder
     :: Src
@@ -182,11 +181,16 @@ exprHasHole expr =
 -- forms.
 normalizeHeadersIn :: URL -> StateT Status IO URL
 normalizeHeadersIn url@URL { headers = Just headersExpression } = do
-    Status { _stack } <- State.get
+    Status { _stack, _resolvingAltSrc = savedAltSrc } <- State.get
     -- Keep the outer load's shared-evaluation flag.  `loadWith` would turn it
     -- off, cache the header file with no body, and a later code import of
     -- that same file would then fail in `normalizeLoaded`.
-    loadedExpr <- loadInlinedKeepingShared headersExpression
+    -- Header expressions are not the file that owns the current `?`, so a
+    -- nested alternative must not record under the outer span.
+    State.modify' (\s -> s { _resolvingAltSrc = Nothing })
+    loadedExpr <-
+        loadInlinedKeepingShared headersExpression
+            `finally` State.modify' (\s -> s { _resolvingAltSrc = savedAltSrc })
     let handler (e :: SomeException) = throwMissingImport (Imported _stack e)
     normalized <- liftIO $ handle handler (normalizeHeaders loadedExpr)
     return url { headers = Just (fmap absurd normalized) }
@@ -270,9 +274,11 @@ loadWithHoles expression = do
 loadWithShared
     :: Expr Src Import -> StateT Status IO (Expr Src Void, Expr Src ImportRef)
 loadWithShared expression = do
+    Status { _sharedEvaluation = saved } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = True })
     substituted <- substituteRoot expression
     fmap (\(inlined, shared, _) -> (unsafeCoerce inlined, shared)) (resolveImports substituted)
+        `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
 
 -- | 'loadWithShared' for 'CollectErrors'.
 --
@@ -283,9 +289,11 @@ loadCollectingShared
     :: Expr Src Import
     -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef)
 loadCollectingShared expression = do
+    Status { _sharedEvaluation = saved } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = True })
     substituted <- substituteRoot expression
     fmap (\(inlined, shared, _) -> (inlined, shared)) (resolveImports substituted)
+        `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
 
 -- | 'loadWithShared' sets '_sharedEvaluation' and then calls this.  Nested
 --   loads, including the semisemantic walk of each imported file, keep the
@@ -391,18 +399,20 @@ In any expression `p ? q` the opportunistic caching rule says:
           | any isNotResolutionError es₀ =
               throwM exception₀
           | otherwise = do
+              Status { _embeddedHoleCount = holesBefore } <- State.get
               (inlined, shared, copied) <- resolveImports b `catch` handler₁
               recordResolvedAlt KeptRightArm
+              Status { _embeddedHoleCount = holesAfter } <- State.get
 
               -- If the left side was a frozen import
               -- and the right side succeeded
               -- populate the semantic cache.
               case findImportHash a of
                 Just hash
-                    | exprHasHole inlined ->
+                    | holesAfter /= holesBefore ->
                         return (inlined, shared, copied)
                     | otherwise -> do
-                    Status { _reportWarning, _normalizer, _verifySemanticHash, _sharedEvaluation } <- State.get
+                    Status { _reportWarning, _verifySemanticHash } <- State.get
 
                     -- Opportunistic cache fill normalizes the fallback.  The
                     -- language server disables hash verification and must not
@@ -415,26 +425,17 @@ In any expression `p ? q` the opportunistic caching rule says:
                             -- Delayed unhashed Code inlining can leave `inlined`
                             -- unnormalized. The semantic cache product is still the
                             -- encoded alpha-beta-normal form.  A shared load
-                            -- evaluates the twin; a custom normalizer, or a load
-                            -- with no twin, still walks the inlined tree.
+                            -- evaluates the twin when bodies were kept; a custom
+                            -- normalizer, or a load with no twin, still walks
+                            -- the inlined tree.
+                            status <- State.get
                             normalized <-
-                                case (_normalizer, _sharedEvaluation) of
-                                    (Nothing, True) -> do
-                                        status <- State.get
-                                        liftIO
-                                            ( Exception.evaluate
-                                                ( Core.denote
-                                                    (normalizeLoaded status shared)
-                                                    :: Expr Void Void
-                                                )
-                                            )
-                                    _ ->
-                                        liftIO
-                                            ( Exception.evaluate
-                                                (Core.normalizeWith
-                                                    _normalizer
-                                                    (Core.denote (unsafeCoerce inlined :: Expr Src Void)))
-                                            )
+                                liftIO
+                                    ( normalizeImportForHash
+                                        status
+                                        (Just shared)
+                                        (Core.denote (unsafeCoerce inlined :: Expr Src Void))
+                                    )
 
                             let bytes = encodeExpression (Core.alphaNormalize normalized)
 

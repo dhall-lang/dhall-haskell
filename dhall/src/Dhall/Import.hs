@@ -117,6 +117,7 @@ module Dhall.Import (
     , Status(..)
     , ImportRef (..)
     , ImportHole (..)
+    , ResolvedAltArm (..)
     , SemanticCacheMode(..)
     , RemoteImportMode(..)
     , remoteImportMode
@@ -251,7 +252,8 @@ import Dhall.Import.Resolve
     , resolveImports
     )
 import Dhall.Import.Shared
-    ( normalizeLoaded
+    ( alphaBetaNormalForIntegrityHash
+    , normalizeLoaded
     , normalizeLoadedCapped
     )
 import Dhall.Import.Types
@@ -270,6 +272,7 @@ import Dhall.Import.Types
     , NormalizationStatus (..)
     , PrettyHttpException (..)
     , RemoteImportMode (..)
+    , ResolvedAltArm (..)
     , ResolvedImportSource (..)
     , SemanticCacheMode (..)
     , Status (..)
@@ -502,7 +505,12 @@ loadRelativeToTypecheckAndNormalizeWith parentDirectory mode flags source expres
         expression
 
 -- | 'loadRelativeToTypecheckAndNormalizeWith', choosing whether URL imports
---   may fetch.  The returned expression is forced to normal form.
+--   may fetch.
+--
+--   On success the returned expression is forced to normal form.  A type
+--   error is reported without normalizing, so an ill-typed expression that
+--   would not terminate is not evaluated.  The first component is then the
+--   resolved tree, which is not necessarily normal.
 loadRelativeToTypecheckAndNormalizeWithMode
     :: FilePath
     -> SemanticCacheMode
@@ -524,12 +532,16 @@ loadRelativeToTypecheckAndNormalizeWithMode parentDirectory mode remoteMode flag
         _reportLog status' LogTypecheck ("Typechecking " <> source)
     inferred <-
         State.evalStateT (typecheckLoaded expression resolved) status'
-    when (_logNF flags) $
-        _reportLog status' LogNF ("Normalizing " <> source)
-    normalized <-
-        Exception.evaluate
-            (force (normalizeLoaded status' shared :: Expr Src Void))
-    pure (normalized, inferred)
+    case inferred of
+        Left _ ->
+            pure (resolved, inferred)
+        Right _ -> do
+            when (_logNF flags) $
+                _reportLog status' LogNF ("Normalizing " <> source)
+            normalized <-
+                Exception.evaluate
+                    (force (normalizeLoaded status' shared :: Expr Src Void))
+            pure (normalized, inferred)
 
 -- | See 'loadRelativeTo'.
 loadWithStatus
@@ -554,54 +566,6 @@ lookupCachedImportSemantics status@Status { _stack, _cache } import_ = do
     let parent = NonEmpty.head _stack
     (chained, _) <- State.runStateT (chainImport parent import_) status
     pure (Dhall.Map.lookup chained _cache)
-
--- | Produce the αβ-normal form required for 'hashExpression'.
---
---   An already-normalized import is only α-normalized.  Otherwise a custom
---   normalizer sees the inlined semantics.  The builtin normalizer evaluates
---   the shared twin, so each imported file is normalized once.  A load that
---   did not build the twin normalizes the inlined semantics.
-alphaBetaNormalForIntegrityHash
-    :: Status
-    -> Maybe (Core.ReifiedNormalizer Void)
-    -> Import
-    -> ImportSemantics
-    -> IO (Expr Void Void)
-alphaBetaNormalForIntegrityHash _ _ _ ImportSemantics
-    { importSemantics
-    , importNormalizationStatus = AlreadyNormalized
-    } =
-        pure (Core.alphaNormalize importSemantics)
-alphaBetaNormalForIntegrityHash status Nothing import_ ImportSemantics { importSemantics } = do
-    logHashNF status import_
-    body <- lookupSharedBody status import_
-    case body of
-        Just twin ->
-            Exception.evaluate
-                (Core.alphaNormalize (normalizeLoaded status twin))
-        Nothing ->
-            Exception.evaluate
-                (Core.alphaNormalize (Core.normalize importSemantics))
-alphaBetaNormalForIntegrityHash status customNormalizer import_ ImportSemantics { importSemantics } = do
-    logHashNF status import_
-    Exception.evaluate
-        (Core.alphaNormalize (Core.normalizeWith customNormalizer importSemantics))
-
--- | Log normalization of an import that is not already in normal form.
-logHashNF :: Status -> Import -> IO ()
-logHashNF Status { _logFlags = LogFlags { _logNF = True }, _reportLog } import_ =
-    _reportLog LogNF ("Normalizing " <> prettyImport import_)
-logHashNF _ _ =
-    pure ()
-
--- | The twin body of an import loaded with 'loadWithShared'.
-lookupSharedBody :: Status -> Import -> IO (Maybe (Expr Src ImportRef))
-lookupSharedBody status@Status { _stack, _importRefs, _importBodies } import_ = do
-    let parent = NonEmpty.head _stack
-    chained <- State.evalStateT (chainImport parent import_) status
-    pure $ do
-        ref <- Dhall.Map.lookup chained _importRefs
-        Dhall.Map.lookup ref _importBodies
 
 -- | Assert than an expression is import-free
 assertNoImports :: MonadIO io => Expr Src Import -> io (Expr Src Void)

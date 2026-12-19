@@ -21,6 +21,7 @@ import Data.Default      (def)
 #endif
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath    ((</>))
+import System.Timeout     (timeout)
 import Test.Tasty         (TestTree)
 
 import qualified Control.Exception                as Exception
@@ -110,7 +111,12 @@ getTests = do
                 , merkleHashRestoredOnCacheReuse
                 , hashedImportIntegrityOnSharedPath
                 , opportunisticFillWritesSemanticCache
+                , resolveWithoutBodiesFillsSemanticCache
+                , hashedImportKeepsBinderNames
                 , alternativeTypecheckFollowsLoadedArm
+                , alternativeArmsAreKeyedByFile
+                , sharedEvaluationFlagIsRestored
+                , illTypedNormalizeHelperReportsTypeError
                 , compositionalTypeErrorIsImportFree
                 , compositionalTypeErrorKeepsContextOrder
                 , compositionalCheckerGivesUpBeforeLoad
@@ -748,6 +754,133 @@ opportunisticFillWritesSemanticCache =
                         Core.denote hashedResolved
                             Tasty.HUnit.@?= (Core.NaturalLit 3 :: Core.Expr Void Void)
 
+-- | 'Dhall.resolveWithSettings' drops shared bodies.  A matching @?@
+--   fallback must still fill the semantic cache instead of crashing.
+resolveWithoutBodiesFillsSemanticCache :: TestTree
+resolveWithoutBodiesFillsSemanticCache =
+    Tasty.HUnit.testCase "resolveWithSettings fills a matching ? cache" $
+        Temp.withSystemTempDirectory "dhall-fill-nobody" $ \cacheDir ->
+            Temp.withSystemTempDirectory "dhall-fill-nobody-src" $ \dir -> do
+                originalCache <- lookupEnv "XDG_CACHE_HOME"
+                Exception.bracket
+                    (setEnv "XDG_CACHE_HOME" cacheDir)
+                    (\_ ->
+                        maybe
+                            (unsetEnv "XDG_CACHE_HOME")
+                            (setEnv "XDG_CACHE_HOME")
+                            originalCache)
+                    $ \_ -> do
+                        Text.IO.writeFile (dir </> "p.dhall") "True\n"
+                        pParsed <-
+                            Core.throws (Parser.exprFromText "(test)" "./p.dhall\n")
+                        let status0 = Import.emptyStatus dir
+                        ((_, pTwin), pStatus) <-
+                            State.runStateT (Import.loadWithShared pParsed) status0
+                        let pNF =
+                                Core.alphaNormalize
+                                    ( Core.denote (Import.normalizeLoaded pStatus pTwin)
+                                        :: Core.Expr Void Void
+                                    )
+                            hashText = Import.hashExpressionToCode pNF
+                            cacheFile =
+                                cacheDir
+                                    </> "dhall"
+                                    </> ("1220" <> show (Import.hashExpression pNF))
+                            settings =
+                                Lens.set Dhall.rootDirectory dir Dhall.defaultInputSettings
+                        parsed <-
+                            Core.throws
+                                ( Parser.exprFromText
+                                    "(test)"
+                                    ("missing " <> hashText <> " ? ./p.dhall\n")
+                                )
+                        resolved <- Dhall.resolveWithSettings settings parsed
+                        Core.denote resolved
+                            Tasty.HUnit.@?= (Core.BoolLit True :: Core.Expr Void Void)
+                        cached <- Directory.doesFileExist cacheFile
+                        Tasty.HUnit.assertBool
+                            "resolveWithSettings should write the semantic cache"
+                            cached
+                        Directory.removeFile cacheFile
+                        (resolved', typed) <-
+                            Dhall.resolveAndTypecheckWithSettings settings parsed
+                        Core.denote resolved'
+                            Tasty.HUnit.@?= (Core.BoolLit True :: Core.Expr Void Void)
+                        case typed of
+                            Right _ ->
+                                pure ()
+                            Left err ->
+                                Tasty.HUnit.assertFailure (show err)
+                        cachedAgain <- Directory.doesFileExist cacheFile
+                        Tasty.HUnit.assertBool
+                            "resolveAndTypecheckWithSettings should write the semantic cache"
+                            cachedAgain
+
+-- | A hashed import keeps the binder names of the resolved normal form on
+--   both the shared path and the inlined path.
+hashedImportKeepsBinderNames :: TestTree
+hashedImportKeepsBinderNames =
+    Tasty.HUnit.testCase "hashed import keeps binder names" $
+        Temp.withSystemTempDirectory "dhall-hashed-names" $ \cacheDir ->
+            Temp.withSystemTempDirectory "dhall-hashed-names-src" $ \dir -> do
+                originalCache <- lookupEnv "XDG_CACHE_HOME"
+                Exception.bracket
+                    (setEnv "XDG_CACHE_HOME" cacheDir)
+                    (\_ ->
+                        maybe
+                            (unsetEnv "XDG_CACHE_HOME")
+                            (setEnv "XDG_CACHE_HOME")
+                            originalCache)
+                    $ \_ -> do
+                        Text.IO.writeFile
+                            (dir </> "id.dhall")
+                            "\\(foo : Bool) -> let y = foo in y\n"
+                        childParsed <-
+                            Core.throws (Parser.exprFromText "(test)" "./id.dhall\n")
+                        let status0 = Import.emptyStatus dir
+                        ((_, childTwin), childStatus) <-
+                            State.runStateT (Import.loadWithShared childParsed) status0
+                        let childNF =
+                                Core.alphaNormalize
+                                    ( Core.denote
+                                        (Import.normalizeLoaded childStatus childTwin)
+                                        :: Core.Expr Void Void
+                                    )
+                            hashText = Import.hashExpressionToCode childNF
+                        hashedParsed <-
+                            Core.throws
+                                ( Parser.exprFromText
+                                    "(test)"
+                                    ("./id.dhall " <> hashText <> "\n")
+                                )
+                        let binderName :: Core.Expr s Void -> Text
+                            binderName expr =
+                                case Core.denote expr of
+                                    Core.Lam _ binding _ ->
+                                        Core.functionBindingVariable binding
+                                    _ ->
+                                        error "expected a lambda"
+                        inlinedMiss <-
+                            Import.loadRelativeTo dir Import.UseSemanticCache hashedParsed
+                        binderName inlinedMiss Tasty.HUnit.@?= ("foo" :: Text)
+                        ((sharedResolved, sharedTwin), sharedStatus) <-
+                            State.runStateT
+                                (Import.loadWithShared hashedParsed)
+                                (Import.emptyStatus dir)
+                        binderName sharedResolved Tasty.HUnit.@?= ("foo" :: Text)
+                        binderName (Import.normalizeLoaded sharedStatus sharedTwin)
+                            Tasty.HUnit.@?= ("foo" :: Text)
+                        inlinedHit <-
+                            Import.loadRelativeTo dir Import.UseSemanticCache hashedParsed
+                        binderName inlinedHit Tasty.HUnit.@?= ("foo" :: Text)
+                        ((hitResolved, hitTwin), hitStatus) <-
+                            State.runStateT
+                                (Import.loadWithShared hashedParsed)
+                                (Import.emptyStatus dir)
+                        binderName hitResolved Tasty.HUnit.@?= ("foo" :: Text)
+                        binderName (Import.normalizeLoaded hitStatus hitTwin)
+                            Tasty.HUnit.@?= ("foo" :: Text)
+
 -- | Type-checking a @?@ expression follows the arm that resolution kept.
 --   A left arm that later appears in '_cache' must not change that choice.
 alternativeTypecheckFollowsLoadedArm :: TestTree
@@ -821,6 +954,138 @@ alternativeTypecheckFollowsLoadedArm =
                     Left err ->
                         Tasty.HUnit.assertFailure (show err)
         ]
+
+-- | Two files can contain the same @?@ text at the same span.  Each file
+--   keeps its own arm.
+alternativeArmsAreKeyedByFile :: TestTree
+alternativeArmsAreKeyedByFile =
+    Tasty.testGroup "? arms are keyed by file"
+        [ Tasty.HUnit.testCase "identical ? text in two files keeps each arm" $
+            Temp.withSystemTempDirectory "dhall-alt-files" $ \dir -> do
+                Directory.createDirectory (dir </> "left")
+                Directory.createDirectory (dir </> "right")
+                let altText = "./val.dhall ? ./fallback.dhall\n"
+                Text.IO.writeFile (dir </> "left" </> "expr.dhall") altText
+                Text.IO.writeFile (dir </> "right" </> "expr.dhall") altText
+                Text.IO.writeFile (dir </> "left" </> "val.dhall") "1\n"
+                Text.IO.writeFile (dir </> "left" </> "fallback.dhall") "True\n"
+                Text.IO.writeFile (dir </> "right" </> "fallback.dhall") "True\n"
+                leftParsed <-
+                    Core.throws
+                        (Parser.exprFromText "(test)" "./left/expr.dhall\n")
+                rightParsed <-
+                    Core.throws
+                        (Parser.exprFromText "(test)" "./right/expr.dhall\n")
+                let status0 =
+                        (Import.emptyStatus dir)
+                            { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+                ((leftResolved, _), status1) <-
+                    State.runStateT (Import.loadWithShared leftParsed) status0
+                ((rightResolved, _), status2) <-
+                    State.runStateT (Import.loadWithShared rightParsed) status1
+                leftChecked <-
+                    State.evalStateT
+                        (Import.typecheckLoaded leftParsed leftResolved)
+                        status2
+                rightChecked <-
+                    State.evalStateT
+                        (Import.typecheckLoaded rightParsed rightResolved)
+                        status2
+                case leftChecked of
+                    Right typ ->
+                        Core.denote typ
+                            Tasty.HUnit.@?= (Core.Natural :: Core.Expr Void Void)
+                    Left err ->
+                        Tasty.HUnit.assertFailure (show err)
+                case rightChecked of
+                    Right typ ->
+                        Core.denote typ
+                            Tasty.HUnit.@?= (Core.Bool :: Core.Expr Void Void)
+                    Left err ->
+                        Tasty.HUnit.assertFailure (show err)
+#if defined(WITH_HTTP)
+        , Tasty.HUnit.testCase "header load does not steal a user ? record" $
+            Temp.withSystemTempDirectory "dhall-alt-headers" $ \dir -> do
+                Text.IO.writeFile
+                    (dir </> "headers.dhall")
+                    "[ { mapKey = \"User-Agent\", mapValue = \"Dhall\" } ]\n"
+                Text.IO.writeFile (dir </> "ok.dhall") "1\n"
+                parsed <-
+                    Core.throws
+                        ( Parser.exprFromText
+                            "(test)"
+                            ( Text.unlines
+                                [ "let remote ="
+                                , "      https://localhost:18443/cors/NoCORS.dhall using ./headers.dhall"
+                                , "in  missing ? ./ok.dhall"
+                                ]
+                            )
+                        )
+                let status =
+                        (importStatus dir)
+                            { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+                ((resolved, _), status') <-
+                    State.runStateT (Import.loadWithShared parsed) status
+                checked <-
+                    State.evalStateT (Import.typecheckLoaded parsed resolved) status'
+                case checked of
+                    Right _ ->
+                        pure ()
+                    Left err ->
+                        Tasty.HUnit.assertFailure (show err)
+#endif
+        ]
+
+-- | 'loadWithShared' and 'loadWith' restore '_sharedEvaluation'.
+sharedEvaluationFlagIsRestored :: TestTree
+sharedEvaluationFlagIsRestored =
+    Tasty.HUnit.testCase "loadWithShared restores _sharedEvaluation" $
+        Temp.withSystemTempDirectory "dhall-shared-flag" $ \dir -> do
+            Text.IO.writeFile (dir </> "child.dhall") "1\n"
+            parsed <- Core.throws (Parser.exprFromText "(test)" "./child.dhall\n")
+            let status0 =
+                    (Import.emptyStatus dir)
+                        { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+            Tasty.HUnit.assertBool
+                "empty status starts with shared evaluation off"
+                (not (Import._sharedEvaluation status0))
+            (_, status1) <-
+                State.runStateT (Import.loadWithShared parsed) status0
+            Tasty.HUnit.assertBool
+                "loadWithShared restores the previous flag"
+                (not (Import._sharedEvaluation status1))
+            status2 <- State.execStateT (Import.loadWith parsed) status1
+            Tasty.HUnit.assertBool
+                "loadWith restores the previous flag"
+                (not (Import._sharedEvaluation status2))
+
+-- | An ill-typed expression that would not terminate is reported as a type
+--   error instead of being normalized first.
+illTypedNormalizeHelperReportsTypeError :: TestTree
+illTypedNormalizeHelperReportsTypeError =
+    Tasty.HUnit.testCase "normalize helper reports a type error before normalizing" $ do
+        parsed <-
+            Core.throws
+                ( Parser.exprFromText
+                    "(test)"
+                    "let f = \\(x : Natural) -> x x in f f\n"
+                )
+        outcome <-
+            timeout
+                5000000
+                ( Import.loadRelativeToTypecheckAndNormalize
+                    "."
+                    Import.IgnoreSemanticCache
+                    parsed
+                )
+        case outcome of
+            Nothing ->
+                Tasty.HUnit.assertFailure
+                    "type error should be reported without normalizing"
+            Just (_, Left _) ->
+                pure ()
+            Just (_, Right _) ->
+                Tasty.HUnit.assertFailure "ill-typed expression should not type-check"
 
 -- | A compositional type error should come back import-free, so the caller
 --   does not have to re-check the inlined tree just to print the error.

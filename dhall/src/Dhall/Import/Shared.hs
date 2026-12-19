@@ -20,6 +20,10 @@ module Dhall.Import.Shared
     , retwin
     , ensureNormalized
     , rebuildShared
+    , sharedBodiesAvailable
+    , normalizeImportForHash
+    , lookupSharedBody
+    , alphaBetaNormalForIntegrityHash
     , normalizeLoaded
     , normalizeLoadedCapped
     ) where
@@ -27,7 +31,9 @@ module Dhall.Import.Shared
 import Control.Monad              (when)
 import Control.Monad.IO.Class     (liftIO)
 import Control.Monad.Trans.State.Strict (StateT)
+import qualified Data.List.NonEmpty as NonEmpty
 import Data.Void                  (Void)
+import Dhall.Import.Chain         (chainImport)
 import Dhall.Import.Subst
     ( applyStatusSubstitutions
     , graftDenotedImports
@@ -38,12 +44,14 @@ import Dhall.Import.Types
     , ImportHole
     , ImportRef (..)
     , ImportSemantics (..)
+    , LogFlags (..)
     , NormalizationStatus (..)
     , Status (..)
     , cache
     , importBodies
     , logWhen
     , prettyChained
+    , prettyImport
     , zoom
     , _logNF
     )
@@ -82,6 +90,8 @@ noteFree = unsafeCoerce
 -- | Twin used where a hole makes the shared tree unreachable.
 --
 --   Evaluation runs only after every collected import error has been rejected.
+--   This must stay a value, not an error thunk: 'childValues' forces the twin
+--   while pairing it with the inlined tree.
 unusedTwin :: Expr s ImportRef
 unusedTwin = unsafeCoerce (Core.Const Core.Sort :: Expr s Void)
 
@@ -207,42 +217,53 @@ replaceImportBody ref body = do
 retwin :: Expr s a -> Expr s ImportRef
 retwin = unsafeCoerce
 
+-- | 'True' when a shared load stored bodies that 'normalizeLoaded' can read.
+sharedBodiesAvailable :: Status -> Bool
+sharedBodiesAvailable Status { _sharedEvaluation, _keepImportBodies } =
+    _sharedEvaluation && _keepImportBodies
+
+-- | Normalize an import for an integrity hash or a matching @?@ fill.
+--
+--   A custom normalizer sees the inlined semantics.  Otherwise a shared body
+--   is evaluated with 'normalizeLoaded' when bodies were kept.  A load that
+--   did not keep bodies falls back to normalizing the inlined tree.
+normalizeImportForHash
+    :: Status
+    -> Maybe (Expr Src ImportRef)
+    -> Expr Void Void
+    -> IO (Expr Void Void)
+normalizeImportForHash status maybeTwin inlined =
+    case _normalizer status of
+        Just _ ->
+            Exception.evaluate (Core.normalizeWith (_normalizer status) inlined)
+        Nothing
+            | sharedBodiesAvailable status
+            , Just twin <- maybeTwin ->
+                Exception.evaluate (normalizeLoaded status twin :: Expr Void Void)
+            | otherwise ->
+                Exception.evaluate (Core.normalize inlined)
+
 -- | Force an import result to a normal form when a later path requires one
 --   (for example, semantic integrity checks for Code imports).
 --
 --   A custom normalizer still sees the inlined semantics.  Otherwise a shared
---   body is evaluated with 'normalizeLoaded' and then α-normalized.  A load
---   that did not build a twin falls back to normalizing the inlined tree.
+--   body is evaluated with 'normalizeLoaded'.  A load that did not keep a
+--   twin falls back to normalizing the inlined tree.  The stored result is
+--   β-normal and keeps the original binder names.
 ensureNormalized :: Chained -> ImportSemantics -> StateT Status IO ImportSemantics
 ensureNormalized _ importSemantics@ImportSemantics
     { importNormalizationStatus = AlreadyNormalized } =
         return importSemantics
 ensureNormalized import_ ImportSemantics { importSemantics, importEdgeHash } = do
     logWhen _logNF LogNF ("Normalizing " <> prettyChained import_)
-    status@Status { _normalizer, _importRefs, _importBodies } <- State.get
+    status@Status { _importRefs, _importBodies } <- State.get
+
+    let maybeTwin = do
+            ref <- Dhall.Map.lookup import_ _importRefs
+            Dhall.Map.lookup ref _importBodies
 
     normalized <-
-        case _normalizer of
-            Just _ ->
-                liftIO
-                    (Exception.evaluate (Core.normalizeWith _normalizer importSemantics))
-            Nothing ->
-                case do
-                    ref <- Dhall.Map.lookup import_ _importRefs
-                    Dhall.Map.lookup ref _importBodies
-                  of
-                    Just twin ->
-                        liftIO
-                            ( Exception.evaluate
-                                ( Core.alphaNormalize
-                                    ( Core.denote (normalizeLoaded status twin)
-                                        :: Expr Void Void
-                                    )
-                                )
-                            )
-                    Nothing ->
-                        liftIO
-                            (Exception.evaluate (Core.normalize importSemantics))
+        liftIO (normalizeImportForHash status maybeTwin importSemantics)
 
     let normalizedSemantics =
             ImportSemantics
@@ -254,6 +275,45 @@ ensureNormalized import_ ImportSemantics { importSemantics, importEdgeHash } = d
     zoom cache (State.modify' (Dhall.Map.insert import_ normalizedSemantics))
 
     return normalizedSemantics
+
+-- | The twin body of an import loaded with 'Dhall.Import.loadWithShared'.
+lookupSharedBody :: Status -> Import -> IO (Maybe (Expr Src ImportRef))
+lookupSharedBody status@Status { _stack, _importRefs, _importBodies } import_ = do
+    let parent = NonEmpty.head _stack
+    chained <- State.evalStateT (chainImport parent import_) status
+    pure $ do
+        ref <- Dhall.Map.lookup chained _importRefs
+        Dhall.Map.lookup ref _importBodies
+
+-- | Log normalization of an import that is not already in normal form.
+logHashNF :: Status -> Import -> IO ()
+logHashNF Status { _logFlags = LogFlags { _logNF = True }, _reportLog } import_ =
+    _reportLog LogNF ("Normalizing " <> prettyImport import_)
+logHashNF _ _ =
+    pure ()
+
+-- | Produce the αβ-normal form required for 'Dhall.Import.hashExpression'.
+--
+--   An already-normalized import is only α-normalized.  Otherwise a custom
+--   normalizer sees the inlined semantics.  The builtin normalizer evaluates
+--   the shared twin, so each imported file is normalized once.  A load that
+--   did not keep the twin normalizes the inlined semantics.
+alphaBetaNormalForIntegrityHash
+    :: Status
+    -> Maybe (Core.ReifiedNormalizer Void)
+    -> Import
+    -> ImportSemantics
+    -> IO (Expr Void Void)
+alphaBetaNormalForIntegrityHash _ _ _ ImportSemantics
+    { importSemantics
+    , importNormalizationStatus = AlreadyNormalized
+    } =
+        pure (Core.alphaNormalize importSemantics)
+alphaBetaNormalForIntegrityHash status _customNormalizer import_ ImportSemantics { importSemantics } = do
+    logHashNF status import_
+    body <- lookupSharedBody status import_
+    normalized <- normalizeImportForHash status body importSemantics
+    Exception.evaluate (Core.alphaNormalize normalized)
 
 -- | Rebuild @template@, replacing each immediate child with the next shared
 --   expression.  The children were produced by the same 'unsafeSubExpressions'

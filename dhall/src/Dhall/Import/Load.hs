@@ -13,7 +13,7 @@ module Dhall.Import.Load
     ) where
 
 import Control.Monad              (when)
-import Control.Monad.Catch        (throwM)
+import Control.Monad.Catch        (finally, throwM)
 import Control.Monad.IO.Class     (MonadIO (..))
 import Control.Monad.Trans.State.Strict (StateT)
 import Data.Void                  (Void)
@@ -115,7 +115,7 @@ import qualified System.Directory                 as Directory
 --   still has a twin to evaluate.
 loadImport :: Chained -> StateT Status IO LoadResult
 loadImport import_ = do
-    Status { _cache, _importHoles, _sharedEvaluation, _keepImportBodies } <- State.get
+    Status { _cache, _importHoles } <- State.get
 
     case Dhall.Map.lookup import_ _importHoles of
         Just hole ->
@@ -127,12 +127,7 @@ loadImport import_ = do
                     -- `_importBodies`.  Shared evaluation still needs a body
                     -- for the allocated reference.
                     restoreMerkleHash import_ sem
-                    when _sharedEvaluation $ do
-                        ref <- ensureImportRef import_
-                        when _keepImportBodies $
-                            rememberImportBody
-                                ref
-                                (retwin (Core.renote (importSemantics sem)))
+                    storeSharedBody import_ sem
                     return (LoadOk sem)
                 Nothing -> do
                     logWhen _logImport LogImport ("Resolving " <> prettyChained import_)
@@ -144,11 +139,18 @@ loadImport import_ = do
                         LoadOk sem0 -> do
                             sem <- attachEdgeHash import_ sem0
                             zoom cache (State.modify' (Dhall.Map.insert import_ sem))
-                            when _sharedEvaluation $ do
-                                ref <- ensureImportRef import_
-                                when _keepImportBodies $
-                                    rememberImportBody ref (retwin (Core.renote (importSemantics sem)))
+                            storeSharedBody import_ sem
                             return (LoadOk sem)
+
+-- | Store a shared body for this import when shared evaluation is on.
+--
+--   'rememberImportBody' already skips the write when bodies are not kept.
+storeSharedBody :: Chained -> ImportSemantics -> StateT Status IO ()
+storeSharedBody import_ sem = do
+    Status { _sharedEvaluation } <- State.get
+    when _sharedEvaluation $ do
+        ref <- ensureImportRef import_
+        rememberImportBody ref (retwin (Core.renote (importSemantics sem)))
 
 -- | Load an import from the 'semantic cache'. Defers to
 --   @loadImportWithSemisemanticCache@ for imports that aren't frozen (and
@@ -292,8 +294,13 @@ loadImportWithSemisemanticCache
 
     Status { _collectedImportErrors = errorsBefore, _embeddedHoleCount = holesBefore } <-
         State.get
-    Status { _resolveImports } <- State.get
-    (resolvedExpr, twinExpr, _) <- _resolveImports parsedImport
+    Status { _resolveImports, _resolvingAltSrc = savedAltSrc } <- State.get
+    -- Nested files do not own the outer `?` span.  An unnoted alternative
+    -- inside this file must not record under that span.
+    State.modify' (\s -> s { _resolvingAltSrc = Nothing })
+    (resolvedExpr, twinExpr, _) <-
+        _resolveImports parsedImport
+            `finally` State.modify' (\s -> s { _resolvingAltSrc = savedAltSrc })
     Status
         { _importErrorMode
         , _insideImportAlt

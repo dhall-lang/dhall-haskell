@@ -117,8 +117,8 @@ type ImportGraph = [Import.Depends]
 --   Code imports may be typechecked but not β-normal; hashed Code imports are
 --   β-normal. By reusing caches we can speed up diagnostics etc. significantly!
 --   A later load restores '_cache', '_importTypes', '_graph', '_importRefs',
---   '_importBodies', '_importRefCount', and '_merkleHashCache' onto a fresh
---   'Import.Status'.
+--   '_importBodies', '_importRefCount', '_merkleHashCache', and
+--   '_resolvedAlts' onto a fresh 'Import.Status'.
 data Cache =
     Cache
         { cacheGraph :: ImportGraph
@@ -135,6 +135,9 @@ data Cache =
         , cacheMerkleHashCache :: Dhall.Map.Map Import.Chained Dhall.Crypto.SHA256Digest
         -- ^ Edge hashes restored onto the next 'Status' so a parent rebuilt
         --   from cached children still names the same disk-cache entry.
+        , cacheResolvedAlts :: Dhall.Map.Map (Import.Chained, Src) Import.ResolvedAltArm
+        -- ^ Arm of @?@ that resolution kept, restored so a later load of a
+        --   cached file still type-checks the arm that actually loaded.
         , cacheEval :: Maybe (Import.Status, Expr Src Import.ImportRef)
         -- ^ Shared twin from the last load that did not use a custom
         --   normalizer.  'normalize' evaluates this instead of the inlined
@@ -162,6 +165,7 @@ emptyCache =
         Dhall.Map.empty
         0
         Dhall.Map.empty
+        Dhall.Map.empty
         Nothing
 
 -- | Invalidate any _unhashed_ imports of the given file. Hashed imports are
@@ -177,6 +181,7 @@ invalidate (FileIdentifier chained) Cache
     , cacheImportBodies = bodies
     , cacheImportRefCount = refCount
     , cacheMerkleHashCache = merkle
+    , cacheResolvedAlts = alts
     } =
   Cache
       { cacheGraph = dependencies'
@@ -191,6 +196,12 @@ invalidate (FileIdentifier chained) Cache
                 ]
       , cacheImportRefCount = refCount
       , cacheMerkleHashCache = Dhall.Map.withoutKeys merkle invalidImports
+      , cacheResolvedAlts =
+            Dhall.Map.fromList
+                [ (key, arm)
+                | (key@(altFile, _), arm) <- Dhall.Map.toList alts
+                , Set.notMember altFile invalidImports
+                ]
       , cacheEval = Nothing
       }
   where
@@ -250,8 +261,8 @@ parseWithHeader backend =
 -- | Resolve all imports in an expression.
 --
 --   The next 'Status' reuses '_graph', '_cache', '_importTypes',
---   '_importRefs', '_importBodies', '_importRefCount', and
---   '_merkleHashCache' from the previous load.
+--   '_importRefs', '_importBodies', '_importRefCount',
+--   '_merkleHashCache', and '_resolvedAlts' from the previous load.
 load
     :: EvaluateSettings
     -> Import.RemoteImportMode
@@ -443,6 +454,7 @@ restoreSharedCache Cache
     , cacheImportBodies = bodies
     , cacheImportRefCount = refCount
     , cacheMerkleHashCache = merkle
+    , cacheResolvedAlts = alts
     } status =
     status
         { Import._graph = graph
@@ -452,6 +464,7 @@ restoreSharedCache Cache
         , Import._importBodies = bodies
         , Import._importRefCount = refCount
         , Import._merkleHashCache = merkle
+        , Import._resolvedAlts = alts
         }
 
 -- | Record the import maps and shared twin produced by a load.
@@ -468,6 +481,7 @@ cacheFromStatus status twin =
         , cacheImportBodies = Import._importBodies status
         , cacheImportRefCount = Import._importRefCount status
         , cacheMerkleHashCache = Import._merkleHashCache status
+        , cacheResolvedAlts = Import._resolvedAlts status
         , cacheEval = fmap (\shared -> (status, shared)) twin
         }
 

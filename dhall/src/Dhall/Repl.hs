@@ -228,34 +228,17 @@ loadHere
     => Dhall.Expr Dhall.Src Dhall.Import
     -> m (Dhall.Expr Dhall.Src Void)
 loadHere expression = do
-    Env { envRemoteImportMode, envLogFlags, envParserImplementation, envBindings, envIt, explain } <- get
+    Env { envRemoteImportMode, envLogFlags, envParserImplementation } <- get
     let status =
             (Dhall.emptyStatus ".")
                 { Dhall._remoteImportMode = envRemoteImportMode
                 , Dhall._logFlags = envLogFlags
                 , Dhall._parserImplementation = envParserImplementation
                 }
-        closedInput = null (Dhall.Context.toList envBindings) && null envIt
-        wrap = whenExplaining explain
-    liftIO $ do
-        (resolved, status') <-
-            State.runStateT (Dhall.loadWith expression) status
-        -- Session bindings live in a typing context the shared checker does
-        -- not see.  A closed input can still use 'typecheckLoaded'.
-        -- Evaluation stays on the inlined tree, so this load does not build
-        -- a shared twin.
-        if closedInput
-            then do
-                inferred <-
-                    State.evalStateT
-                        (Dhall.typecheckLoaded expression resolved)
-                        status'
-                case inferred of
-                    -- 'dontCrash' prints this exception before the outer
-                    -- '--explain' handler can wrap it, so wrap it here.
-                    Left err -> wrap (throwIO err)
-                    Right _ -> return resolved
-            else return resolved
+    -- Evaluation stays on the inlined tree, so this load does not build a
+    -- shared twin.  Type-checking happens later in 'typeCheck', under the
+    -- allocation limit, including for closed input.
+    liftIO (State.evalStateT (Dhall.loadWith expression) status)
 
 
 eval :: ( MonadIO m, MonadState Env m ) => String -> m ()

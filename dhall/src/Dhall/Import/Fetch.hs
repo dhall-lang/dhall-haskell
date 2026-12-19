@@ -47,7 +47,6 @@ import Dhall.Import.Types
     , _logImport
     )
 import Dhall.Parser               (Src (..))
-import Dhall.Util                 (LogPhase (..))
 import Dhall.Syntax
     ( Expr (..)
     , Import (..)
@@ -56,6 +55,7 @@ import Dhall.Syntax
     , ImportType (..)
     , URL (..)
     )
+import Dhall.Util                 (LogPhase (..))
 import Text.Megaparsec
     ( SourcePos (SourcePos, sourceName, sourceLine, sourceColumn)
     , mkPos

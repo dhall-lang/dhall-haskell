@@ -1036,8 +1036,22 @@ extendTopLevelLet fileId cache parsedValue name value accCtx =
                             (Import.typecheckParsedInContext accCtx parsedValue)
                             status
                     case checked of
-                        Just (Right _) ->
-                            pure (TypeCheck.extendLet name value accCtx)
+                        Just (Right typ) ->
+                            -- The compositional check already inferred the
+                            -- type.  Bind that type instead of walking the
+                            -- inlined value again.  An annotated let still
+                            -- goes through this path: the annotation lives
+                            -- on the binding, and the value checked here is
+                            -- the unannotated parsed value.
+                            pure
+                                ( Right
+                                    ( TypeCheck.extendAlreadyChecked
+                                        name
+                                        (Core.denote typ)
+                                        (Core.denote value)
+                                        accCtx
+                                    )
+                                )
                         Just (Left err) ->
                             pure (Left err)
                         Nothing ->
