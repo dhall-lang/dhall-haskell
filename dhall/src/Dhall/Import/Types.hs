@@ -1,5 +1,7 @@
 {-# LANGUAGE CPP               #-}
+{-# LANGUAGE NamedFieldPuns    #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes        #-}
 {-# LANGUAGE RecordWildCards   #-}
 
 {-# OPTIONS_GHC -Wall #-}
@@ -7,6 +9,8 @@
 module Dhall.Import.Types where
 
 import Control.Exception                (Exception, SomeException)
+import Control.Monad                    (when)
+import Control.Monad.IO.Class           (MonadIO (..))
 import Control.Monad.Trans.State.Strict (StateT)
 import Data.ByteString                  (ByteString)
 import Data.CaseInsensitive             (CI)
@@ -19,22 +23,33 @@ import Dhall.Context                    (Context)
 import Dhall.Core
     ( Expr
     , Import (..)
+    , ImportHashed (..)
+    , ImportType (..)
     , ReifiedNormalizer (..)
-    , URL
+    , URL (..)
+    )
+import Dhall.Syntax
+    ( Directory (..)
+    , File (..)
     )
 import Dhall.Crypto                     (SHA256Digest)
 import Dhall.Map                        (Map)
 import Dhall.Parser                     (ParserImplementation (HappyParser), Src)
-import Lens.Micro                       (Lens', lens)
+import Dhall.Util                       (LogPhase (..))
+import Lens.Micro                       (Lens', lens, set)
+import Lens.Micro.Extras                (view)
 import Prettyprinter                    (Pretty (..))
 
 #ifdef WITH_HTTP
 import qualified Dhall.Import.Manager
 #endif
 
+import qualified Control.Monad.Trans.State.Strict as State
 import qualified Dhall.Context
+import qualified Dhall.Core         as Core
 import qualified Dhall.Map          as Map
 import qualified Dhall.Substitution
+import qualified Dhall.Syntax       as Syntax
 import qualified Dhall.Util
 import qualified System.Directory   as Directory
 
@@ -233,6 +248,20 @@ data Status = Status
     , _remoteBytes :: URL -> StateT Status IO Data.ByteString.ByteString
     -- ^ Like `_remote`, except for `Dhall.Syntax.Expr.Bytes`
 
+    , _normalizeHeadersIn :: URL -> StateT Status IO URL
+    -- ^ Type-check URL headers and replace them with their normal forms.
+    --   'Dhall.Import.emptyStatus' installs the real function so chaining
+    --   can live apart from the loader.  The default from 'emptyStatusWith'
+    --   calls 'Dhall.Core.internalError'.  Start from 'emptyStatus' rather
+    --   than building 'Status' by hand.
+
+    , _resolveImports
+        :: Expr Src Import
+        -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef, Bool)
+    -- ^ Walk a parsed file and replace each import.  Installed together
+    --   with '_normalizeHeadersIn'.  The default from 'emptyStatusWith'
+    --   calls 'Dhall.Core.internalError'.
+
     , _substitutions :: Dhall.Substitution.Substitutions Src Void
 
     , _resolvedSubstitutions
@@ -330,6 +359,15 @@ data Status = Status
     --   wrapped in a 'Note'.  Nested alternatives save and restore this.
     }
 
+-- | Allocate the next hole index for a failed import.
+--
+--   Lives here so loading and resolution can share it without a module cycle.
+nextPlaceholder :: StateT Status IO ImportHole
+nextPlaceholder = do
+    Status { _placeholderCount } <- State.get
+    State.modify' $ \s -> s { _placeholderCount = _placeholderCount + 1 }
+    return (ImportHole _placeholderCount)
+
 -- | How 'Dhall.Import.loadWith' treats a failed import.
 data ImportErrorMode
     = FailFast
@@ -365,6 +403,11 @@ data ResolvedImportSource = ResolvedImportSource
 -- | Initial `Status`, parameterised over the HTTP 'Manager',
 --   the origin headers and the remote resolver,
 --   importing relative to the given root import.
+--
+--   '_normalizeHeadersIn' and '_resolveImports' default to thunks that
+--   call 'Dhall.Core.internalError'.  'Dhall.Import.emptyStatus' and
+--   'Dhall.Import.remoteStatus' install the real functions.  A 'Status'
+--   built only from this function cannot load imports.
 emptyStatusWith
     :: IO Manager
     -> StateT Status IO OriginHeaders
@@ -403,6 +446,12 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
     _startingContext = Dhall.Context.empty
 
     _semanticCacheMode = UseSemanticCache
+
+    _normalizeHeadersIn = \_ ->
+        Core.internalError "Dhall.Import.Chain: header normalizer was not installed"
+
+    _resolveImports = \_ ->
+        Core.internalError "Dhall.Import.Load: import resolver was not installed"
 
     _remoteImportMode = AllowRemoteImports
 
@@ -599,3 +648,37 @@ instance Exception PrettyHttpException
 
 instance Show PrettyHttpException where
   show (PrettyHttpException msg _) = msg
+
+-- Run a StateT action on one field of the surrounding state.
+--
+-- Every Status lens is a single field, so reading that field, running the
+-- inner action, and writing the field back matches microlens-mtl's zoom.
+zoom :: Monad m => Lens' s a -> State.StateT a m r -> State.StateT s m r
+zoom l action = State.StateT $ \s -> do
+    (r, a) <- State.runStateT action (view l s)
+    return (r, set l a s)
+
+logWhen :: (LogFlags -> Bool) -> LogPhase -> Text -> StateT Status IO ()
+logWhen selector phase message = do
+    Status { _logFlags, _reportLog } <- State.get
+    when (selector _logFlags) $
+        liftIO (_reportLog phase message)
+{-# INLINE logWhen #-}
+
+prettyChained :: Chained -> Text
+prettyChained (Chained import_) = prettyImport import_
+
+-- | Pretty-print an import for log messages (without HTTP headers).
+prettyImport :: Import -> Text
+prettyImport (Import (ImportHashed hash importType) mode) =
+    Core.pretty (Import (ImportHashed hash importType') mode)
+  where
+    importType' = case importType of
+        Remote url -> Remote (url { headers = Nothing })
+        Local Syntax.Absolute (File (Directory cs) name) ->
+            Local Syntax.Absolute (File (Directory (stripTrailingRoot cs)) name)
+        other -> other
+
+    stripTrailingRoot [] = []
+    stripTrailingRoot ["/"] = []
+    stripTrailingRoot (x : xs) = x : stripTrailingRoot xs

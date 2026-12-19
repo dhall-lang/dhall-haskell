@@ -398,6 +398,15 @@ Library
         Dhall.Eval
         Dhall.Import.Types
         Dhall.Import.Headers
+        Dhall.Import.Errors
+        Dhall.Import.Cache
+        Dhall.Import.Chain
+        Dhall.Import.Subst
+        Dhall.Import.Shared
+        Dhall.Import.Check
+        Dhall.Import.Fetch
+        Dhall.Import.Load
+        Dhall.Import.Resolve
         Dhall.Marshal.Internal
         Dhall.Normalize
         Dhall.Parser.Combinators

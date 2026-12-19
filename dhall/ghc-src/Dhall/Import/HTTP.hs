@@ -29,6 +29,13 @@ import Dhall.Core
     , URL (..)
     )
 import Dhall.Import.Types
+    ( Chained (..)
+    , HTTPHeader
+    , Manager
+    , OriginHeaders
+    , PrettyHttpException (..)
+    , Status (..)
+    )
 import Dhall.Parser                     (Src)
 import Dhall.URL                        (renderURL)
 import System.Directory                 (getXdgDirectory, XdgDirectory(XdgConfig))
