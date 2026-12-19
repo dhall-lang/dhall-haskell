@@ -16,6 +16,7 @@ module Dhall.TypeCheck (
     , typeWithA
     , typeWithImports
     , typeWithImportsBounded
+    , typeWithImportsContext
     , TypingContext
     , emptyTypingContext
     , extendLet
@@ -95,6 +96,7 @@ import qualified Dhall.Syntax                as Syntax
 import qualified Dhall.Util
 import qualified Prettyprinter               as Pretty
 import qualified Prettyprinter.Render.String as Pretty
+import Unsafe.Coerce                         (unsafeCoerce)
 
 {-| A type synonym for `Void`
 
@@ -188,6 +190,24 @@ typeWithImportsBounded budget typer semantics context expression = do
     let (quoted, cut) = Eval.quoteBounded budget Eval.EmptyNames typeVal
     return (Dhall.Core.renote quoted, cut)
 
+-- | 'typeWithImports' in a 'TypingContext', so a let fragment can reuse
+--   bindings that were already checked.
+typeWithImportsContext
+    :: (Eq a, Ord a, Pretty a)
+    => Typer a
+    -> Data.Map.Map a (Expr Void a)
+    -> TypingContext s
+    -> Expr s a
+    -> Either (TypeError s a) (Expr s a)
+typeWithImportsContext typer semantics (TypingContext ctx0) expression =
+    fmap (Dhall.Core.renote . Eval.quote EmptyNames)
+        (infer typer ctx expression)
+  where
+    -- 'TypingContext' stores import-free values.  Coercing the phantom
+    -- import parameter lets those values sit beside 'Embed's in the
+    -- fragment being checked.
+    ctx = installImports typer semantics (unsafeCoerce ctx0 :: Ctx a)
+
 inferWithImports
     :: (Eq a, Ord a, Pretty a)
     => Typer a
@@ -196,10 +216,17 @@ inferWithImports
     -> Expr s a
     -> Either (TypeError s a) (Val a)
 inferWithImports typer semantics context expression =
-    infer typer ctx expression
-  where
-    Ctx baseValues types = contextToCtx context
+    infer typer (installImports typer semantics (contextToCtx context)) expression
 
+installImports
+    :: (Eq a, Ord a)
+    => Typer a
+    -> Data.Map.Map a (Expr Void a)
+    -> Ctx a
+    -> Ctx a
+installImports _ semantics (Ctx baseValues types) =
+    Ctx env types
+  where
     env = install baseValues
 
     install Empty =
@@ -210,8 +237,6 @@ inferWithImports typer semantics context expression =
         Extend (install rest) name value
     install (Imports _) =
         Imports resolve
-
-    ctx = Ctx env types
 
     -- Lazy in the value, so an unused import is not evaluated.
     importValues =

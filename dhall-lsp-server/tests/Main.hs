@@ -542,6 +542,20 @@ diagnosticsSpec fixtureDir = do
         liftIO $ do
           _severity diag `shouldBe` Just DiagnosticSeverity_Error
           T.unpack (_message diag) `shouldContain` "Missing file"
+    it "accepts a duplicated import"
+      $ runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir
+      $ do
+        _ <- openDoc "DuplicateImport.dhall" "dhall"
+        diags <- waitForDiagnostics
+        liftIO $ diags `shouldBe` []
+    it "reports a type error in a duplicated import"
+      $ runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir
+      $ do
+        _ <- openDoc "DuplicateImportError.dhall" "dhall"
+        [diag] <- waitForDiagnosticsSource "Dhall.TypeCheck"
+        liftIO $ do
+          _severity diag `shouldBe` Just DiagnosticSeverity_Error
+          T.unpack (_message diag) `shouldContain` "Expression doesn't match annotation"
   describe "Dhall.Parser"
     $ it "reports invalid syntax"
     $ runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir
@@ -936,6 +950,24 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
   it "falls back to the plain selection when the document does not typecheck" $
     expectNormalize fixtureDir "TypeError.dhall" (Range (Position 0 19) (Position 0 24))
       "let x = \"s\" + 1 in 2\n"
+  it "normalizes a second file after reusing a cached child" $
+    runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
+      _ <- openDoc "FirstImport.dhall" "dhall"
+      _ <- waitForDiagnostics
+      docId <- openDoc "SecondImport.dhall" "dhall"
+      _ <- waitForDiagnostics
+      let TextDocumentIdentifier uri_ = docId
+          normalize = Command
+            { _title = "Normalize selection"
+            , _command = "dhall.server.normalize"
+            , _arguments =
+                Just
+                    [ Aeson.toJSON uri_
+                    , Aeson.toJSON (Range (Position 0 0) (Position 0 21))
+                    ]
+            }
+      normalized <- applyCommand docId normalize
+      liftIO $ normalized `shouldBe` "{ c = 2 }\n"
 
 expectNormalize :: FilePath -> FilePath -> Range -> T.Text -> IO ()
 expectNormalize fixtureDir file selection expected =

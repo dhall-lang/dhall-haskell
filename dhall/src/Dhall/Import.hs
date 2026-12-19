@@ -153,6 +153,7 @@ module Dhall.Import (
     , startingContext
     , typecheckWithAlreadyCheckedImports
     , typecheckWithAlreadyCheckedImportsBounded
+    , typecheckParsedInContext
     , typecheckLoaded
     , typecheckLoadedBounded
     , loadRelativeToAndTypecheck
@@ -1260,6 +1261,40 @@ typecheckWithAlreadyCheckedImportsBounded budget starting parsed = do
                                     Right quoted ->
                                         return (importFreeTypeBounded quoted)
 
+-- | Type-check a parsed fragment in an existing typing context, leaving
+--   each child import as an 'Embed'.  Returns 'Nothing' when a child has
+--   not been loaded or the compositional check cannot run.
+typecheckParsedInContext
+    :: Dhall.TypeCheck.TypingContext Src
+    -> Expr Src Import
+    -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void)))
+typecheckParsedInContext ctx parsed = do
+    Status { _stack } <- State.get
+    let parent = NonEmpty.head _stack
+    chosen <- chooseResolvedArm parent parsed
+    available <- childrenCached parent chosen
+    if not available
+        then return Nothing
+        else do
+            substituted <- applyStatusSubstitutions chosen
+            prepared <- importCheckEnvironment parent substituted
+            case prepared of
+                Nothing ->
+                    return Nothing
+                Just (types, semantics) ->
+                    case Dhall.TypeCheck.typeWithImportsContext
+                            (embedTyper types)
+                            semantics
+                            ctx
+                            substituted of
+                        Left _ ->
+                            -- A type error here may still mention an import.
+                            -- The caller falls back to the inlined checker,
+                            -- which reports the same error without imports.
+                            return Nothing
+                        Right typ ->
+                            return (importFreeType typ)
+
 -- | 'typecheckWithAlreadyCheckedImports' for the root expression, falling
 --   back to 'Dhall.TypeCheck.typeWith' of the inlined tree.
 typecheckLoaded
@@ -1305,6 +1340,12 @@ typecheckLoadedBounded budget parsed inlined = do
                                     ctx
                                     inlined
                                 )
+
+importFreeType
+    :: Expr Src Import
+    -> Maybe (Either (TypeError Src Void) (Expr Src Void))
+importFreeType typ =
+    fmap (fmap fst) (importFreeTypeBounded (typ, False))
 
 importFreeTypeBounded
     :: (Expr Src Import, Bool)

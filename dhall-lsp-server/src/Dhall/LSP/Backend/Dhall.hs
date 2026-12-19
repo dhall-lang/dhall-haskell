@@ -60,6 +60,7 @@ import qualified Data.Set                    as Set
 import qualified Data.Text                   as Text
 import qualified Dhall
 import qualified Dhall.Core                  as Dhall
+import qualified Dhall.Crypto
 import qualified Dhall.Import                as Import
 import qualified Dhall.Map
 import qualified Dhall.Parser                as Dhall
@@ -120,6 +121,17 @@ data Cache =
         { cacheGraph :: ImportGraph
         , cacheSemantics :: Dhall.Map.Map Import.Chained Import.ImportSemantics
         , cacheImportTypes :: Dhall.Map.Map Import.Chained (Expr Src Void)
+        , cacheImportRefs :: Dhall.Map.Map Import.Chained Import.ImportRef
+        -- ^ Stable shared-evaluation reference of each cached import.
+        , cacheImportBodies :: Dhall.Map.Map Import.ImportRef (Expr Src Import.ImportRef)
+        -- ^ Shared body of each cached import.  A later load restores these
+        --   so 'normalizeLoaded' still has a twin after the previous 'Status'
+        --   is gone.
+        , cacheImportRefCount :: Int
+        -- ^ Next shared reference to allocate.
+        , cacheMerkleHashCache :: Dhall.Map.Map Import.Chained Dhall.Crypto.SHA256Digest
+        -- ^ Edge hashes restored onto the next 'Status' so a parent rebuilt
+        --   from cached children still names the same disk-cache entry.
         , cacheEval :: Maybe (Import.Status, Expr Src Import.ImportRef)
         -- ^ Shared twin from the last load that did not use a custom
         --   normalizer.  'normalize' evaluates this instead of the inlined
@@ -138,18 +150,44 @@ cachedImportTypes Cache { cacheImportTypes = types } = types
 
 -- | The initial cache.
 emptyCache :: Cache
-emptyCache = Cache [] Dhall.Map.empty Dhall.Map.empty Nothing
+emptyCache =
+    Cache
+        []
+        Dhall.Map.empty
+        Dhall.Map.empty
+        Dhall.Map.empty
+        Dhall.Map.empty
+        0
+        Dhall.Map.empty
+        Nothing
 
 -- | Invalidate any _unhashed_ imports of the given file. Hashed imports are
 --   kept around as per
 --   https://github.com/dhall-lang/dhall-lang/blob/master/standard/imports.md.
 --   Transitively invalidates any imports depending on the changed file.
 invalidate :: FileIdentifier -> Cache -> Cache
-invalidate (FileIdentifier chained) cache@Cache { cacheGraph = dependencies, cacheSemantics = sem, cacheImportTypes = types } =
+invalidate (FileIdentifier chained) Cache
+    { cacheGraph = dependencies
+    , cacheSemantics = sem
+    , cacheImportTypes = types
+    , cacheImportRefs = refs
+    , cacheImportBodies = bodies
+    , cacheImportRefCount = refCount
+    , cacheMerkleHashCache = merkle
+    } =
   Cache
       { cacheGraph = dependencies'
       , cacheSemantics = Dhall.Map.withoutKeys sem invalidImports
       , cacheImportTypes = Dhall.Map.withoutKeys types invalidImports
+      , cacheImportRefs = refs'
+      , cacheImportBodies =
+            Dhall.Map.fromList
+                [ (ref, body)
+                | (ref, body) <- Dhall.Map.toList bodies
+                , Set.member ref keptRefs
+                ]
+      , cacheImportRefCount = refCount
+      , cacheMerkleHashCache = Dhall.Map.withoutKeys merkle invalidImports
       , cacheEval = Nothing
       }
   where
@@ -178,6 +216,10 @@ invalidate (FileIdentifier chained) cache@Cache { cacheGraph = dependencies, cac
 
     dependencies' = filter (\(Import.Depends parent child) -> Set.notMember parent invalidImports
                                 && Set.notMember child invalidImports) dependencies
+
+    refs' = Dhall.Map.withoutKeys refs invalidImports
+
+    keptRefs = Set.fromList (Dhall.Map.elems refs')
 
 -- | A Dhall error. Covers parsing, resolving of imports, typechecking and
 --   normalisation.
@@ -210,7 +252,7 @@ load
     -> Expr Src Dhall.Import
     -> Cache
     -> IO (Either DhallError (Cache, Expr Src Void))
-load settings remoteImportMode (FileIdentifier chained) expr cache@Cache { cacheGraph = graph, cacheSemantics = sem, cacheImportTypes = types } = do
+load settings remoteImportMode (FileIdentifier chained) expr cache = do
   let emptyStatus =
              set Import.remoteImportMode remoteImportMode
           .  set Import.substitutions   (view Dhall.substitutions settings)
@@ -221,14 +263,10 @@ load settings remoteImportMode (FileIdentifier chained) expr cache@Cache { cache
           .  set Import.reportLog       (view Dhall.reportLog settings)
           $ Import.emptyStatusWithManager (view Dhall.newManager settings) ""
 
-  let status = -- reuse cache and import graph
-               set Import.importTypes types .
-               set Import.cache sem .
-               set Import.graph graph .
-               set Import.verifySemanticHash False .
-               -- set "root import"
-               set Import.stack (chained :| [])
-                 $ emptyStatus
+  let status = restoreSharedCache cache
+                 $ set Import.verifySemanticHash False
+                 $ set Import.stack (chained :| [])
+                   emptyStatus
   let customNormalizer = isJust (view Dhall.normalizer settings)
   (do ((expr', twin), status') <- runStateT
           (if customNormalizer
@@ -239,13 +277,7 @@ load settings remoteImportMode (FileIdentifier chained) expr cache@Cache { cache
                   (loaded, shared) <- Import.loadWithShared expr
                   return (loaded, Just shared))
           status
-      let cache' =
-              Cache
-                  { cacheGraph = view Import.graph status'
-                  , cacheSemantics = view Import.cache status'
-                  , cacheImportTypes = view Import.importTypes status'
-                  , cacheEval = fmap (\shared -> (status', shared)) twin
-                  }
+      let cache' = cacheFromStatus status' twin
       return . Right $ (cache', expr'))
     `catch` (\e -> return . Left $ ErrorImportSourced e)
     `catch` (\e -> return . Left $ ErrorInternal e)
@@ -268,7 +300,7 @@ loadCollected
     -> Cache
     -> IORef (Map Text (UTCTime, SomeException))
     -> IO (Either DhallError (Cache, Expr Src Import.ImportHole, [Import.CollectedImportError], Map Import.Chained Import.ResolvedImportSource))
-loadCollected settings remoteImportMode (FileIdentifier chained) expr cache@Cache { cacheGraph = graph, cacheSemantics = sem, cacheImportTypes = types } negative = do
+loadCollected settings remoteImportMode (FileIdentifier chained) expr cache negative = do
   let emptyStatus =
              set Import.remoteImportMode remoteImportMode
           .  set Import.substitutions   (view Dhall.substitutions settings)
@@ -282,13 +314,10 @@ loadCollected settings remoteImportMode (FileIdentifier chained) expr cache@Cach
   let status =
                set Import.remote (rememberFailure negative (view Import.remote emptyStatus)) .
                set Import.remoteBytes (rememberFailure negative (view Import.remoteBytes emptyStatus)) .
-               set Import.importTypes types .
-               set Import.cache sem .
-               set Import.graph graph .
                set Import.stack (chained :| []) .
                set Import.verifySemanticHash False .
                set Import.importErrorMode Import.CollectErrors
-                 $ emptyStatus
+                 $ restoreSharedCache cache emptyStatus
   let customNormalizer = isJust (view Dhall.normalizer settings)
       resolve
           | customNormalizer = do
@@ -302,13 +331,7 @@ loadCollected settings remoteImportMode (FileIdentifier chained) expr cache@Cach
     Left ex ->
       return (Left (ErrorInternal ex))
     Right ((expr', twin), status') -> do
-      let cache' =
-              Cache
-                  { cacheGraph = view Import.graph status'
-                  , cacheSemantics = view Import.cache status'
-                  , cacheImportTypes = view Import.importTypes status'
-                  , cacheEval = fmap (\shared -> (status', shared)) twin
-                  }
+      let cache' = cacheFromStatus status' twin
           errs = reverse (view Import.collectedImportErrors status')
           sources =
                 Map.fromList (Dhall.Map.toList (view Import.importSources status'))
@@ -402,6 +425,44 @@ rememberFailure ref remote url = do
                 Right (result, st') -> do
                     put st'
                     return result
+
+-- | Copy the reusable import maps from a previous load onto a fresh 'Status'.
+restoreSharedCache :: Cache -> Import.Status -> Import.Status
+restoreSharedCache Cache
+    { cacheGraph = graph
+    , cacheSemantics = sem
+    , cacheImportTypes = types
+    , cacheImportRefs = refs
+    , cacheImportBodies = bodies
+    , cacheImportRefCount = refCount
+    , cacheMerkleHashCache = merkle
+    } status =
+    status
+        { Import._graph = graph
+        , Import._cache = sem
+        , Import._importTypes = types
+        , Import._importRefs = refs
+        , Import._importBodies = bodies
+        , Import._importRefCount = refCount
+        , Import._merkleHashCache = merkle
+        }
+
+-- | Record the import maps and shared twin produced by a load.
+cacheFromStatus
+    :: Import.Status
+    -> Maybe (Expr Src Import.ImportRef)
+    -> Cache
+cacheFromStatus status twin =
+    Cache
+        { cacheGraph = view Import.graph status
+        , cacheSemantics = view Import.cache status
+        , cacheImportTypes = view Import.importTypes status
+        , cacheImportRefs = Import._importRefs status
+        , cacheImportBodies = Import._importBodies status
+        , cacheImportRefCount = Import._importRefCount status
+        , cacheMerkleHashCache = Import._merkleHashCache status
+        , cacheEval = fmap (\shared -> (status, shared)) twin
+        }
 
 -- | Typecheck a parsed expression, using the types stored while it was loaded.
 --
