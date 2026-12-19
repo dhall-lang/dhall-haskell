@@ -113,6 +113,9 @@ getTests = do
                 , opportunisticFillWritesSemanticCache
                 , resolveWithoutBodiesFillsSemanticCache
                 , hashedImportKeepsBinderNames
+                , hashedImportMissKeepsBinderNames
+                , hashedImportMemoryHitKeepsBinderNames
+                , hashedImportSemanticCacheHitUsesAlphaNames
                 , alternativeTypecheckFollowsLoadedArm
                 , alternativeArmsAreKeyedByFile
                 , sharedEvaluationFlagIsRestored
@@ -816,70 +819,133 @@ resolveWithoutBodiesFillsSemanticCache =
                             "resolveAndTypecheckWithSettings should write the semantic cache"
                             cachedAgain
 
--- | A hashed import keeps the binder names of the resolved normal form on
---   both the shared path and the inlined path.
+-- | A hashed import keeps the binder names of the resolved normal form on a
+--   semantic-cache miss.  A later load hits that cache and sees the
+--   alpha-normalized names stored there.
 hashedImportKeepsBinderNames :: TestTree
 hashedImportKeepsBinderNames =
     Tasty.HUnit.testCase "hashed import keeps binder names" $
-        Temp.withSystemTempDirectory "dhall-hashed-names" $ \cacheDir ->
-            Temp.withSystemTempDirectory "dhall-hashed-names-src" $ \dir -> do
-                originalCache <- lookupEnv "XDG_CACHE_HOME"
-                Exception.bracket
-                    (setEnv "XDG_CACHE_HOME" cacheDir)
-                    (\_ ->
-                        maybe
-                            (unsetEnv "XDG_CACHE_HOME")
-                            (setEnv "XDG_CACHE_HOME")
-                            originalCache)
-                    $ \_ -> do
-                        Text.IO.writeFile
-                            (dir </> "id.dhall")
-                            "\\(foo : Bool) -> let y = foo in y\n"
-                        childParsed <-
-                            Core.throws (Parser.exprFromText "(test)" "./id.dhall\n")
-                        let status0 = Import.emptyStatus dir
-                        ((_, childTwin), childStatus) <-
-                            State.runStateT (Import.loadWithShared childParsed) status0
-                        let childNF =
-                                Core.alphaNormalize
-                                    ( Core.denote
-                                        (Import.normalizeLoaded childStatus childTwin)
-                                        :: Core.Expr Void Void
-                                    )
-                            hashText = Import.hashExpressionToCode childNF
-                        hashedParsed <-
-                            Core.throws
-                                ( Parser.exprFromText
-                                    "(test)"
-                                    ("./id.dhall " <> hashText <> "\n")
+        withHashedIdImport $ \dir hashedParsed -> do
+            inlinedMiss <-
+                Import.loadRelativeTo dir Import.UseSemanticCache hashedParsed
+            binderName inlinedMiss Tasty.HUnit.@?= ("foo" :: Text)
+            ((sharedResolved, sharedTwin), sharedStatus) <-
+                State.runStateT
+                    (Import.loadWithShared hashedParsed)
+                    (Import.emptyStatus dir)
+            binderName sharedResolved Tasty.HUnit.@?= ("_" :: Text)
+            binderName (Import.normalizeLoaded sharedStatus sharedTwin)
+                Tasty.HUnit.@?= ("_" :: Text)
+            inlinedHit <-
+                Import.loadRelativeTo dir Import.UseSemanticCache hashedParsed
+            binderName inlinedHit Tasty.HUnit.@?= ("_" :: Text)
+            ((hitResolved, hitTwin), hitStatus) <-
+                State.runStateT
+                    (Import.loadWithShared hashedParsed)
+                    (Import.emptyStatus dir)
+            binderName hitResolved Tasty.HUnit.@?= ("_" :: Text)
+            binderName (Import.normalizeLoaded hitStatus hitTwin)
+                Tasty.HUnit.@?= ("_" :: Text)
+
+-- | With the semantic cache ignored, both load paths keep the original
+--   binder names, and the integrity hash is still accepted.
+hashedImportMissKeepsBinderNames :: TestTree
+hashedImportMissKeepsBinderNames =
+    Tasty.HUnit.testCase "hashed import miss keeps binder names" $
+        withHashedIdImport $ \dir hashedParsed -> do
+            inlinedMiss <-
+                Import.loadRelativeTo dir Import.IgnoreSemanticCache hashedParsed
+            binderName inlinedMiss Tasty.HUnit.@?= ("foo" :: Text)
+            let status0 =
+                    (Import.emptyStatus dir)
+                        { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+            ((sharedResolved, sharedTwin), sharedStatus) <-
+                State.runStateT (Import.loadWithShared hashedParsed) status0
+            binderName sharedResolved Tasty.HUnit.@?= ("foo" :: Text)
+            binderName (Import.normalizeLoaded sharedStatus sharedTwin)
+                Tasty.HUnit.@?= ("foo" :: Text)
+
+-- | Reloading a hashed import on the same 'Status' is an in-memory hit and
+--   still keeps the original binder names.
+hashedImportMemoryHitKeepsBinderNames :: TestTree
+hashedImportMemoryHitKeepsBinderNames =
+    Tasty.HUnit.testCase "hashed import memory hit keeps binder names" $
+        withHashedIdImport $ \dir hashedParsed -> do
+            let status0 =
+                    (Import.emptyStatus dir)
+                        { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+            ((_, _), status1) <-
+                State.runStateT (Import.loadWithShared hashedParsed) status0
+            ((hitResolved, hitTwin), hitStatus) <-
+                State.runStateT (Import.loadWithShared hashedParsed) status1
+            binderName hitResolved Tasty.HUnit.@?= ("foo" :: Text)
+            binderName (Import.normalizeLoaded hitStatus hitTwin)
+                Tasty.HUnit.@?= ("foo" :: Text)
+
+-- | A semantic-cache hit returns the alpha-beta-normal form stored on disk.
+hashedImportSemanticCacheHitUsesAlphaNames :: TestTree
+hashedImportSemanticCacheHitUsesAlphaNames =
+    Tasty.HUnit.testCase "hashed import semantic cache hit uses alpha names" $
+        withHashedIdImport $ \dir hashedParsed -> do
+            _ <- Import.loadRelativeTo dir Import.UseSemanticCache hashedParsed
+            inlinedHit <-
+                Import.loadRelativeTo dir Import.UseSemanticCache hashedParsed
+            binderName inlinedHit Tasty.HUnit.@?= ("_" :: Text)
+            ((sharedResolved, sharedTwin), sharedStatus) <-
+                State.runStateT
+                    (Import.loadWithShared hashedParsed)
+                    (Import.emptyStatus dir)
+            binderName sharedResolved Tasty.HUnit.@?= ("_" :: Text)
+            binderName (Import.normalizeLoaded sharedStatus sharedTwin)
+                Tasty.HUnit.@?= ("_" :: Text)
+
+-- | Load @\\(foo : Bool) -> let y = foo in y@ through a matching integrity
+--   hash, with a private semantic-cache directory.
+withHashedIdImport
+    :: (FilePath -> Core.Expr Parser.Src Core.Import -> IO ()) -> IO ()
+withHashedIdImport action =
+    Temp.withSystemTempDirectory "dhall-hashed-names" $ \cacheDir ->
+        Temp.withSystemTempDirectory "dhall-hashed-names-src" $ \dir -> do
+            originalCache <- lookupEnv "XDG_CACHE_HOME"
+            Exception.bracket
+                (setEnv "XDG_CACHE_HOME" cacheDir)
+                ( \_ ->
+                    maybe
+                        (unsetEnv "XDG_CACHE_HOME")
+                        (setEnv "XDG_CACHE_HOME")
+                        originalCache
+                )
+                $ \_ -> do
+                    Text.IO.writeFile
+                        (dir </> "id.dhall")
+                        "\\(foo : Bool) -> let y = foo in y\n"
+                    childParsed <-
+                        Core.throws (Parser.exprFromText "(test)" "./id.dhall\n")
+                    let status0 = Import.emptyStatus dir
+                    ((_, childTwin), childStatus) <-
+                        State.runStateT (Import.loadWithShared childParsed) status0
+                    let childNF =
+                            Core.alphaNormalize
+                                ( Core.denote
+                                    (Import.normalizeLoaded childStatus childTwin)
+                                    :: Core.Expr Void Void
                                 )
-                        let binderName :: Core.Expr s Void -> Text
-                            binderName expr =
-                                case Core.denote expr of
-                                    Core.Lam _ binding _ ->
-                                        Core.functionBindingVariable binding
-                                    _ ->
-                                        error "expected a lambda"
-                        inlinedMiss <-
-                            Import.loadRelativeTo dir Import.UseSemanticCache hashedParsed
-                        binderName inlinedMiss Tasty.HUnit.@?= ("foo" :: Text)
-                        ((sharedResolved, sharedTwin), sharedStatus) <-
-                            State.runStateT
-                                (Import.loadWithShared hashedParsed)
-                                (Import.emptyStatus dir)
-                        binderName sharedResolved Tasty.HUnit.@?= ("foo" :: Text)
-                        binderName (Import.normalizeLoaded sharedStatus sharedTwin)
-                            Tasty.HUnit.@?= ("foo" :: Text)
-                        inlinedHit <-
-                            Import.loadRelativeTo dir Import.UseSemanticCache hashedParsed
-                        binderName inlinedHit Tasty.HUnit.@?= ("foo" :: Text)
-                        ((hitResolved, hitTwin), hitStatus) <-
-                            State.runStateT
-                                (Import.loadWithShared hashedParsed)
-                                (Import.emptyStatus dir)
-                        binderName hitResolved Tasty.HUnit.@?= ("foo" :: Text)
-                        binderName (Import.normalizeLoaded hitStatus hitTwin)
-                            Tasty.HUnit.@?= ("foo" :: Text)
+                        hashText = Import.hashExpressionToCode childNF
+                    hashedParsed <-
+                        Core.throws
+                            ( Parser.exprFromText
+                                "(test)"
+                                ("./id.dhall " <> hashText <> "\n")
+                            )
+                    action dir hashedParsed
+
+binderName :: Core.Expr s Void -> Text
+binderName expr =
+    case Core.denote expr of
+        Core.Lam _ binding _ ->
+            Core.functionBindingVariable binding
+        _ ->
+            error "expected a lambda"
 
 -- | Type-checking a @?@ expression follows the arm that resolution kept.
 --   A left arm that later appears in '_cache' must not change that choice.
