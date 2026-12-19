@@ -28,7 +28,7 @@ dhall - a programmable configuration language
 
 **version** - Display version information
 
-**resolve** - Resolve imports
+**resolve** - Resolve imports (import-free, not necessarily β-normal)
 
 **type** - Infer type of expression
 
