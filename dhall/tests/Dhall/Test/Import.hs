@@ -106,6 +106,8 @@ getTests = do
                 , nestedLoadWithThenSharedNormalizes
                 , urlHeadersThenCodeImportNormalizes
                 , merkleHashRestoredOnCacheReuse
+                , hashedImportIntegrityOnSharedPath
+                , opportunisticFillWritesSemanticCache
                 , defaultStatusRecordsSources
                 , omittingImportSourcesLeavesResolutionUnchanged
                 , invalidSubstitutionKeepsParseSource
@@ -607,6 +609,136 @@ merkleHashRestoredOnCacheReuse =
                         filesAfterReuse <- cacheFiles cacheDir
                         List.sort filesAfterReuse
                             Tasty.HUnit.@?= List.sort filesAfterFirst
+
+-- | A hashed import still accepts a correct hash and rejects a wrong one.
+--   After a successful check, the shared body is the normal form.
+hashedImportIntegrityOnSharedPath :: TestTree
+hashedImportIntegrityOnSharedPath =
+    Tasty.HUnit.testCase "hashed import integrity on the shared path" $
+        Temp.withSystemTempDirectory "dhall-hashed-shared" $ \dir -> do
+            Text.IO.writeFile (dir </> "child.dhall") "1 + 2\n"
+            childParsed <-
+                Core.throws (Parser.exprFromText "(test)" "./child.dhall\n")
+            let status0 =
+                    (Import.emptyStatus dir)
+                        { Import._semanticCacheMode = Import.IgnoreSemanticCache }
+            ((_, childTwin), childStatus) <-
+                State.runStateT (Import.loadWithShared childParsed) status0
+            let childNF =
+                    Core.alphaNormalize
+                        ( Core.denote (Import.normalizeLoaded childStatus childTwin)
+                            :: Core.Expr Void Void
+                        )
+                hashText = Import.hashExpressionToCode childNF
+            correctParsed <-
+                Core.throws
+                    ( Parser.exprFromText
+                        "(test)"
+                        ("./child.dhall " <> hashText <> "\n")
+                    )
+            ((_, correctTwin), correctStatus) <-
+                State.runStateT (Import.loadWithShared correctParsed) status0
+            let correctNF =
+                    Core.denote (Import.normalizeLoaded correctStatus correctTwin)
+                        :: Core.Expr Void Void
+            correctNF Tasty.HUnit.@?= Core.NaturalLit 3
+            let refs = Map.elems (Import._importRefs correctStatus)
+            Tasty.HUnit.assertBool "hashed import has a shared reference" (not (null refs))
+            for_ refs $ \ref ->
+                case Map.lookup ref (Import._importBodies correctStatus) of
+                    Nothing ->
+                        Tasty.HUnit.assertFailure "hashed import is missing a shared body"
+                    Just body ->
+                        Core.denote body
+                            Tasty.HUnit.@?= (Core.NaturalLit 3 :: Core.Expr Void Import.ImportRef)
+            wrongParsed <-
+                Core.throws
+                    ( Parser.exprFromText
+                        "(test)"
+                        "./child.dhall sha256:0000000000000000000000000000000000000000000000000000000000000000\n"
+                    )
+            wrong <-
+                Exception.try
+                    ( State.runStateT (Import.loadWithShared wrongParsed) status0
+                    ) :: IO (Either SomeException ((Core.Expr Parser.Src Void, Core.Expr Parser.Src Import.ImportRef), Import.Status))
+            case wrong of
+                Left _ ->
+                    pure ()
+                Right _ ->
+                    Tasty.HUnit.assertFailure "wrong integrity hash should fail"
+
+-- | A matching @?@ fallback still fills the semantic cache, and a later
+--   hashed load succeeds from that cache.
+opportunisticFillWritesSemanticCache :: TestTree
+opportunisticFillWritesSemanticCache =
+    Tasty.HUnit.testCase "opportunistic ? fill writes the semantic cache" $
+        Temp.withSystemTempDirectory "dhall-fill-cache" $ \cacheDir ->
+            Temp.withSystemTempDirectory "dhall-fill-src" $ \dir -> do
+                originalCache <- lookupEnv "XDG_CACHE_HOME"
+                Exception.bracket
+                    (setEnv "XDG_CACHE_HOME" cacheDir)
+                    (\_ ->
+                        maybe
+                            (unsetEnv "XDG_CACHE_HOME")
+                            (setEnv "XDG_CACHE_HOME")
+                            originalCache)
+                    $ \_ -> do
+                        Text.IO.writeFile (dir </> "fallback.dhall") "1 + 2\n"
+                        fallbackParsed <-
+                            Core.throws
+                                (Parser.exprFromText "(test)" "./fallback.dhall\n")
+                        let status0 = Import.emptyStatus dir
+                        ((_, fallbackTwin), fallbackStatus) <-
+                            State.runStateT
+                                (Import.loadWithShared fallbackParsed)
+                                status0
+                        let fallbackNF =
+                                Core.alphaNormalize
+                                    ( Core.denote
+                                        (Import.normalizeLoaded fallbackStatus fallbackTwin)
+                                        :: Core.Expr Void Void
+                                    )
+                            hashText = Import.hashExpressionToCode fallbackNF
+                            cacheFile =
+                                cacheDir
+                                    </> "dhall"
+                                    </> ( "1220"
+                                            <> show (Import.hashExpression fallbackNF)
+                                        )
+                        fillParsed <-
+                            Core.throws
+                                ( Parser.exprFromText
+                                    "(test)"
+                                    ( "missing "
+                                        <> hashText
+                                        <> " ? ./fallback.dhall\n"
+                                    )
+                                )
+                        _ <-
+                            State.runStateT
+                                (Import.loadWithShared fillParsed)
+                                status0
+                        cached <- Directory.doesFileExist cacheFile
+                        Tasty.HUnit.assertBool
+                            "matching fallback should write the semantic cache"
+                            cached
+                        hashedParsed <-
+                            Core.throws
+                                ( Parser.exprFromText
+                                    "(test)"
+                                    ("missing " <> hashText <> "\n")
+                                )
+                        ((hashedResolved, hashedTwin), hashedStatus) <-
+                            State.runStateT
+                                (Import.loadWithShared hashedParsed)
+                                (Import.emptyStatus dir)
+                        let hashedNF =
+                                Core.denote
+                                    (Import.normalizeLoaded hashedStatus hashedTwin)
+                                    :: Core.Expr Void Void
+                        hashedNF Tasty.HUnit.@?= Core.NaturalLit 3
+                        Core.denote hashedResolved
+                            Tasty.HUnit.@?= (Core.NaturalLit 3 :: Core.Expr Void Void)
 
 defaultStatusRecordsSources :: TestTree
 defaultStatusRecordsSources =

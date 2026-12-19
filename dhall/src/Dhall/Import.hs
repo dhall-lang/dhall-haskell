@@ -951,16 +951,40 @@ retwin = unsafeCoerce
 
 -- | Force an import result to a normal form when a later path requires one
 --   (for example, semantic integrity checks for Code imports).
+--
+--   A custom normalizer still sees the inlined semantics.  Otherwise a shared
+--   body is evaluated with 'normalizeLoaded' and then α-normalized.  A load
+--   that did not build a twin falls back to normalizing the inlined tree.
 ensureNormalized :: Chained -> ImportSemantics -> StateT Status IO ImportSemantics
 ensureNormalized _ importSemantics@ImportSemantics
     { importNormalizationStatus = AlreadyNormalized } =
         return importSemantics
 ensureNormalized import_ ImportSemantics { importSemantics, importEdgeHash } = do
     logWhen _logNF LogNF ("Normalizing " <> prettyChained import_)
-    Status { _normalizer } <- State.get
+    status@Status { _normalizer, _importRefs, _importBodies } <- State.get
 
     normalized <-
-        liftIO (Exception.evaluate (Core.normalizeWith _normalizer importSemantics))
+        case _normalizer of
+            Just _ ->
+                liftIO
+                    (Exception.evaluate (Core.normalizeWith _normalizer importSemantics))
+            Nothing ->
+                case do
+                    ref <- Dhall.Map.lookup import_ _importRefs
+                    Dhall.Map.lookup ref _importBodies
+                  of
+                    Just twin ->
+                        liftIO
+                            ( Exception.evaluate
+                                ( Core.alphaNormalize
+                                    ( Core.denote (normalizeLoaded status twin)
+                                        :: Expr Void Void
+                                    )
+                                )
+                            )
+                    Nothing ->
+                        liftIO
+                            (Exception.evaluate (Core.normalize importSemantics))
 
     let normalizedSemantics =
             ImportSemantics
@@ -2433,7 +2457,7 @@ In any expression `p ? q` the opportunistic caching rule says:
                     | exprHasHole inlined ->
                         return (inlined, shared, copied)
                     | otherwise -> do
-                    Status { _reportWarning, _normalizer, _verifySemanticHash } <- State.get
+                    Status { _reportWarning, _normalizer, _verifySemanticHash, _sharedEvaluation } <- State.get
 
                     -- Opportunistic cache fill normalizes the fallback.  The
                     -- language server disables hash verification and must not
@@ -2445,14 +2469,27 @@ In any expression `p ? q` the opportunistic caching rule says:
                             logWhen _logNF LogNF "Normalizing fallback import for semantic cache"
                             -- Delayed unhashed Code inlining can leave `inlined`
                             -- unnormalized. The semantic cache product is still the
-                            -- encoded alpha-beta-normal form.
+                            -- encoded alpha-beta-normal form.  A shared load
+                            -- evaluates the twin; a custom normalizer, or a load
+                            -- with no twin, still walks the inlined tree.
                             normalized <-
-                                liftIO
-                                    ( Exception.evaluate
-                                        (Core.normalizeWith
-                                            _normalizer
-                                            (Core.denote (unsafeCoerce inlined :: Expr Src Void)))
-                                    )
+                                case (_normalizer, _sharedEvaluation) of
+                                    (Nothing, True) -> do
+                                        status <- State.get
+                                        liftIO
+                                            ( Exception.evaluate
+                                                ( Core.denote
+                                                    (normalizeLoaded status shared)
+                                                    :: Expr Void Void
+                                                )
+                                            )
+                                    _ ->
+                                        liftIO
+                                            ( Exception.evaluate
+                                                (Core.normalizeWith
+                                                    _normalizer
+                                                    (Core.denote (unsafeCoerce inlined :: Expr Src Void)))
+                                            )
 
                             let bytes = encodeExpression (Core.alphaNormalize normalized)
 
