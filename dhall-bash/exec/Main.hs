@@ -97,8 +97,8 @@ main = do
                 (Dhall.Import.emptyStatus ".")
                     { Dhall.Import._remoteImportMode = remoteImportMode }
 
-        (expr', status') <-
-            State.runStateT (Dhall.Import.loadWith expr) status
+        ((expr', shared), status') <-
+            State.runStateT (Dhall.Import.loadWithShared expr) status
 
         inferred <-
             State.evalStateT
@@ -109,13 +109,16 @@ main = do
             Left  err -> Control.Exception.throwIO err
             Right _   -> return ()
 
+        normalized <-
+            Control.Exception.evaluate (Dhall.Import.normalizeLoaded status' shared)
+
         bytes <- case declare of
             Nothing  -> do
-                case Dhall.Bash.dhallToExpression expr' of
+                case Dhall.Bash.dhallToExpression normalized of
                     Left  err   -> Control.Exception.throwIO err
                     Right bytes -> return bytes
             Just var -> do
-                case Dhall.Bash.dhallToStatement expr' (encodeUtf8 var) of
+                case Dhall.Bash.dhallToStatement normalized (encodeUtf8 var) of
                     Left  err   -> Control.Exception.throwIO err
                     Right bytes -> return bytes
         Data.ByteString.putStr bytes ))

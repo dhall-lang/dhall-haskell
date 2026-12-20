@@ -32,6 +32,10 @@ testTree =
     Test.Tasty.testGroup "dhall-toml"
         [ Test.Tasty.testGroup "dhall-to-toml" dhallToTomlTests
         , Test.Tasty.testGroup "toml-to-dhall" tomlToDhallTests
+        , Test.Tasty.HUnit.testCase "fileToDhall returns a normal form" $ do
+            resolved <- fileToDhall AllowRemoteImports "./tasty/data/sum.dhall"
+            Core.denote resolved
+                Test.Tasty.HUnit.@?= (Core.NaturalLit 3 :: Core.Expr Src Void)
         ]
     where
         dhallToTomlTests = map testDhallToToml

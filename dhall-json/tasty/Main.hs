@@ -3,7 +3,9 @@
 
 module Main where
 
+import Control.Exception (SomeException, try)
 import Data.Void  (Void)
+import System.Timeout (timeout)
 import Test.Tasty (TestTree)
 
 import qualified Data.Aeson           as Aeson
@@ -63,6 +65,30 @@ testTree =
             [ testJSONToDhall "./tasty/data/unionKeys"
             , testDhallToJSON "./tasty/data/unionKeys"
             ]
+        , Test.Tasty.HUnit.testCase "Schema delayed let normalizes" $ do
+            schema <-
+                JSONToDhall.resolveSchemaExpr
+                    Dhall.Import.AllowRemoteImports
+                    "let T = List Natural in T"
+            Core.denote schema
+                Test.Tasty.HUnit.@?= (Core.App Core.List Core.Natural :: Core.Expr Void Void)
+        , Test.Tasty.HUnit.testCase "Schema type error is reported before normalizing" $ do
+            outcome <-
+                timeout 5000000 $
+                    try
+                        ( JSONToDhall.resolveSchemaExpr
+                            Dhall.Import.AllowRemoteImports
+                            "let f = \\(x : Natural) -> x x in f f"
+                        ) :: IO (Maybe (Either SomeException (Core.Expr Dhall.Parser.Src Void)))
+            case outcome of
+                Nothing ->
+                    Test.Tasty.HUnit.assertFailure
+                        "schema type error should be reported without normalizing"
+                Just (Left _) ->
+                    pure ()
+                Just (Right _) ->
+                    Test.Tasty.HUnit.assertFailure
+                        "ill-typed schema should not succeed"
         ]
     where
         defaultConversion = JSONToDhall.defaultConversion

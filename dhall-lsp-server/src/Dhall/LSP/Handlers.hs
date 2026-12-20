@@ -48,6 +48,7 @@ import Dhall.LSP.Backend.Dhall
     , fileIdentifierFromChained
     , parse
     , parseWithHeader
+    , sharedStatus
     , typecheck
     , DhallError (..)
     )
@@ -95,7 +96,7 @@ import Control.Applicative           ((<|>))
 import Control.DeepSeq               (force)
 import Control.Exception             (SomeAsyncException, SomeException, evaluate, fromException)
 import Control.Lens                  (assign, modifying, over, toListOf, use, (^.))
-import Control.Monad                 (forM, forM_, guard)
+import Control.Monad                 (foldM, forM, forM_, guard)
 import Control.Monad.Trans           (lift, liftIO)
 import Control.Concurrent            (forkIO, threadDelay)
 import Control.Monad                 (void, when)
@@ -508,19 +509,31 @@ lastGoodTypeHover settings uri_ pos current = do
                     return Nothing
                 Right parsed -> do
                     loaded <- tryLoadForTyping settings uri_ parsed
-                    return
-                        ( loaded
-                            >>= hoverFromExpr
+                    cache <- readImportCache
+                    fileId <- fileIdentifierFromUri uri_
+                    let cachedImport =
+                            hoverCachedImport
                                 maxOutputSize
                                 cseOpts
                                 pos
-                                good
-                                current
-                                (snapPrefixNames snap)
-                                (snapPrefixValueKeys snap)
-                                (bindingValueKeys good parsed)
-                                (snapPrefixValues snap)
-                                (snapPrefixContexts snap)
+                                parsed
+                                fileId
+                                cache
+                    return
+                        ( cachedImport
+                            <|> ( loaded
+                                    >>= hoverFromExpr
+                                        maxOutputSize
+                                        cseOpts
+                                        pos
+                                        good
+                                        current
+                                        (snapPrefixNames snap)
+                                        (snapPrefixValueKeys snap)
+                                        (bindingValueKeys good parsed)
+                                        (snapPrefixValues snap)
+                                        (snapPrefixContexts snap)
+                                )
                         )
         _ ->
             return Nothing
@@ -538,6 +551,8 @@ currentTypeHover settings uri_ pos current = do
             cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
             let cseOpts = cseOptionsFromServerConfig cfg
             loaded <- tryLoadForTyping settings uri_ parsed
+            cache <- readImportCache
+            fileId <- fileIdentifierFromUri uri_
             let prefix = case Map.lookup uri_ snaps of
                     Just snap ->
                         ( snapPrefixNames snap
@@ -547,25 +562,56 @@ currentTypeHover settings uri_ pos current = do
                         )
                     Nothing ->
                         ([], [], [], [])
-            return
-                ( loaded
-                    >>= hoverFromExpr
+                cachedImport =
+                    hoverCachedImport
                         maxOutputSize
                         cseOpts
                         pos
-                        current
-                        current
-                        (fst4 prefix)
-                        (snd4 prefix)
-                        (bindingValueKeys current parsed)
-                        (thd4 prefix)
-                        (frth4 prefix)
+                        parsed
+                        fileId
+                        cache
+            return
+                ( cachedImport
+                    <|> ( loaded
+                            >>= hoverFromExpr
+                                maxOutputSize
+                                cseOpts
+                                pos
+                                current
+                                current
+                                (fst4 prefix)
+                                (snd4 prefix)
+                                (bindingValueKeys current parsed)
+                                (thd4 prefix)
+                                (frth4 prefix)
+                        )
                 )
   where
     fst4 (a, _, _, _) = a
     snd4 (_, b, _, _) = b
     thd4 (_, _, c, _) = c
     frth4 (_, _, _, d) = d
+
+-- | When the cursor is on an import, show that import's cached type.
+hoverCachedImport
+    :: Int
+    -> Maybe Core.CSEOptions
+    -> (Int, Int)
+    -> Expr Src Import
+    -> FileIdentifier
+    -> Cache
+    -> Maybe Hover
+hoverCachedImport maxOutputSize cseOpts pos parsed fileId cache =
+    listToMaybe
+        [ Hover
+            { _contents = _contents hover
+            , _range = Just (rangeToJSON range_)
+            }
+        | (range_, imp) <- embedsWithRanges parsed
+        , rangesOverlap range_ (Range pos pos)
+        , Just (typ, _) <- [lookupCachedImport fileId cache imp]
+        , let hover = typeToHover maxOutputSize cseOpts False Nothing (Core.renote typ)
+        ]
 
 hoverHandler :: EvaluateSettings -> Handlers HandlerM
 hoverHandler settings =
@@ -754,32 +800,34 @@ typecheckCollected
     -> [TypeCheck.TypingContext Src]
     -> FileIdentifier
     -> Cache
-    -> ([DhallError], [Text], [Text], [Core.Expr Void Void], [TypeCheck.TypingContext Src])
+    -> IO ([DhallError], [Text], [Text], [Core.Expr Void Void], [TypeCheck.TypingContext Src])
 typecheckCollected collected expr txt parsed prevNames prevKeys prevValues prevCtxs fileId cache
     | any (\e -> isNothing (Import.collectedKnownType e)) collected =
-        ([], [], [], [], [])
+        pure ([], [], [], [], [])
     | any (not . (`Map.member` knownTypes)) (holesIn expr) =
-        ([], [], [], [], [])
-    | otherwise =
+        pure ([], [], [], [], [])
+    | otherwise = do
         let erased = fillImportHoles collected expr
             currentKeys =
                 [ valueSourceKey txt value
                 | (_, _, value) <- fst (topLets erased)
                 ]
             parsedBinds = alignParsedBinds parsed erased
-            (errs, names, keys, values, ctxs) =
-                checkLets
-                    fileId
-                    cache
-                    parsedBinds
-                    prevNames
-                    prevKeys
-                    currentKeys
-                    prevValues
-                    prevCtxs
-                    TypeCheck.emptyTypingContext
-                    erased
-        in (map ErrorTypecheck errs, names, keys, values, ctxs)
+            (_, parsedRest) = topLets parsed
+        (errs, names, keys, values, ctxs) <-
+            checkLets
+                fileId
+                cache
+                parsedBinds
+                parsedRest
+                prevNames
+                prevKeys
+                currentKeys
+                prevValues
+                prevCtxs
+                TypeCheck.emptyTypingContext
+                erased
+        pure (map ErrorTypecheck errs, names, keys, values, ctxs)
   where
     holesIn (Core.Embed hole) =
         [hole]
@@ -863,6 +911,7 @@ checkLets
     :: FileIdentifier
     -> Cache
     -> [(Text, Maybe (Maybe Src, Expr Src Import), Expr Src Import)]
+    -> Expr Src Import
     -> [Text]
     -> [Text]
     -> [Text]
@@ -870,61 +919,100 @@ checkLets
     -> [TypeCheck.TypingContext Src]
     -> TypeCheck.TypingContext Src
     -> Expr Src Void
-    -> ( [TypeCheck.TypeError Src Void]
-       , [Text]
-       , [Text]
-       , [Core.Expr Void Void]
-       , [TypeCheck.TypingContext Src]
-       )
-checkLets fileId cache parsedBinds prevNames prevKeys currentKeys prevValues prevCtxs ctx0 expr =
+    -> IO ( [TypeCheck.TypeError Src Void]
+          , [Text]
+          , [Text]
+          , [Core.Expr Void Void]
+          , [TypeCheck.TypingContext Src]
+          )
+checkLets fileId cache parsedBinds parsedRest prevNames prevKeys currentKeys prevValues prevCtxs ctx0 expr = do
     let (binds, rest) = topLets expr
         prefixLen = topLevelPrefixLength prevNames prevKeys currentKeys prevValues binds
-        step (i, accCtx, accNames, accKeys, accVals, accCtxs, accErrs, accFailed) ((name, ann, value), key, (_, _, parsedValue))
+    let step (i, accCtx, accNames, accKeys, accVals, accCtxs, accErrs, accFailed) ((name, ann, value), key, (_, _, parsedValue))
             | i < prefixLen =
-                ( i + 1
-                , prevCtxs !! i
-                , name : accNames
-                , prevKeys !! i : accKeys
-                , prevValues !! i : accVals
-                , prevCtxs !! i : accCtxs
-                , accErrs
-                , accFailed
-                )
-            | otherwise =
-                case extendTopLevelLet fileId cache parsedValue name value accCtx of
-                    Right ctx' ->
-                        ( i + 1
-                        , ctx'
-                        , name : accNames
-                        , key : accKeys
-                        , (Core.denote value :: Core.Expr Void Void) : accVals
-                        , ctx' : accCtxs
-                        , accErrs
-                        , accFailed
-                        )
-                    Left err ->
-                        -- Keep the name in scope when its annotation is a
-                        -- type, so uses are not reported as unbound.
-                        let ctx' = case ann of
-                                Just (_, typ) ->
-                                    case TypeCheck.extendBinder name typ accCtx of
-                                        Right ctx'' -> ctx''
-                                        Left _ -> accCtx
-                                Nothing ->
-                                    accCtx
-                        in (i + 1, ctx', accNames, accKeys, accVals, accCtxs, err : accErrs, True)
-        (_, ctx, names, keys, vals, ctxs, errs, failed) =
-            foldl
-                step
-                (0, ctx0, [], [], [], [], [], False)
-                (zip3 binds currentKeys parsedBinds)
-        errs' =
-            if failed
-                then errs
-                else case TypeCheck.typeWithContext ctx rest of
-                    Left err -> err : errs
-                    Right _ -> errs
-    in (reverse errs', reverse names, reverse keys, reverse vals, reverse ctxs)
+                pure
+                    ( i + 1
+                    , prevCtxs !! i
+                    , name : accNames
+                    , prevKeys !! i : accKeys
+                    , prevValues !! i : accVals
+                    , prevCtxs !! i : accCtxs
+                    , accErrs
+                    , accFailed
+                    )
+            | otherwise = do
+                extended <- extendTopLevelLet fileId cache parsedValue name value accCtx
+                pure $
+                    case extended of
+                        Right ctx' ->
+                            ( i + 1
+                            , ctx'
+                            , name : accNames
+                            , key : accKeys
+                            , (Core.denote value :: Core.Expr Void Void) : accVals
+                            , ctx' : accCtxs
+                            , accErrs
+                            , accFailed
+                            )
+                        Left err ->
+                            -- Keep the name in scope when its annotation is a
+                            -- type, so uses are not reported as unbound.
+                            let ctx' = case ann of
+                                    Just (_, typ) ->
+                                        case TypeCheck.extendBinder name typ accCtx of
+                                            Right ctx'' -> ctx''
+                                            Left _ -> accCtx
+                                    Nothing ->
+                                        accCtx
+                            in (i + 1, ctx', accNames, accKeys, accVals, accCtxs, err : accErrs, True)
+    (_, ctx, names, keys, vals, ctxs, errs, failed) <-
+        foldM
+            step
+            (0, ctx0, [], [], [], [], [], False)
+            (zip3 binds currentKeys parsedBinds)
+    restErrs <-
+        if failed
+            then pure []
+            else checkRest cache ctx parsedRest rest
+    pure
+        ( reverse (restErrs ++ errs)
+        , reverse names
+        , reverse keys
+        , reverse vals
+        , reverse ctxs
+        )
+
+checkRest
+    :: Cache
+    -> TypeCheck.TypingContext Src
+    -> Expr Src Import
+    -> Expr Src Void
+    -> IO [TypeCheck.TypeError Src Void]
+checkRest cache ctx parsedRest rest =
+    case sharedStatus cache of
+        Nothing ->
+            pure (inlinedRestErrors ctx rest)
+        Just status -> do
+            checked <-
+                State.evalStateT
+                    (Import.typecheckParsedInContext ctx parsedRest)
+                    status
+            case checked of
+                Just (Right _) ->
+                    pure []
+                Just (Left err) ->
+                    pure [err]
+                Nothing ->
+                    pure (inlinedRestErrors ctx rest)
+
+inlinedRestErrors
+    :: TypeCheck.TypingContext Src
+    -> Expr Src Void
+    -> [TypeCheck.TypeError Src Void]
+inlinedRestErrors ctx rest =
+    case TypeCheck.typeWithContext ctx rest of
+        Left err -> [err]
+        Right _ -> []
 
 extendTopLevelLet
     :: FileIdentifier
@@ -933,13 +1021,41 @@ extendTopLevelLet
     -> Text
     -> Expr Src Void
     -> TypeCheck.TypingContext Src
-    -> Either (TypeCheck.TypeError Src Void) (TypeCheck.TypingContext Src)
+    -> IO (Either (TypeCheck.TypeError Src Void) (TypeCheck.TypingContext Src))
 extendTopLevelLet fileId cache parsedValue name value accCtx =
     case singleCodeImport parsedValue >>= lookupCachedImport fileId cache of
         Just (typ, sem) ->
-            Right (TypeCheck.extendAlreadyChecked name typ sem accCtx)
+            pure (Right (TypeCheck.extendAlreadyChecked name typ sem accCtx))
         Nothing ->
-            TypeCheck.extendLet name value accCtx
+            case sharedStatus cache of
+                Nothing ->
+                    pure (TypeCheck.extendLet name value accCtx)
+                Just status -> do
+                    checked <-
+                        State.evalStateT
+                            (Import.typecheckParsedInContext accCtx parsedValue)
+                            status
+                    case checked of
+                        Just (Right typ) ->
+                            -- The compositional check already inferred the
+                            -- type.  Bind that type instead of walking the
+                            -- inlined value again.  An annotated let still
+                            -- goes through this path: the annotation lives
+                            -- on the binding, and the value checked here is
+                            -- the unannotated parsed value.
+                            pure
+                                ( Right
+                                    ( TypeCheck.extendAlreadyChecked
+                                        name
+                                        (Core.denote typ)
+                                        (Core.denote value)
+                                        accCtx
+                                    )
+                                )
+                        Just (Left err) ->
+                            pure (Left err)
+                        Nothing ->
+                            pure (TypeCheck.extendLet name value accCtx)
 
 -- | Semantic diagnostics that survive a later parse error: their source
 --   slice is unchanged in the new text and ends before the parse error
@@ -1023,7 +1139,8 @@ diagnoseDocument settings _uri txt = do
                   prevCtxs = maybe [] snapPrefixContexts previousSnap
                   erased = fillImportHoles collected resolved
               logWithSettings settings' Dhall.LogTypecheck ("Typechecking " <> getUri _uri)
-              let (typeErrs, prefixNames, prefixValueKeys, prefixValues, prefixCtxs) =
+              (typeErrs, prefixNames, prefixValueKeys, prefixValues, prefixCtxs) <-
+                  liftIO $
                       typecheckCollected
                           collected
                           resolved
@@ -1034,7 +1151,7 @@ diagnoseDocument settings _uri txt = do
                           prevValues
                           prevCtxs
                           fileIdentifier
-                          cache
+                          cache'
               liftIO $ IORef.modifyIORef' docs $ \m ->
                   let previous = Map.lookup _uri m
                       snap = DocSnap

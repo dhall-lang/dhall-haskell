@@ -1,5 +1,60 @@
 1.42.4
 
+* Shared evaluation of a cache hit restores a body even when the caller
+  copied `_cache` onto a fresh `Status`. Nested URL-header loads keep the
+  outer load's shared-evaluation choice, so a later code import of the same
+  file can still be normalized.
+* A memory-cache hit restores the import's edge hash into `_merkleHashCache`.
+  `ImportSemantics` now stores that hash as `importEdgeHash`.
+* Hashed imports and matching `?` fallbacks are normalized on the shared twin
+  when no custom normalizer is set. The stored normal form keeps the original
+  binder names. A load that dropped shared bodies, such as
+  `resolveWithSettings`, still fills a matching `?` cache from the inlined
+  tree.
+* `dhall type --max-output-size` truncates the inferred type on the
+  compositional checking path, not only on the inlined fallback.
+  `--max-output-size` with `--cse` quotes the full type, because CSE
+  rewrites the printed document and the byte budget still applies after
+  CSE.
+* The language server keeps shared import bodies, references, merkle
+  hashes, and recorded `?` arms across loads, and type-checks diagnostics
+  with the compositional checker when that check can run. A compositional
+  type error is returned with every import grafted to its cached value.
+  When substitutions are present, that error is rebuilt with the annotated
+  substitution map so the parse source is kept.
+* JSON, YAML, TOML, Nix, Bash, and `dhall-try` load through the shared
+  helpers. `fileToDhall` returns a normal form. `json-to-dhall` and
+  `csv-to-dhall` load a schema with
+  `loadRelativeToTypecheckAndNormalizeWithMode` and convert against that
+  normal form. A schema type error is reported before the schema is
+  normalized. The REPL loads with `loadWith` and type-checks later under
+  the allocation limit. `dhall-try` Type mode only type-checks; the other
+  modes normalize.
+* Type-checking a `?` expression follows the arm that resolution kept.
+  `_resolvedAlts` is keyed by the file that contains the alternative and
+  that alternative's source span. `typecheckLoaded` needs the `Status`
+  from the same load, including `_resolvedAlts`. A cache hit that restores
+  a body from inlined `_cache` semantics is import-free unless the caller
+  also kept `_importBodies`.
+* `Status` gained `_resolvedAlts`, `_resolvingAltSrc`,
+  `_normalizeHeadersIn`, and `_resolveImports`. `emptyStatusWith` leaves
+  the last two as errors; `emptyStatus` and `remoteStatus` install them.
+  `ImportSemantics` gained `importEdgeHash`. Callers that construct those
+  records must fill the new fields. Callers that start from `emptyStatus`
+  are unchanged.
+* `Dhall.TypeCheck` exports `typeWithImportsBounded` and
+  `typeWithImportsContext`. `Dhall.Import` exports
+  `typecheckLoadedBounded`, `typecheckParsedInContext`, and
+  `typecheckWithAlreadyCheckedImportsBounded`.
+* Public loads apply the substitution map once to the root expression.
+* `loadRelativeToTypecheckAndNormalizeWithMode` is
+  `loadRelativeToTypecheckAndNormalizeWith` with a `RemoteImportMode`.
+  On success the returned expression is forced to normal form. A type
+  error is returned without normalizing.
+* Unhashed `Code` imports are no longer β-normalized at resolve time.
+  `load`, `resolveWithSettings`, and `dhall resolve` return an import-free,
+  type-checked expression that may still contain `let`s. Hashed `Code`
+  imports remain β-normal.
 * `ParserImplementation` selects the Happy/Alex parser (`HappyParser`, the
   default) or the legacy character-level Megaparsec parser (`MegaparsecParser`).
   `exprFromTextWith` and `exprAndHeaderFromTextWith` take that choice.

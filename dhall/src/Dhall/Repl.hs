@@ -96,6 +96,11 @@ import qualified System.Console.Haskeline.MonadException
 
 type Repl = Repline.HaskelineT (State.StateT Env IO)
 
+-- | Attach a detailed type-error explanation when @--explain@ is set.
+whenExplaining :: Bool -> IO a -> IO a
+whenExplaining True = Dhall.detailed
+whenExplaining False = id
+
 -- | Resource limits from @dhall repl@ command-line flags.
 data ReplLimits = ReplLimits
     { replMaxOutputSize     :: Maybe Int
@@ -135,7 +140,7 @@ replWithLogFlags
     -> Dhall.ParserImplementation
     -> IO ()
 replWithLogFlags characterSet explain limits remoteImportMode logFlags parserImplementation =
-    if explain then Dhall.detailed io else io
+    whenExplaining explain io
   where
     io =
       evalStateT
@@ -230,6 +235,9 @@ loadHere expression = do
                 , Dhall._logFlags = envLogFlags
                 , Dhall._parserImplementation = envParserImplementation
                 }
+    -- Evaluation stays on the inlined tree, so this load does not build a
+    -- shared twin.  Type-checking happens later in 'typeCheck', under the
+    -- allocation limit, including for closed input.
     liftIO (State.evalStateT (Dhall.loadWith expression) status)
 
 
@@ -298,7 +306,7 @@ typeOf src = do
 
   case (replMaxOutputSize (replLimits env), replCSE (replLimits env)) of
     (Just nbytes, Nothing) -> do
-      let wrap = if explain env then Dhall.detailed else id
+      let wrap = whenExplaining (explain env)
 
       when (Dhall._logTypecheck (envLogFlags env)) $
         Util.printLog Util.LogTypecheck "Typechecking REPL input"
@@ -357,7 +365,7 @@ typeCheck expression = do
   when (Dhall._logTypecheck (envLogFlags env)) $
       Util.printLog Util.LogTypecheck "Typechecking REPL input"
 
-  let wrap = if explain env then Dhall.detailed else id
+  let wrap = whenExplaining (explain env)
 
   let check =
           case Dhall.typeWithContext (envContext env) expression of

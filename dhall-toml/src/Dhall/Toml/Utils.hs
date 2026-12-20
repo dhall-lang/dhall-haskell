@@ -13,6 +13,7 @@ import Data.Void    (Void)
 import Dhall.Import (RemoteImportMode, SemanticCacheMode(..))
 import Dhall.Parser (Src)
 
+import qualified Control.Exception                as Exception
 import qualified Control.Monad.Trans.State.Strict as State
 import qualified Data.Text.IO                     as Text.IO
 import qualified Dhall.Core                       as Core
@@ -48,8 +49,8 @@ textToDhall remoteImportMode fileName text = do
                 , Dhall.Import._remoteImportMode = remoteImportMode
                 }
 
-    (resolvedExpression, status') <-
-        State.runStateT (Dhall.Import.loadWith parsedExpression) status
+    ((resolvedExpression, shared), status') <-
+        State.runStateT (Dhall.Import.loadWithShared parsedExpression) status
 
     inferred <-
         State.evalStateT
@@ -58,5 +59,5 @@ textToDhall remoteImportMode fileName text = do
 
     _ <- Core.throws inferred
 
-    return resolvedExpression
+    Exception.evaluate (Dhall.Import.normalizeLoaded status' shared)
 

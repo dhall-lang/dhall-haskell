@@ -493,12 +493,16 @@ resolveSchemaExpr remoteImportMode code = do
       case Dhall.Parser.exprFromText "\n\ESC[1;31mSCHEMA\ESC[0m" code of
         Left  err              -> throwIO err
         Right parsedExpression -> return parsedExpression
-    let status =
-            (Dhall.Import.emptyStatus ".")
-                { Dhall.Import._semanticCacheMode = Dhall.Import.UseSemanticCache
-                , Dhall.Import._remoteImportMode = remoteImportMode
-                }
-    Dhall.Import.loadWithStatus status Dhall.Import.UseSemanticCache parsedExpression
+    (normalized, inferred) <-
+        Dhall.Import.loadRelativeToTypecheckAndNormalizeWithMode
+            "."
+            Dhall.Import.UseSemanticCache
+            remoteImportMode
+            Dhall.Import.defaultLogFlags
+            ""
+            parsedExpression
+    _ <- D.throws inferred
+    return normalized
 
 {-| Check that the Dhall type expression actually has type 'Type'
 >>> :set -XOverloadedStrings

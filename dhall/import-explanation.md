@@ -1,8 +1,14 @@
 # How Dhall loads imports
 
-This describes what `dhall/src/Dhall/Import.hs` does today: how a file that
-mentions other files is turned into a value, what is remembered for the rest
-of the run, what is written to disk, and which commands use which result.
+This describes what the import loader does today. The public entry point is
+`Dhall.Import`. The work is split across `Dhall.Import.Types`,
+`Dhall.Import.Errors`, `Dhall.Import.Cache`, `Dhall.Import.Chain`,
+`Dhall.Import.Subst`, `Dhall.Import.Shared`, `Dhall.Import.Check`,
+`Dhall.Import.Fetch`, `Dhall.Import.Load`, and `Dhall.Import.Resolve`, plus
+the existing `Dhall.Import.Headers`, `Dhall.Import.HTTP`, and
+`Dhall.Import.Manager` modules. Together they turn a file that mentions
+other files into a value, remember results for the rest of the run, write
+caches to disk, and decide which commands use which result.
 
 Import modes are `Code`, `as Text`, `as Bytes`, and `as Location`.
 
@@ -24,8 +30,11 @@ the same import is the same number, so later simplification of that import
 happens once. The code calls this second tree the **twin**. Its import nodes have
 type `ImportRef`.
 
-`loadWithShared` builds both. `loadWith` builds only the inlined expression.
-Nested loads keep whichever choice the outermost load made.
+`loadWithShared` builds both. `loadWith` builds only the inlined expression
+and turns shared evaluation off for that load. Nested URL-header resolution
+uses `loadInlinedKeepingShared`, so an outer shared load still records import
+bodies. Origin-header loading copies `Status` and throws the nested cache
+away.
 
 The ordinary `dhall` command, and the library helper
 `resolveSharedWithSettings`, use `loadWithShared`. Callers that only need the
@@ -40,8 +49,10 @@ expression instead.
 
 ## 2. What one run remembers
 
-All of this lives on `Status` (`Dhall.Import.Types`). The public import API
-hides the fields. The names below are the ones in the source.
+All of this lives on `Status` (`Dhall.Import.Types`). `Dhall.Import` exports
+`Status(..)`, so the fields are public. Callers should start from
+`emptyStatus` and then change the fields they need. The names below are the
+ones in the source.
 
 ### Results of imports
 
@@ -71,7 +82,21 @@ caller asked to keep going after errors. Placeholders are not stored in
 computes its own disk-cache name. A frozen import contributes its integrity
 hash. An ordinary import contributes the hash computed for its own cache
 entry. An import that was never loaded, such as the unused side of `?`,
-contributes a hash of its written form.
+contributes a hash of its written form. The same edge hash is stored on the
+in-memory `_cache` entry as `importEdgeHash`. A later `Status` that reuses
+`_cache` copies that hash back into `_merkleHashCache` when the map has no
+entry, so a parent rebuilt from cached children still names the same
+`dhall-haskell-v2/` file.
+- `_resolvedAlts` records which arm of each `?` resolution kept, keyed by
+the file that contains the alternative and that alternative's source span.
+Type-checking uses this record when it is present. `_resolvingAltSrc` is
+the span of the `?` currently being resolved. Nested file loads and header
+loads clear that span so an inner alternative cannot record under an outer
+file's span.
+`Status` gained both fields. `ImportSemantics` gained `importEdgeHash`.
+`Status` also stores `_normalizeHeadersIn` and `_resolveImports`, installed
+by `emptyStatus`. Callers that construct those records must fill the new
+fields. Callers that start from `emptyStatus` are unchanged.
 - `_merkleContextFingerprint` and `_merkleSubstitutionsFingerprint` remember
 the hashes of the starting context and of the substitution map, so those
 are not re-encoded for every file.
@@ -90,7 +115,14 @@ it.
 type-checking.
 - `_substitutions` is a map of names the Haskell API asked to replace.
 `_resolvedSubstitutions` is that map prepared for use, computed at most
-once per run.
+once per run. Public load entry points apply this map once to the root
+expression. Each imported file applies it again when that file is
+type-checked and when its value is built. The fully inlined tree is not
+substituted a second time: chaining is forward-only, so a second walk
+is not idempotent.
+- `_normalizeHeadersIn` and `_resolveImports` are installed by
+`emptyStatus` and `remoteStatus`. `emptyStatusWith` leaves them as
+errors so chaining and loading can live in separate modules.
 - `_importErrorMode` is `FailFast` or `CollectErrors`. The command-line tool
 collects errors so it can report every missing import. `?` still stops at
 the first failure of one side, so the other side can run.
@@ -147,8 +179,14 @@ Every other form is walked by visiting its parts.
    that placeholder.
 2. If `_cache` has a value, return it. When the shared tree is being built,
 
-   make sure the identity has a number. The body was stored on the first
-    load.
+   make sure the identity has a number. If that number has no body yet,
+    store the cached semantics as the body. This covers a later `Status`
+    that reused `_cache` with empty `_importBodies`, and a file first loaded
+    as URL headers. That restored body is import-free: it is the inlined
+    `_cache` value. Nested sharing is kept only when the caller also kept
+    `_importBodies`. The language server already persists bodies, refs, and
+    merkle hashes, and recorded `?` arms. The cache hit also restores
+    `importEdgeHash` into `_merkleHashCache` when that map has no entry.
 3. Otherwise load from disk caches or from the file, store the value in
 
    `_cache`, and, when the shared tree is being built, store a body for its
@@ -237,9 +275,10 @@ The load of an ordinary code file, in `loadImportWithSemisemanticCache`, is:
    - If the file is only a single import, reuse that child's type. The child
     was loaded in step 2.
    - Otherwise type-check this file from its children's types (section 8).
-   If that cannot be done, type-check the inlined expression. A type error
-   is reported from that inlined expression, so the message points at real
-   code.
+   A compositional type error is grafted so the printed expressions are
+   import-free. When substitutions are present, the error is rebuilt with
+   annotated substitution values so the parse source is kept. If that
+   check cannot run, type-check the inlined expression.
    - Store the type and write the disk entry.
    - Build the value and return it marked type-checked, not yet simplified.
 
@@ -297,19 +336,32 @@ body with the fully simplified value (`replaceImportBody`).
 the imports it mentions.
 
 It first picks the side of each `?` that actually loaded
-(`chooseResolvedArm`). It then asks whether every import in that choice is
-already in `_cache`. If any is missing, it gives up and the caller type-checks
-the inlined expression instead.
+(`chooseResolvedArm`). When resolution recorded the kept arm for that
+file and source span, that record is used. An `ImportAlt` with no surrounding `Note`
+still uses the cache heuristic: the arm whose imports are all in `_cache`.
+Parsed source is noted by both parsers. It then asks whether every import
+in that choice is already in `_cache`. If any is missing, it gives up and
+the caller type-checks the inlined expression instead.
 
 When every child is present, each child's type comes from `_importTypes` when
 it was stored, and otherwise from type-checking that child's finished value.
 The check itself is `typeWithImports`: an import node is given the type and
 the value already known for that import, and the rest of the file is checked
-around those. The inferred type is stored in `_importTypes`.
+around those. If the typer is asked for an import that is not in that map,
+the compositional check gives up and the caller falls back to inlined
+type-checking. The inferred type is stored in `_importTypes`.
 
 `typecheckLoaded` is the same check for the root expression the user wrote.
-If the child-based check cannot run, it type-checks the inlined expression
-with `typeWith`.
+It needs the `Status` from the same load, including `_resolvedAlts`. A later
+`Status` that copies only `_cache` falls back to the cache heuristic for
+`?`. The language server restores `_resolvedAlts` with the other cache
+maps, so a later load of a cached file still follows the arm that loaded. The parsed root is still unsubstituted: the checker applies the
+substitution map itself. The inlined tree from a public load already has
+those substitutions, so the fallback type-checks that tree as it is. A
+compositional type error is returned after every import in the error has
+been replaced by the cached value of that import. When substitutions are
+present, the error is rebuilt with annotated substitution values. If an
+import cannot be grafted, the inlined checker runs instead.
 
 A file whose whole text is one import does not need a fresh check. Its type
 is the child's type (`storeChildImportType`).
@@ -327,9 +379,12 @@ An ordinary code import is stored as type-checked only. A hash-protected code
 import, once its hash is checked, is stored as already simplified. `as Text`,
 `as Bytes`, and `as Location` are already simplified when they are built.
 
-`ensureNormalized` forces a type-checked value to a simplified one with
-`normalizeWith`, including a custom simplifier when one is set, and replaces
-the `_cache` entry.
+`ensureNormalized` forces a type-checked value to a simplified one and
+replaces the `_cache` entry. A custom simplifier still sees the inlined
+semantics. Otherwise a shared body is evaluated with `normalizeLoaded` and
+then α-normalized. A load that did not build a twin falls back to
+`normalizeWith` of the inlined tree. After a successful hash check, the
+shared body is replaced with that normal form.
 
 `normalizeLoaded` simplifies a shared tree. Each body is simplified the first
 time the result uses it. A later use shares that result. An import the result
@@ -350,6 +405,10 @@ into `let` bindings, one scope at a time. It does not β-normalize again.
 Normalization substitutes every `let`, so a second normalization would
 inline those bindings and restore the copies. Evaluation itself is
 unchanged: the pass runs only in the pretty-printer.
+
+`--max-output-size` with `--cse` quotes the full type or normal form. CSE
+rewrites the printed document, so the byte budget still applies after CSE,
+matching the normalize path.
 
 A duplicate is hoisted only when it is large enough and the `let` makes the
 printed term smaller. `--cse-min-size` sets that minimum (default 3), counting
@@ -400,9 +459,10 @@ is skipped there as well. The `dhall` executable still fills the cache.
 If the successful side contains a placeholder from a collected error, nothing
 is written.
 
-A fill simplifies the inlined expression with `normalizeWith`, so a custom
-simplifier is included. The shared tree is not used for this particular
-simplification.
+A fill simplifies the fallback the same way `ensureNormalized` does: the
+shared twin when no custom simplifier is set and bodies were kept,
+otherwise `normalizeWith` of the inlined tree. A load that dropped bodies,
+such as `resolveWithSettings`, still fills the cache from the inlined tree.
 
 ---
 
@@ -436,10 +496,10 @@ is set.
 rule. `dhall type` infers a type and does not need the simplified value.
 - Library `input`, `inputExpr`, `interpretExpr`, and `fromExpr`, through
 `typecheckLoaded` and, when a value is needed, `normalizeLoaded`. The
-library also replaces names from its substitution map in the root
-expression before the walk. Each imported file applies that same map when
-its value is built. A custom simplifier switches the final simplification
-back to the inlined expression.
+public load applies the substitution map to the root expression. Each
+imported file applies that same map when its value is built. A custom
+simplifier switches the final simplification back to the inlined
+expression.
 - `dhall freeze`, when no custom simplifier is set. The import is loaded with
 `loadWithShared`, type-checked, and hashed from its shared body. With a
 custom simplifier, freeze uses `loadWith`, type-checks the inlined
@@ -448,28 +508,27 @@ imports. `--all` includes local ones.
 - Template Haskell `staticDhallExpression`.
 - Schema rewriting (`Dhall.Schemas.rewriteWithSchemas`).
 - `dhall-to-csv`.
-- The Dhall and Hash modes of `dhall-try`. Its Type, JSON, and YAML modes
-stop after type-checking the inlined expression.
-- The language server, when no custom simplifier is set. It also keeps the
-shared body in its cache so a later hash request can simplify that body.
-With a custom simplifier it uses `loadWith` and does not keep a body.
-Ordinary loads do not check integrity hashes.
+- `dhall-to-json` and `dhall-to-yaml`. YAML goes through the JSON loader.
+- `json-to-dhall` and `csv-to-dhall` load a schema with
+`loadRelativeToTypecheckAndNormalizeWithMode` and convert against that
+normal form. A schema type error is reported before the schema is
+normalized.
+- `dhall-to-toml`. `fileToDhall`, `inputToDhall`, and `textToDhall` return
+the normal form.
+- `dhall-to-nix` and `dhall-to-bash`.
+- `dhall-try` Type mode loads with `loadRelativeToAndTypecheck`. Dhall,
+Hash, JSON, and YAML modes use `loadRelativeToTypecheckAndNormalize`.
+- The language server, when no custom simplifier is set. It keeps shared
+bodies, references, merkle hashes, and recorded `?` arms in its cache, and
+restores them onto the next `Status`, so a later hash or normalize request
+can simplify that body. With a custom simplifier it uses `loadWith` and
+does not keep a body. Ordinary loads do not check integrity hashes.
+Diagnostics type-check with the compositional checker when that check can
+run.
 
 `loadRelativeToTypecheckAndNormalize` is the helper that loads the shared
 tree, type-checks, and simplifies, for callers that have no custom
-simplifier.
-
-### Inlined expression, type-checked from children, not simplified here
-
-`loadRelativeToAndTypecheck` loads with `loadWith` and type-checks with
-`typecheckLoaded`. The caller then translates the inlined expression.
-
-- `dhall-to-json` and `dhall-to-yaml`
-- `dhall-to-toml`
-- `dhall-to-nix` and `dhall-to-bash`
-
-Switching these to the shared tree and then throwing the tree away would keep
-both copies for no later use.
+simplifier. A type error is returned without normalizing.
 
 ### Inlined expression for a different reason
 
@@ -484,9 +543,10 @@ value.
 file. It does not load them.
 - `dhall normalize` rejects imports. It type-checks and simplifies the
 expression as it was written.
-- The REPL loads with `loadWith` and simplifies the inlined expression. It
-also remembers earlier bindings in a context the shared evaluator does not
-see, which is why it stays on this path.
+- The REPL loads with `loadWith`. Type-checking happens later under the
+allocation limit. Evaluation still uses `normalizeWithContext`, because
+earlier REPL bindings live in a typing context the shared evaluator does
+not see. The load does not build a shared twin.
 
 ---
 

@@ -388,10 +388,10 @@ resolveWithSettings settings expression = do
 -- | A version of 'resolveWithSettings' that also returns the import 'Status'
 -- together with the resolved expression.
 --
--- Substitutions are applied to the unresolved entry expression first, then
--- again inside import loading (so each import can be type-checked). They are
--- not applied again to the fully inlined tree: that second whole-AST walk
--- rebuilt the substitution map at every binder.
+-- Substitutions are applied once to the root when imports are loaded, and
+-- again inside each imported file so that file can be type-checked. They
+-- are not applied again to the fully inlined tree: chaining is
+-- forward-only, so a second walk is not idempotent.
 resolveAndStatusWithSettings
     :: InputSettings
     -> Expr Src Import
@@ -435,13 +435,8 @@ resolveKeeping settings retainBodies retainSources expression = do
                 , Dhall.Import._keepImportSources = retainSources
                 }
 
-    let expression' =
-            Dhall.Substitution.substitute
-                expression
-                (fmap (fmap absurd) (view substitutions settings))
-
     ((resolved, shared), status') <-
-        State.runStateT (Dhall.Import.loadWithShared expression') status
+        State.runStateT (Dhall.Import.loadWithShared expression) status
 
     pure (resolved, shared, status')
 
