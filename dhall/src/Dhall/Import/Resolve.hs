@@ -90,6 +90,7 @@ import Dhall.Import.Types
     , ResolvedAltArm (..)
     , Status (..)
     , cacheWarning
+    , extendAltPath
     , graph
     , logWhen
     , nextPlaceholder
@@ -256,11 +257,13 @@ substituteRoot = applyStatusSubstitutions
 
 loadWith :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadWith expression = do
-    Status { _sharedEvaluation = saved } <- State.get
+    Status { _sharedEvaluation = saved, _altPath = savedPath } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = False, _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveImports substituted)
-        `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
+        `finally`
+            State.modify'
+                (\s -> s { _sharedEvaluation = saved, _altPath = savedPath })
 
 -- | Resolve imports and return only the inlined expression.
 --
@@ -268,9 +271,11 @@ loadWith expression = do
 --   header loads use it so a shared outer load still records import bodies.
 loadInlinedKeepingShared :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadInlinedKeepingShared expression = do
+    Status { _altPath = savedPath } <- State.get
     State.modify' (\s -> s { _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveImports substituted)
+        `finally` State.modify' (\s -> s { _altPath = savedPath })
 
 -- | 'loadWith' for 'CollectErrors'.
 --
@@ -279,11 +284,13 @@ loadInlinedKeepingShared expression = do
 --   empty.
 loadWithHoles :: Expr Src Import -> StateT Status IO (Expr Src ImportHole)
 loadWithHoles expression = do
-    Status { _sharedEvaluation = saved } <- State.get
+    Status { _sharedEvaluation = saved, _altPath = savedPath } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = False, _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, _, _) -> inlined) (resolveImports substituted)
-        `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
+        `finally`
+            State.modify'
+                (\s -> s { _sharedEvaluation = saved, _altPath = savedPath })
 
 -- | Resolve imports, returning the inlined expression and a twin.
 --
@@ -295,11 +302,13 @@ loadWithHoles expression = do
 loadWithShared
     :: Expr Src Import -> StateT Status IO (Expr Src Void, Expr Src ImportRef)
 loadWithShared expression = do
-    Status { _sharedEvaluation = saved } <- State.get
+    Status { _sharedEvaluation = saved, _altPath = savedPath } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = True, _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, shared, _) -> (unsafeCoerce inlined, shared)) (resolveImports substituted)
-        `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
+        `finally`
+            State.modify'
+                (\s -> s { _sharedEvaluation = saved, _altPath = savedPath })
 
 -- | 'loadWithShared' for 'CollectErrors'.
 --
@@ -310,11 +319,13 @@ loadCollectingShared
     :: Expr Src Import
     -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef)
 loadCollectingShared expression = do
-    Status { _sharedEvaluation = saved } <- State.get
+    Status { _sharedEvaluation = saved, _altPath = savedPath } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = True, _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, shared, _) -> (inlined, shared)) (resolveImports substituted)
-        `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
+        `finally`
+            State.modify'
+                (\s -> s { _sharedEvaluation = saved, _altPath = savedPath })
 
 -- | 'loadWithShared' sets '_sharedEvaluation' and then calls this.  Nested
 --   loads, including the semisemantic walk of each imported file, keep the
@@ -327,7 +338,7 @@ resolveChild
     -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef, Bool)
 resolveChild index expression = do
     Status { _altPath = saved } <- State.get
-    State.modify' (\s -> s { _altPath = index : saved })
+    State.modify' (\s -> s { _altPath = extendAltPath index saved })
     resolveImports expression
         `finally` State.modify' (\s -> s { _altPath = saved })
 
@@ -495,11 +506,12 @@ In any expression `p ? q` the opportunistic caching rule says:
                                     zoom cacheWarning
                                         (writeToSemanticCache _reportWarning hash bytes)
 
-                                    -- A matching fill is the same product a semantic
-                                    -- cache hit would return: the alpha-beta-normal
-                                    -- form stored in the cache, not the delayed
-                                    -- TypecheckedOnly fallback.
-                                    let normalForm = asInlined (Core.renote alphaNormalized)
+                                    -- The cache stores the alpha-beta-normal form.
+                                    -- The inlined result keeps the original binder
+                                    -- names, matching a hashed source load. A later
+                                    -- semantic-cache hit still returns the alpha names
+                                    -- stored on disk.
+                                    let normalForm = asInlined (Core.renote normalized)
                                     return (normalForm, retwin normalForm, False)
                                 else
                                     return (inlined, shared, copied)

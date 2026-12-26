@@ -20,6 +20,7 @@ module Dhall.Import.Cache
     , hashExpressionToCode
     , computeMerkleSemisemanticHash
     , rawImportEdgeHash
+    , unloadedImportEdgeHash
     , SemisemanticKey (..)
     , hashSemisemanticKey
     , fetchFromSemisemanticCache
@@ -49,7 +50,6 @@ import Dhall.Syntax
     ( Chunks (..)
     , Expr (..)
     , Import (..)
-    , ImportHashed (..)
     , ImportMode (..)
     )
 import System.FilePath            ((</>))
@@ -212,14 +212,24 @@ rawImportEdgeHash mode contentHash =
             -- Exhaustive match only. Code edges use the merkle or integrity hash.
             "asCode:"
 
+-- | Path-stable sentinel for an import whose loaded-product hash is missing.
+--
+-- A declared integrity hash is not a substitute: an editor load with
+-- verification off names the source product, which can differ from that
+-- digest after the frozen file changes.
+unloadedImportEdgeHash :: Chained -> Dhall.Crypto.SHA256Digest
+unloadedImportEdgeHash child =
+    Dhall.Crypto.sha256Hash
+        (Encoding.encodeUtf8 (Core.pretty (chainedImport child)))
+
 -- | Edge hash of a child import for building a parent's merkle key.
 --
 -- Prefer the hash of the product that was actually loaded. A source load
 -- stores that hash in '_merkleHashCache'. A frozen import whose integrity
 -- check was skipped stores the source-derived merkle hash. A verified
 -- frozen load, including a semantic-cache hit, stores the declared
--- integrity hash. An import that was never loaded contributes a
--- path-stable sentinel.
+-- integrity hash. If that loaded-product hash is missing, the child
+-- contributes a path-stable sentinel rather than the declared digest.
 edgeHashOf :: Chained -> StateT Status IO Dhall.Crypto.SHA256Digest
 edgeHashOf child = do
     Status { _merkleHashCache } <- State.get
@@ -228,16 +238,7 @@ edgeHashOf child = do
         Just merkleHash ->
             return merkleHash
         Nothing ->
-            case hash (importHashed (chainedImport child)) of
-                Just integrityHash ->
-                    return integrityHash
-                Nothing ->
-                    return
-                        ( Dhall.Crypto.sha256Hash
-                            ( Encoding.encodeUtf8
-                                (Core.pretty (chainedImport child))
-                            )
-                        )
+            return (unloadedImportEdgeHash child)
 
 replaceEmbedsWithEdgeHashes
     :: Chained

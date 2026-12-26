@@ -101,6 +101,14 @@ data ResolvedAltKey
     | ResolvedAltExpr (Expr Src Import)
     deriving (Eq, Ord)
 
+-- | Extend a @?@ path by one child index.
+--
+--   The head is the innermost index.  Resolution records this path while
+--   walking a file, and type-checking reconstructs the same path from the
+--   parsed tree.  A 'Note' is transparent and does not add an index.
+extendAltPath :: Int -> [Int] -> [Int]
+extendAltPath index path = index : path
+
 -- | Whether an imported expression has already been beta-normalized.
 data NormalizationStatus
     = AlreadyNormalized
@@ -424,7 +432,9 @@ data Status = Status
 
     'Status' is an exported record, so a record update of those fields
     still compiles and does not clear the maps. Reuse a loaded 'Status'
-    through the lenses.
+    through the lenses. Changing '_verifySemanticHash',
+    '_remoteImportMode', '_semanticCacheMode', '_startingContext', or
+    '_substitutions' by record update leaves stale products in place.
 
     '_semanticCacheMode' skips hash-protected disk reads when it is
     'IgnoreSemanticCache'. Semisemantic reads and cache writes still occur.

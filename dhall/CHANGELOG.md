@@ -31,8 +31,10 @@
   imports.
 * The language server restores the import cache on collected loads. An
   unnoted `?` is also keyed by its path, so substitutions and repeated
-  alternatives still find the arm that loaded. A quiet fallback looks up
-  header-normalized remote imports.
+  alternatives still find the arm that loaded. If that arm record is
+  missing, compositional checking declines and the loader skips the
+  semisemantic cache. Parent keys use a path-stable sentinel when a
+  loaded-product edge hash is missing, rather than the declared digest.
 * Shared evaluation of a cache hit restores a body even when the caller
   copied `_cache` onto a fresh `Status`. Nested URL-header loads keep the
   outer load's shared-evaluation choice, so a later code import of the same
@@ -43,7 +45,8 @@
   when no custom normalizer is set. The stored normal form keeps the original
   binder names. A load that dropped shared bodies, such as
   `resolveWithSettings`, still fills a matching `?` cache from the inlined
-  tree.
+  tree. Importing a Prelude `missing sha256:… ? ./file` wrapper keeps that
+  filled normal form, so type inference still sees the original binder names.
 * `dhall type --max-output-size` truncates the inferred type on the
   compositional checking path, not only on the inlined fallback.
   `--max-output-size` with `--cse` quotes the full type, because CSE
@@ -69,12 +72,12 @@
   the `Status` from the same load, including `_resolvedAlts`. A cache hit
   that restores a body from inlined `_cache` semantics is import-free
   unless the caller also kept `_importBodies`.
-* `Status` gained `_resolvedAlts`, `_resolvingAltSrc`,
-  `_normalizeHeadersIn`, and `_resolveImports`. `emptyStatusWith` leaves
-  the last two as errors; `emptyStatus` and `remoteStatus` install them.
-  `ImportSemantics` gained `importEdgeHash`. Callers that construct those
-  records must fill the new fields. Callers that start from `emptyStatus`
-  are unchanged.
+* `Status` gained `_resolvedAlts`, `_resolvingAltSrc`, `_resolvingAltExpr`,
+  `_altPath`, `_importChainAliases`, `_normalizeHeadersIn`, and
+  `_resolveImports`. `emptyStatusWith` leaves the last two as errors;
+  `emptyStatus` and `remoteStatus` install them. `ImportSemantics` gained
+  `importEdgeHash`. Callers that construct those records must fill the new
+  fields. Callers that start from `emptyStatus` are unchanged.
 * `Dhall.TypeCheck` exports `typeWithImportsBounded` and
   `typeWithImportsContext`. `Dhall.Import` exports
   `typecheckLoadedBounded`, `typecheckParsedInContext`, and

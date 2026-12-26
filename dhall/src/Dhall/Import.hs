@@ -268,7 +268,7 @@ import Dhall.Import.Types
     , ImportErrorMode (..)
     , ImportHole (..)
     , ImportRef (..)
-    , ImportSemantics (..)
+    , ImportSemantics
     , KnownImportType (..)
     , LogFlags (..)
     , Manager

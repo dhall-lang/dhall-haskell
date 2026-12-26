@@ -325,7 +325,8 @@ parseWithHeader backend =
 --
 --   The next 'Status' reuses '_graph', '_cache', '_importTypes',
 --   '_importRefs', '_importBodies', '_importRefCount',
---   '_merkleHashCache', and '_resolvedAlts' from the previous load.
+--   '_merkleHashCache', '_resolvedAlts', and '_importChainAliases'
+--   from the previous load.
 load
     :: EvaluateSettings
     -> Import.RemoteImportMode

@@ -54,6 +54,7 @@ import Dhall.Import.Types
     , ResolvedAltKey (..)
     , Status (..)
     , cacheWarning
+    , extendAltPath
     , importTypes
     , logWhen
     , prettyChained
@@ -116,64 +117,68 @@ typecheckWithAlreadyCheckedImportsBounded
 typecheckWithAlreadyCheckedImportsBounded budget starting parsed = do
     Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
-    chosen <- chooseResolvedArm parent parsed
-    available <- childrenCached parent chosen
-    if not available
-        then return Nothing
-        else case startingTypingContext starting of
-            Left err ->
-                return (Just (Left err))
-            Right _ -> do
-                substituted <- applyStatusSubstitutions chosen
-                prepared <- importCheckEnvironment parent substituted
-                case prepared of
-                    Nothing ->
-                        return Nothing
-                    Just (types, semantics)
-                        | not (embedsHaveTypes types substituted) ->
-                            return Nothing
-                        | otherwise -> do
-                            let typer = embedTyper types
-                                context = unsafeCoerce starting
-                                recheck annotated =
-                                    case Dhall.TypeCheck.typeWithImports
-                                            typer
-                                            semantics
-                                            context
-                                            annotated of
-                                        Left err ->
-                                            Left err
-                                        Right _ ->
-                                            Right ()
-                            checked <-
-                                case budget of
-                                    Nothing ->
-                                        return
-                                            ( fmap
-                                                (\typ -> (typ, False))
-                                                ( Dhall.TypeCheck.typeWithImports
+    maybeChosen <- chooseResolvedArm parent parsed
+    case maybeChosen of
+        Nothing ->
+            return Nothing
+        Just chosen -> do
+            available <- childrenCached parent chosen
+            if not available
+                then return Nothing
+                else case startingTypingContext starting of
+                    Left err ->
+                        return (Just (Left err))
+                    Right _ -> do
+                        substituted <- applyStatusSubstitutions chosen
+                        prepared <- importCheckEnvironment parent substituted
+                        case prepared of
+                            Nothing ->
+                                return Nothing
+                            Just (types, semantics)
+                                | not (embedsHaveTypes types substituted) ->
+                                    return Nothing
+                                | otherwise -> do
+                                    let typer = embedTyper types
+                                        context = unsafeCoerce starting
+                                        recheck annotated =
+                                            case Dhall.TypeCheck.typeWithImports
                                                     typer
                                                     semantics
                                                     context
-                                                    substituted
-                                                )
-                                            )
-                                    Just nbytes ->
-                                        return
-                                            ( Dhall.TypeCheck.typeWithImportsBounded
-                                                nbytes
-                                                typer
-                                                semantics
-                                                context
-                                                substituted
-                                            )
-                            case checked of
-                                Left err -> do
-                                    annotatedErr <-
-                                        annotatedTypeError chosen recheck err
-                                    fmap Left <$> graftTypeError parent annotatedErr
-                                Right quoted ->
-                                    return (importFreeTypeBounded quoted)
+                                                    annotated of
+                                                Left err ->
+                                                    Left err
+                                                Right _ ->
+                                                    Right ()
+                                    checked <-
+                                        case budget of
+                                            Nothing ->
+                                                return
+                                                    ( fmap
+                                                        (\typ -> (typ, False))
+                                                        ( Dhall.TypeCheck.typeWithImports
+                                                            typer
+                                                            semantics
+                                                            context
+                                                            substituted
+                                                        )
+                                                    )
+                                            Just nbytes ->
+                                                return
+                                                    ( Dhall.TypeCheck.typeWithImportsBounded
+                                                        nbytes
+                                                        typer
+                                                        semantics
+                                                        context
+                                                        substituted
+                                                    )
+                                    case checked of
+                                        Left err -> do
+                                            annotatedErr <-
+                                                annotatedTypeError chosen recheck err
+                                            fmap Left <$> graftTypeError parent annotatedErr
+                                        Right quoted ->
+                                            return (importFreeTypeBounded quoted)
 
 -- | Type-check a parsed fragment in an existing typing context, leaving
 --   each child import as an 'Embed'.  Returns 'Nothing' when a child has
@@ -188,40 +193,44 @@ typecheckParsedInContext
 typecheckParsedInContext ctx parsed = do
     Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
-    chosen <- chooseResolvedArm parent parsed
-    available <- childrenCached parent chosen
-    if not available
-        then return Nothing
-        else do
-            substituted <- applyStatusSubstitutions chosen
-            prepared <- importCheckEnvironment parent substituted
-            case prepared of
-                Nothing ->
-                    return Nothing
-                Just (types, semantics)
-                    | not (embedsHaveTypes types substituted) ->
-                        return Nothing
-                    | otherwise ->
-                        case Dhall.TypeCheck.typeWithImportsContext
-                                (embedTyper types)
-                                semantics
-                                ctx
-                                substituted of
-                            Left err -> do
-                                annotatedErr <-
-                                    annotatedTypeError
-                                        chosen
-                                        ( fmap
-                                            (const ())
-                                            . Dhall.TypeCheck.typeWithImportsContext
-                                                (embedTyper types)
-                                                semantics
-                                                ctx
-                                        )
-                                        err
-                                fmap Left <$> graftTypeError parent annotatedErr
-                            Right typ ->
-                                return (importFreeType typ)
+    maybeChosen <- chooseResolvedArm parent parsed
+    case maybeChosen of
+        Nothing ->
+            return Nothing
+        Just chosen -> do
+            available <- childrenCached parent chosen
+            if not available
+                then return Nothing
+                else do
+                    substituted <- applyStatusSubstitutions chosen
+                    prepared <- importCheckEnvironment parent substituted
+                    case prepared of
+                        Nothing ->
+                            return Nothing
+                        Just (types, semantics)
+                            | not (embedsHaveTypes types substituted) ->
+                                return Nothing
+                            | otherwise ->
+                                case Dhall.TypeCheck.typeWithImportsContext
+                                        (embedTyper types)
+                                        semantics
+                                        ctx
+                                        substituted of
+                                    Left err -> do
+                                        annotatedErr <-
+                                            annotatedTypeError
+                                                chosen
+                                                ( fmap
+                                                    (const ())
+                                                    . Dhall.TypeCheck.typeWithImportsContext
+                                                        (embedTyper types)
+                                                        semantics
+                                                        ctx
+                                                )
+                                                err
+                                        fmap Left <$> graftTypeError parent annotatedErr
+                                    Right typ ->
+                                        return (importFreeType typ)
 
 -- | 'typecheckWithAlreadyCheckedImports' for the root expression, falling
 --   back to 'Dhall.TypeCheck.typeWith' of the inlined tree.
@@ -342,47 +351,51 @@ embedTyper types imp =
 --   contains the alternative and that alternative's path from the root of
 --   the file, then its source span, then its syntax.  Path is preferred so
 --   two alternatives that share a dummy source span still keep distinct
---   arms.  Otherwise the arm that loaded is chosen without chaining
---   imports: chaining an unused remote can reject the load or evaluate its
---   headers.  Checking the other arm would require imports that were never
---   fetched, and the caller would then type-check the inlined file instead.
-chooseResolvedArm :: Chained -> Expr Src Import -> StateT Status IO (Expr Src Import)
+--   arms.  If no record exists, the choice is unknown: this returns
+--   'Nothing' instead of guessing from cache membership.  The caller then
+--   type-checks the inlined file, and the loader skips the semisemantic
+--   cache rather than keying unused syntax.
+chooseResolvedArm
+    :: Chained -> Expr Src Import -> StateT Status IO (Maybe (Expr Src Import))
 chooseResolvedArm parent = chooseResolvedArmAt parent []
 
 chooseResolvedArmAt
-    :: Chained -> [Int] -> Expr Src Import -> StateT Status IO (Expr Src Import)
+    :: Chained
+    -> [Int]
+    -> Expr Src Import
+    -> StateT Status IO (Maybe (Expr Src Import))
 chooseResolvedArmAt parent path (Note src expr) = do
     recorded <- lookupResolvedAlt parent path (Just src) Nothing
     case (Core.shallowDenote expr, recorded) of
         (ImportAlt left _, Just KeptLeftArm) ->
-            Note src <$> chooseResolvedArmAt parent (0 : path) left
+            fmap (Note src) <$> chooseResolvedArmAt parent (extendAltPath 0 path) left
         (ImportAlt _ right, Just KeptRightArm) ->
-            Note src <$> chooseResolvedArmAt parent (1 : path) right
+            fmap (Note src) <$> chooseResolvedArmAt parent (extendAltPath 1 path) right
         _ ->
-            Note src <$> chooseResolvedArmAt parent path expr
+            fmap (Note src) <$> chooseResolvedArmAt parent path expr
 chooseResolvedArmAt parent path alt@(ImportAlt left right) = do
     recorded <- lookupResolvedAlt parent path Nothing (Just alt)
     case recorded of
         Just KeptLeftArm ->
-            chooseResolvedArmAt parent (0 : path) left
+            chooseResolvedArmAt parent (extendAltPath 0 path) left
         Just KeptRightArm ->
-            chooseResolvedArmAt parent (1 : path) right
-        Nothing -> do
-            chosenLeft <- chooseResolvedArmAt parent (0 : path) left
-            ready <- childrenCached parent chosenLeft
-            if ready
-                then return chosenLeft
-                else chooseResolvedArmAt parent (1 : path) right
+            chooseResolvedArmAt parent (extendAltPath 1 path) right
+        Nothing ->
+            return Nothing
 chooseResolvedArmAt parent path expr =
-    State.evalStateT (Syntax.subExpressions chooseChild expr) (0 :: Int)
+    (`State.evalStateT` (0 :: Int)) $
+        Maybe.runMaybeT $
+            Syntax.subExpressions
+                (\child -> Maybe.MaybeT (chooseChild child))
+                expr
   where
     chooseChild
         :: Expr Src Import
-        -> StateT Int (StateT Status IO) (Expr Src Import)
+        -> StateT Int (StateT Status IO) (Maybe (Expr Src Import))
     chooseChild child = do
         index <- State.get
         State.put (index + 1)
-        State.lift (chooseResolvedArmAt parent (index : path) child)
+        State.lift (chooseResolvedArmAt parent (extendAltPath index path) child)
 
 lookupResolvedAlt
     :: Chained
@@ -505,15 +518,34 @@ finishTypecheckedImport parsedImport resolvedExpr twinExpr = do
     Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
     -- Graft the arm resolution kept. Walking the original parsed tree would
-    -- chain unused alternatives and could load their headers.
-    chosen <- chooseResolvedArm parent parsedImport
+    -- chain unused alternatives and could load their headers. If the kept
+    -- arm is unknown, keep the already inlined tree.
+    --
+    -- A matching @missing sha256:… ? fallback@ fill replaces the inlined
+    -- tree with the normalized fallback. Grafting the parsed fallback would
+    -- restore the delayed child and lose that normal form, so an imported
+    -- Prelude wrapper would type-check from the child's annotation instead
+    -- of the filled lambda.
+    maybeChosen <- chooseResolvedArm parent parsedImport
+
+    substitutedResolved <-
+        applyStatusSubstitutions (holeFree resolvedExpr)
+    let resolvedSemantics = Core.denote substitutedResolved
 
     semantics <-
-        sharedImportValue
-            parent
-            chosen
-            (holeFree resolvedExpr)
-            twinExpr
+        case maybeChosen of
+            Just chosen -> do
+                grafted <-
+                    sharedImportValue
+                        parent
+                        chosen
+                        (holeFree resolvedExpr)
+                        twinExpr
+                if grafted == resolvedSemantics
+                    then return grafted
+                    else return resolvedSemantics
+            Nothing ->
+                return resolvedSemantics
 
     return
         ( LoadOk ImportSemantics

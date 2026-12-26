@@ -62,7 +62,7 @@ getTests = return
         , testCase "Reused Status refreshes values after substitutions change" reusedStatusSubstitutionChangeTest
         , testCase "Unnoted root alternative survives substitutions" unnotedSubstitutedAlternativeTest
         , testCase "Identical unnoted alternatives keep distinct arms" identicalUnnotedAlternativesTest
-        , testCase "Quiet fallback finds a remote import with headers" quietHeaderRemoteFallbackTest
+        , testCase "Missing arm records decline compositional checking" missingArmRecordDeclinesCheckTest
         , testCase "Lens substitution change clears leftover import sources" reusedStatusClearsImportSourcesTest
         , testCase "Unverified semantic-cache hit and miss keep the parent type" unverifiedHitAndMissParentTypeTest
         , testCase "Reused Status with verification off follows a hashed child source change" reusedStatusUnverifiedHashedChildTest
@@ -71,6 +71,7 @@ getTests = return
         , testCase "Shared dummy source spans keep distinct ? arms" sharedDummySrcAlternativesTest
         , testCase "Unused remote under let, list, and merge is not chained" unusedAlternativeUnderLetListMergeTest
         , testCase "Unnoted unused remote under let, list, and merge is not chained" unnotedUnusedAlternativeUnderLetListMergeTest
+        , testCase "Missing loaded-product edge does not reuse a declared hash" missingEdgeHashDoesNotReuseDeclaredHashTest
         ])
 
 withTempCache :: (FilePath -> IO a) -> IO a
@@ -452,10 +453,11 @@ unverifiedFrozenChildParentTypeTest = withTempCache $ \_cacheDir ->
                 )
 
         let editorStatus =
-                (Import.emptyStatus dir)
-                    { Import._verifySemanticHash = False
-                    , Import._semanticCacheMode = Import.IgnoreSemanticCache
-                    }
+                Lens.Micro.set Import.verifySemanticHash False
+                    $ Lens.Micro.set
+                        Import.semanticCacheMode
+                        Import.IgnoreSemanticCache
+                    $ Import.emptyStatus dir
 
         first <- State.evalStateT (Import.loadWith parentParsed) editorStatus
         typFirst <- inferredType first
@@ -627,8 +629,10 @@ tag1NoRewriteWhenUpgradeGivesUpTest = withTempCache $ \cacheDir ->
         let staleTime = read "2000-01-01 00:00:00 UTC"
         traverse_ (\file -> Directory.setModificationTime file staleTime) files
 
-        -- Keep the memoized fingerprint so the tag-1 entry still hits, but
-        -- type recovery sees an empty context and cannot infer a type.
+        -- White-box: keep the memoized fingerprint so the tag-1 entry still
+        -- hits, but type recovery sees an empty context and cannot infer a
+        -- type. A lens update of the starting context would recompute the
+        -- fingerprint and miss this entry.
         let status2 =
                 status1
                     { Import._startingContext = Context.empty
@@ -767,9 +771,10 @@ unusedAlternativeRejectRemoteTest = withTempCache $ \_cacheDir ->
         parsed <-
             Core.throws (Parser.exprFromText "(test)" "./parent.dhall\n")
         let status =
-                (Import.emptyStatus dir)
-                    { Import._remoteImportMode = Import.RejectRemoteImports
-                    }
+                Lens.Micro.set
+                    Import.remoteImportMode
+                    Import.RejectRemoteImports
+                    (Import.emptyStatus dir)
         loaded <-
             State.evalStateT (Import.loadWith parsed) status
         expected <- Dhall.inputExpr "1"
@@ -792,9 +797,10 @@ unnotedUnusedAlternativeTest = withTempCache $ \_cacheDir ->
                 )
         let unnoted = Core.shallowDenote parsed
             status =
-                (Import.emptyStatus dir)
-                    { Import._remoteImportMode = Import.RejectRemoteImports
-                    }
+                Lens.Micro.set
+                    Import.remoteImportMode
+                    Import.RejectRemoteImports
+                    (Import.emptyStatus dir)
         loaded <-
             State.evalStateT (Import.loadWith unnoted) status
         expected <- Dhall.inputExpr "1"
@@ -944,11 +950,11 @@ identicalUnnotedAlternativesTest = withTempCache $ \_cacheDir ->
         expected <- Dhall.inputExpr "{ x = 1, y = 1 }"
         assertNormalizedEqual "identical unnoted alternatives value" expected loaded
 
--- | After the arm record is dropped, the quiet fallback must still find a
---   remote import stored under its header-normalized identity.
-quietHeaderRemoteFallbackTest :: IO ()
-quietHeaderRemoteFallbackTest = withTempCache $ \_cacheDir ->
-    Temp.withSystemTempDirectory "dhall-quiet-headers" $ \dir -> do
+-- | After the arm record is dropped, compositional checking must decline
+--   instead of guessing the kept arm from cache membership.
+missingArmRecordDeclinesCheckTest :: IO ()
+missingArmRecordDeclinesCheckTest = withTempCache $ \_cacheDir ->
+    Temp.withSystemTempDirectory "dhall-missing-alt-record" $ \dir -> do
         Text.IO.writeFile
             (dir </> "headers.dhall")
             "[{ mapKey = \"X\", mapValue = \"Y\" }]\n"
@@ -970,12 +976,14 @@ quietHeaderRemoteFallbackTest = withTempCache $ \_cacheDir ->
                 (Import.typecheckWithAlreadyCheckedImports Context.empty parsed)
                 statusNoAlts
         case checked of
-            Just (Right typ) ->
-                assertEqual "quiet header fallback type" Core.Natural typ
+            Nothing ->
+                return ()
             other ->
                 assertFailure
-                    ("quiet fallback must find the header-normalized remote: " <> show other)
-        assertNormalizedEqual "quiet header fallback value" (Core.NaturalLit 1) loaded
+                    ( "missing arm records must decline compositional checking, got "
+                        <> show other
+                    )
+        assertNormalizedEqual "header remote load value" (Core.NaturalLit 1) loaded
 
 -- | Changing substitutions through the lens must drop leftover source text.
 reusedStatusClearsImportSourcesTest :: IO ()
@@ -1023,15 +1031,14 @@ unverifiedHitAndMissParentTypeTest = withTempCache $ \_cacheDir ->
                     ("{ n = ./child.dhall " <> hashText <> " }\n")
                 )
         let editorMiss =
-                (Import.emptyStatus dir)
-                    { Import._verifySemanticHash = False
-                    , Import._semanticCacheMode = Import.IgnoreSemanticCache
-                    }
+                Lens.Micro.set Import.verifySemanticHash False
+                    $ Lens.Micro.set
+                        Import.semanticCacheMode
+                        Import.IgnoreSemanticCache
+                    $ Import.emptyStatus dir
             editorHit =
-                (Import.emptyStatus dir)
-                    { Import._verifySemanticHash = False
-                    , Import._semanticCacheMode = Import.UseSemanticCache
-                    }
+                Lens.Micro.set Import.verifySemanticHash False
+                    $ Import.emptyStatus dir
         missed <- State.evalStateT (Import.loadWith parentParsed) editorMiss
         typMiss <- inferredType missed
         expectedNatural <- Dhall.inputExpr "{ n : Natural }"
@@ -1085,11 +1092,9 @@ reusedStatusUnverifiedHashedChildTest = withTempCache $ \_cacheDir ->
                     ("{ n = ./child.dhall " <> hashText <> " }\n")
                 )
         let status0 =
-                Lens.Micro.set Import.verifySemanticHash False
-                    ( (Import.emptyStatus dir)
-                        { Import._semanticCacheMode = Import.IgnoreSemanticCache
-                        }
-                    )
+                Lens.Micro.set Import.semanticCacheMode Import.IgnoreSemanticCache
+                    $ Lens.Micro.set Import.verifySemanticHash False
+                    $ Import.emptyStatus dir
         (first, status1) <-
             State.runStateT (Import.loadWith parentParsed) status0
         typFirst <- inferredType first
@@ -1210,9 +1215,10 @@ sharedDummySrcAlternativesTest = withTempCache $ \_cacheDir ->
                     assertFailure "parsed alternative should carry a source span"
                         >> return leftParsed
         let status =
-                (Import.emptyStatus dir)
-                    { Import._remoteImportMode = Import.RejectRemoteImports
-                    }
+                Lens.Micro.set
+                    Import.remoteImportMode
+                    Import.RejectRemoteImports
+                    (Import.emptyStatus dir)
         (loaded, status') <-
             State.runStateT (Import.loadWith expr) status
         checked <-
@@ -1234,9 +1240,10 @@ unusedAlternativeUnderLetListMergeTest = withTempCache $ \_cacheDir ->
     Temp.withSystemTempDirectory "dhall-alt-let-list-merge" $ \dir -> do
         Text.IO.writeFile (dir </> "local.dhall") "1\n"
         let status =
-                (Import.emptyStatus dir)
-                    { Import._remoteImportMode = Import.RejectRemoteImports
-                    }
+                Lens.Micro.set
+                    Import.remoteImportMode
+                    Import.RejectRemoteImports
+                    (Import.emptyStatus dir)
             loadAndCheck label text expectedText = do
                 parsed <-
                     Core.throws (Parser.exprFromText "(test)" text)
@@ -1287,7 +1294,7 @@ unnotedUnusedAlternativeUnderLetListMergeTest = withTempCache $ \_cacheDir ->
             loadAndCheck label text expectedText = do
                 parsed <-
                     Core.throws (Parser.exprFromText "(test)" text)
-                let unnoted = Core.renote (Core.denote parsed)
+                let unnoted = stripNotes parsed
                 (loaded, status') <-
                     State.runStateT (Import.loadWith unnoted) status
                 checked <-
@@ -1324,3 +1331,58 @@ unnotedUnusedAlternativeUnderLetListMergeTest = withTempCache $ \_cacheDir ->
             "merge"
             "merge { Left = ./local.dhall ? https://example.com/unused.dhall, Right = 2 } (< Left | Right >.Left)\n"
             "1"
+
+stripNotes :: Core.Expr Src Core.Import -> Core.Expr Src Core.Import
+stripNotes (Core.Note _ inner) =
+    stripNotes inner
+stripNotes expr =
+    Lens.Micro.over Core.subExpressions stripNotes expr
+
+-- | A reused cache that lost loaded-product edges must not key a parent by
+--   the child's declared digest.
+missingEdgeHashDoesNotReuseDeclaredHashTest :: IO ()
+missingEdgeHashDoesNotReuseDeclaredHashTest = withTempCache $ \cacheDir ->
+    Temp.withSystemTempDirectory "dhall-missing-edge" $ \dir -> do
+        Text.IO.writeFile (dir </> "child.dhall") "1\n"
+        childNF <- Dhall.inputExpr "1"
+        let hashText =
+                Import.hashExpressionToCode
+                    ( Core.alphaNormalize
+                        (Core.normalize (Core.denote childNF) :: Core.Expr Void Void)
+                    )
+        Text.IO.writeFile
+            (dir </> "parent.dhall")
+            ("{ n = ./child.dhall " <> hashText <> " }\n")
+        parentParsed <-
+            Core.throws (Parser.exprFromText "(test)" "./parent.dhall\n")
+        (_, status1) <-
+            State.runStateT
+                (Import.loadWith parentParsed)
+                (Import.emptyStatus dir)
+        filesAfterFirst <- listCacheFiles cacheDir
+        assertBool
+            "first verified parent load should write a cache entry"
+            (length filesAfterFirst >= 2)
+
+        let strippedCache =
+                fmap
+                    (\sem -> sem { Import.importEdgeHash = Nothing })
+                    ( Map.fromList
+                        [ (chained, sem)
+                        | (chained, sem) <- Map.toList (Import._cache status1)
+                        , let Import.Chained imp = chained
+                        , "child.dhall"
+                            `Text.isInfixOf` Import.prettyImport imp
+                        ]
+                    )
+            status2 =
+                status1
+                    { Import._cache = strippedCache
+                    , Import._merkleHashCache = Map.empty
+                    , Import._importTypes = Map.empty
+                    }
+        _ <- State.evalStateT (Import.loadWith parentParsed) status2
+        filesAfterReuse <- listCacheFiles cacheDir
+        assertBool
+            "missing edge hashes must not reuse the declared-hash parent key"
+            (length filesAfterReuse > length filesAfterFirst)
