@@ -179,9 +179,16 @@ exprHasHole expr =
 
 -- If the URL contains headers typecheck them and replace them with their normal
 -- forms.
+--
+-- If an import inside the headers failed, they are returned unchanged.  The
+-- error is already recorded, and 'resolveImports' sees the hole count grow.
 normalizeHeadersIn :: URL -> StateT Status IO URL
 normalizeHeadersIn url@URL { headers = Just headersExpression } = do
-    Status { _stack, _resolvingAltSrc = savedAltSrc } <- State.get
+    Status
+        { _stack
+        , _resolvingAltSrc = savedAltSrc
+        , _embeddedHoleCount = holesBefore
+        } <- State.get
     -- Keep the outer load's shared-evaluation flag.  `loadWith` would turn it
     -- off, cache the header file with no body, and a later code import of
     -- that same file would then fail in `normalizeLoaded`.
@@ -191,9 +198,13 @@ normalizeHeadersIn url@URL { headers = Just headersExpression } = do
     loadedExpr <-
         loadInlinedKeepingShared headersExpression
             `finally` State.modify' (\s -> s { _resolvingAltSrc = savedAltSrc })
-    let handler (e :: SomeException) = throwMissingImport (Imported _stack e)
-    normalized <- liftIO $ handle handler (normalizeHeaders loadedExpr)
-    return url { headers = Just (fmap absurd normalized) }
+    Status { _embeddedHoleCount = holesAfter } <- State.get
+    if holesAfter /= holesBefore
+        then return url
+        else do
+            let handler (e :: SomeException) = throwMissingImport (Imported _stack e)
+            normalized <- liftIO $ handle handler (normalizeHeaders loadedExpr)
+            return url { headers = Just (fmap absurd normalized) }
 
 normalizeHeadersIn url = return url
 
@@ -310,6 +321,8 @@ resolveImports expr₀ = case expr₀ of
 
     child <- chainImport parent import₀
 
+    Status { _embeddedHoleCount = holesAfter } <- State.get
+
     let local (Chained (Import (ImportHashed _ (Remote  {})) _)) = False
         local (Chained (Import (ImportHashed _ (Local   {})) _)) = True
         local (Chained (Import (ImportHashed _ (Env     {})) _)) = True
@@ -332,7 +345,12 @@ resolveImports expr₀ = case expr₀ of
     let stackWithChild = NonEmpty.cons child _stack
 
     zoom stack (State.put stackWithChild)
-    loaded <- loadImport child
+    loaded <-
+        if holesAfter /= _embeddedHoleCount
+            -- An import inside the headers of this URL failed.  Its error is
+            -- already recorded, so the URL is not fetched and becomes a hole.
+            then fmap LoadHole nextPlaceholder
+            else loadImport child
     zoom stack (State.put _stack)
     case loaded of
         LoadHole hole -> do

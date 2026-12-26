@@ -1502,6 +1502,34 @@ collectImportErrorTests =
                 Tasty.HUnit.assertEqual "number of failures" 2 (length errs)
                 assertPathMentioned "missing-a.dhall" paths
                 assertPathMentioned "missing-b.dhall" paths
+        , Tasty.HUnit.testCase "CollectErrors returns missing imports in headers" $
+            Temp.withSystemTempDirectory "dhall-collect-headers" $ \dir -> do
+                -- The first import leaves a hole for headers.dhall, which the
+                -- second one uses again.
+                Text.IO.writeFile
+                    (dir </> "headers.dhall")
+                    "toMap { Authorization = ./missing-a.dhall }\n"
+                Text.IO.writeFile
+                    (dir </> "parent.dhall")
+                    ( Text.unlines
+                        [ "[ ./headers.dhall"
+                        , ", https://example.com/a.dhall using ./headers.dhall"
+                        , ", https://example.com/b.dhall using (toMap { X = ./missing-b.dhall })"
+                        , ", https://example.com/c.dhall using ./missing-c.dhall"
+                        , "]"
+                        ]
+                    )
+                expr <- parseParent dir
+                (_resolved, errs) <-
+                    Import.loadCollecting dir Import.IgnoreSemanticCache expr
+                let paths =
+                        concatMap
+                            (concatMap missingFilePaths . Import.collectedErrors)
+                            errs
+                Tasty.HUnit.assertEqual "number of failures" 3 (length errs)
+                assertPathMentioned "missing-a.dhall" paths
+                assertPathMentioned "missing-b.dhall" paths
+                assertPathMentioned "missing-c.dhall" paths
         ]
 
 withTwoMissingImports :: (FilePath -> IO a) -> IO a
