@@ -106,7 +106,8 @@
   without downloading the original source.
 * The `dhall` executable now reports every failed import and exits
   unsuccessfully, without printing a result. Each report includes the
-  source span of that import in the parent file. `load` and `loadWith` still
+  source span of that import in the parent file. An import inside the
+  headers of a URL import is reported too. `load` and `loadWith` still
   stop at the first error unless the caller sets `CollectErrors` on
   `Status`.
 * An imported file is type-checked with each child import bound to the
