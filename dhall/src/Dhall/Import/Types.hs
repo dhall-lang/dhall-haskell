@@ -88,6 +88,19 @@ data ResolvedAltArm
     | KeptRightArm
     deriving (Eq, Show)
 
+-- | Identity of a @?@ whose kept arm was recorded.
+--
+--   Parsed source wraps @?@ in a 'Src' note.  An API-built tree may omit
+--   that note, so the alternative is also keyed by its path from the root
+--   of the file.  The path stays the same when root substitutions rewrite
+--   the alternative's syntax, and it distinguishes two copies of the same
+--   unnoted @?@.  The syntax itself remains a fallback key.
+data ResolvedAltKey
+    = ResolvedAltSrc Src
+    | ResolvedAltPath [Int]
+    | ResolvedAltExpr (Expr Src Import)
+    deriving (Eq, Ord)
+
 -- | Whether an imported expression has already been beta-normalized.
 data NormalizationStatus
     = AlreadyNormalized
@@ -108,14 +121,21 @@ data ImportSemantics = ImportSemantics
     , importEdgeHash :: Maybe SHA256Digest
     -- ^ Hash this import contributes to a parent's disk-cache key, when one
     --   was computed.  A memory-cache hit restores this into
-    --   '_merkleHashCache'.  Frozen imports use their integrity hash instead.
+    --   '_merkleHashCache'.  A verified frozen import stores its integrity
+    --   hash.  An unverified source load stores the source-derived merkle
+    --   hash.
     }
 
 -- | `parent` imports (i.e. depends on) `child`
 data Depends = Depends { parent :: Chained, child :: Chained }
 
 {-| This enables or disables the semantic cache for imports protected by
-    integrity checks
+    integrity checks.
+
+    'IgnoreSemanticCache' skips reads of hash-protected products in @dhall/@.
+    Semisemantic reads and writes for ordinary Code imports still occur, as
+    do writes of newly verified semantic-cache entries. It is not a fully
+    cache-free mode.
 -}
 data SemanticCacheMode = IgnoreSemanticCache | UseSemanticCache deriving (Eq)
 
@@ -218,9 +238,18 @@ data Status = Status
     -- ^ Per-run map from import to the hash used as that import's contribution
     --   to a parent's disk-cache key. Code imports without an integrity hash
     --   store the hash of their own syntax; @as Text@ / @as Bytes@ /
-    --   @as Location@ store a hash of their contents. Frozen imports use
-    --   their integrity hash. Caching these avoids encoding a child's full
-    --   normal form just to name the parent cache entry.
+    --   @as Location@ store a mode-qualified hash of their contents. A
+    --   source load of a frozen import stores the source-derived merkle
+    --   hash when hash verification is off. A verified frozen load,
+    --   including a semantic-cache hit, stores the declared integrity
+    --   hash. Caching these avoids encoding a child's full normal form
+    --   just to name the parent cache entry.
+
+    , _importChainAliases :: Map Chained Chained
+    -- ^ Header-normalized identity of a remote import, keyed by the
+    --   identity before headers were normalized.  A quiet @?@ fallback
+    --   looks up this map so it can test cache membership without
+    --   evaluating headers.
 
     , _merkleContextFingerprint :: Maybe SHA256Digest
     -- ^ Cached hash of '_startingContext' for merkle keys. 'Nothing' until
@@ -350,15 +379,56 @@ data Status = Status
     --   semantic hash differs.  The language server leaves this 'False'
     --   during ordinary loads and checks a hash only when asked.
 
-    , _resolvedAlts :: Map (Chained, Src) ResolvedAltArm
+    , _resolvedAlts :: Map (Chained, ResolvedAltKey) ResolvedAltArm
     -- ^ Arm of @?@ that resolution kept, keyed by the file that contains the
-    --   alternative and that alternative's source span.  Type-checking uses
-    --   this record when it is present.
+    --   alternative and that alternative's path, source span, or syntax.
+    --   Type-checking looks up the path first.
 
     , _resolvingAltSrc :: Maybe Src
     -- ^ Span of the @?@ currently being resolved, if that alternative was
     --   wrapped in a 'Note'.  Nested alternatives save and restore this.
+
+    , _resolvingAltExpr :: Maybe (Expr Src Import)
+    -- ^ Syntax of the @?@ currently being resolved.  Nested alternatives
+    --   save and restore this so an unnoted alternative can still record
+    --   the arm that loaded.
+
+    , _altPath :: [Int]
+    -- ^ Path of the expression currently being resolved, as child indices
+    --   from the current node toward the root of the file.  The head is the
+    --   innermost index.  A 'Note' is transparent.  Nested file loads and
+    --   header loads reset this to @[]@.
     }
+
+{- Reusing 'Status' fields across loads
+
+    '_cache', '_importTypes', '_importRefs', '_importBodies',
+    '_merkleHashCache', '_resolvedAlts', and '_importChainAliases' may be
+    reused when the same files are loaded again with the same
+    '_startingContext', '_substitutions', '_remoteImportMode',
+    '_verifySemanticHash', and '_semanticCacheMode'.
+
+    Changing '_startingContext' through the lens clears '_importTypes'.
+    Changing '_substitutions' through the lens also clears '_cache' and
+    the other loaded-import maps, because cached values already have
+    substitutions applied. Disk keys include the matching fingerprints.
+
+    '_verifySemanticHash', '_remoteImportMode', and '_semanticCacheMode'
+    change which product is loaded. Setting any of those lenses to a
+    different value clears the loaded import maps.
+
+    When '_verifySemanticHash' is 'False', a hashed import is a source
+    product. Reusing '_cache' after that file changes returns the old
+    source. Drop the hashed entry, and every parent that depends on it,
+    when the file changes.
+
+    'Status' is an exported record, so a record update of those fields
+    still compiles and does not clear the maps. Reuse a loaded 'Status'
+    through the lenses.
+
+    '_semanticCacheMode' skips hash-protected disk reads when it is
+    'IgnoreSemanticCache'. Semisemantic reads and cache writes still occur.
+-}
 
 -- | Allocate the next hole index for a failed import.
 --
@@ -434,6 +504,8 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
 
     _merkleHashCache = Map.empty
 
+    _importChainAliases = Map.empty
+
     _merkleContextFingerprint = Nothing
 
     _merkleSubstitutionsFingerprint = Nothing
@@ -494,6 +566,10 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
 
     _resolvingAltSrc = Nothing
 
+    _resolvingAltExpr = Nothing
+
+    _altPath = []
+
 -- | Lens from a `Status` to its `_stack` field
 stack :: Lens' Status (NonEmpty Chained)
 stack = lens _stack (\s x -> s { _stack = x })
@@ -522,6 +598,11 @@ importBodies = lens _importBodies (\s x -> s { _importBodies = x })
 merkleHashCache :: Lens' Status (Map Chained SHA256Digest)
 merkleHashCache = lens _merkleHashCache (\s x -> s { _merkleHashCache = x })
 
+-- | Lens from a `Status` to its `_importChainAliases` field
+importChainAliases :: Lens' Status (Map Chained Chained)
+importChainAliases =
+    lens _importChainAliases (\s x -> s { _importChainAliases = x })
+
 -- | Lens from a `Status` to its `_remote` field
 remote :: Lens' Status (URL -> StateT Status IO Text)
 remote = lens _remote (\s x -> s { _remote = x })
@@ -536,10 +617,14 @@ substitutions =
     lens
         _substitutions
         (\s x ->
-            s { _substitutions = x
-              , _resolvedSubstitutions = Nothing
-              , _merkleSubstitutionsFingerprint = Nothing
-              }
+            if x == _substitutions s
+                then s
+                else
+                    (forgetLoadedProducts s)
+                        { _substitutions = x
+                        , _resolvedSubstitutions = Nothing
+                        , _merkleSubstitutionsFingerprint = Nothing
+                        }
         )
 
 -- | Lens from a `Status` to its cached resolved substitution map
@@ -557,7 +642,16 @@ startingContext :: Lens' Status (Context (Expr Src Void))
 startingContext =
     lens
         _startingContext
-        (\s x -> s { _startingContext = x, _merkleContextFingerprint = Nothing })
+        (\s x ->
+            if Dhall.Context.toList x == Dhall.Context.toList (_startingContext s)
+                then s
+                else
+                    s
+                        { _startingContext = x
+                        , _merkleContextFingerprint = Nothing
+                        , _importTypes = Map.empty
+                        }
+        )
 
 -- | Lens from a `Status` to its `_cacheWarning` field
 cacheWarning :: Lens' Status CacheWarning
@@ -595,11 +689,56 @@ importHoles = lens _importHoles (\s x -> s { _importHoles = x })
 
 -- | Lens from a `Status` to its `_verifySemanticHash` field
 verifySemanticHash :: Lens' Status Bool
-verifySemanticHash = lens _verifySemanticHash (\s x -> s { _verifySemanticHash = x })
+verifySemanticHash =
+    lens
+        _verifySemanticHash
+        (\s x ->
+            if x == _verifySemanticHash s
+                then s
+                else (forgetLoadedProducts s) { _verifySemanticHash = x }
+        )
+
+-- | Lens from a `Status` to its `_semanticCacheMode` field
+semanticCacheMode :: Lens' Status SemanticCacheMode
+semanticCacheMode =
+    lens
+        _semanticCacheMode
+        (\s x ->
+            if x == _semanticCacheMode s
+                then s
+                else (forgetLoadedProducts s) { _semanticCacheMode = x }
+        )
 
 -- | Lens from a `Status` to its `_remoteImportMode` field
 remoteImportMode :: Lens' Status RemoteImportMode
-remoteImportMode = lens _remoteImportMode (\s x -> s { _remoteImportMode = x })
+remoteImportMode =
+    lens
+        _remoteImportMode
+        (\s x ->
+            if x == _remoteImportMode s
+                then s
+                else (forgetLoadedProducts s) { _remoteImportMode = x }
+        )
+
+-- | Drop in-memory products that depend on substitutions or load policy.
+forgetLoadedProducts :: Status -> Status
+forgetLoadedProducts s =
+    s
+        { _graph = []
+        , _cache = Map.empty
+        , _importTypes = Map.empty
+        , _importRefs = Map.empty
+        , _importBodies = Map.empty
+        , _importRefCount = 0
+        , _merkleHashCache = Map.empty
+        , _importChainAliases = Map.empty
+        , _resolvedAlts = Map.empty
+        , _importHoles = Map.empty
+        , _importSources = Map.empty
+        , _collectedImportErrors = []
+        , _placeholderCount = 0
+        , _embeddedHoleCount = 0
+        }
 
 -- | Lens from a `Status` to its `_importSources` field
 importSources :: Lens' Status (Map Chained ResolvedImportSource)

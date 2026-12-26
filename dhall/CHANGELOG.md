@@ -1,5 +1,38 @@
 1.42.4
 
+* Semisemantic cache keys now include import mode, the `?` arm that loaded,
+  the ordered starting context, and substitution insertion order. Parent
+  keys use the product that actually loaded, including an editor load that
+  skips hash verification. Unused alternatives are not chained while the
+  key is built. Remaining imports, type-checking, grafting, and cache
+  lookups identify children from resolution aliases rather than chaining
+  them again. Entries live in `dhall-haskell-v3/`.
+* When hash verification is off, a hashed import is a source product. The
+  language server drops that import, and every parent that depends on it,
+  when the file changes. Changing semantic-cache mode through the lens
+  drops the loaded products that mode selected. `loadWithStatus` uses that
+  lens, so a reused `Status` cannot keep products from the previous mode.
+* Raw `as Text`, `as Bytes`, and `as Location` imports record their types,
+  so a wrapper around one of those imports can store the inferred type.
+* A `?` arm is looked up by path first, so two alternatives that share a
+  dummy source span still keep distinct arms.
+* Cache I/O failures are misses or skipped writes. The first cache-directory
+  failure reports a warning. A tag-1 hit that cannot recover a type is left
+  unchanged.
+* `dhall freeze --cache` keeps `as Location` results: `missing as Location`
+  is not used as the cached alternative.
+* `--no-cache` still skips only the semantic cache. The ordinary-code disk
+  cache remains in use.
+* A verified frozen import contributes the same parent-cache edge on a
+  source load and on a later semantic-cache hit. Reusing a `Status` after
+  the starting context, substitutions, or load policy change drops the
+  in-memory types or products those settings affect. An unnoted `?` records
+  the arm that loaded, and a missing arm record no longer chains unused
+  imports.
+* The language server restores the import cache on collected loads. An
+  unnoted `?` is also keyed by its path, so substitutions and repeated
+  alternatives still find the arm that loaded. A quiet fallback looks up
+  header-normalized remote imports.
 * Shared evaluation of a cache hit restores a body even when the caller
   copied `_cache` onto a fresh `Status`. Nested URL-header loads keep the
   outer load's shared-evaluation choice, so a later code import of the same
@@ -32,10 +65,10 @@
   modes normalize.
 * Type-checking a `?` expression follows the arm that resolution kept.
   `_resolvedAlts` is keyed by the file that contains the alternative and
-  that alternative's source span. `typecheckLoaded` needs the `Status`
-  from the same load, including `_resolvedAlts`. A cache hit that restores
-  a body from inlined `_cache` semantics is import-free unless the caller
-  also kept `_importBodies`.
+  that alternative's path, source span, or syntax. `typecheckLoaded` needs
+  the `Status` from the same load, including `_resolvedAlts`. A cache hit
+  that restores a body from inlined `_cache` semantics is import-free
+  unless the caller also kept `_importBodies`.
 * `Status` gained `_resolvedAlts`, `_resolvingAltSrc`,
   `_normalizeHeadersIn`, and `_resolveImports`. `emptyStatusWith` leaves
   the last two as errors; `emptyStatus` and `remoteStatus` install them.

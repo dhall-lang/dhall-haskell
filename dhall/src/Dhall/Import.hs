@@ -118,6 +118,7 @@ module Dhall.Import (
     , ImportRef (..)
     , ImportHole (..)
     , ResolvedAltArm (..)
+    , ResolvedAltKey (..)
     , SemanticCacheMode(..)
     , RemoteImportMode(..)
     , remoteImportMode
@@ -189,6 +190,7 @@ module Dhall.Import (
     , ResolvedImportSource(..)
     , importErrorMode
     , verifySemanticHash
+    , semanticCacheMode
     , collectedImportErrors
     , importSources
     , plainShowImportError
@@ -210,6 +212,7 @@ import Dhall.Import.Cache
     )
 import Dhall.Import.Chain
     ( chainImport
+    , chainImportQuietly
     , chainedChangeMode
     , chainedFromLocalHere
     , localToPath
@@ -273,6 +276,7 @@ import Dhall.Import.Types
     , PrettyHttpException (..)
     , RemoteImportMode (..)
     , ResolvedAltArm (..)
+    , ResolvedAltKey (..)
     , ResolvedImportSource (..)
     , SemanticCacheMode (..)
     , Status (..)
@@ -303,6 +307,7 @@ import Dhall.Import.Types
     , startingContext
     , substitutions
     , verifySemanticHash
+    , semanticCacheMode
     )
 import Dhall.Parser
     ( ParserImplementation (..)
@@ -321,6 +326,7 @@ import Dhall.Syntax
     )
 import Dhall.TypeCheck            (TypeError)
 import Dhall.Util                 (LogPhase (..))
+import Lens.Micro                 (set)
 
 import qualified Control.Exception                as Exception
 import qualified Control.Monad.State.Strict       as State
@@ -339,14 +345,15 @@ loadCollecting
     -> SemanticCacheMode
     -> Expr Src Import
     -> IO (Expr Src ImportHole, [CollectedImportError])
-loadCollecting rootDirectory semanticCacheMode expression = do
+loadCollecting rootDirectory cacheMode expression = do
     (expr, status) <-
         State.runStateT
             (loadWithHoles expression)
-            (emptyStatus rootDirectory)
-                { _semanticCacheMode = semanticCacheMode
-                , _importErrorMode = CollectErrors
-                }
+            ( set semanticCacheMode cacheMode
+                (emptyStatus rootDirectory)
+                    { _importErrorMode = CollectErrors
+                    }
+            )
     return (expr, reverse (_collectedImportErrors status))
 
 -- | Install the loader hooks that 'emptyStatusWith' leaves as errors.
@@ -463,7 +470,7 @@ loadRelativeToAndTypecheck parentDirectory mode expression = do
     (resolved, status') <-
         State.runStateT
             (loadWith expression)
-            status { _semanticCacheMode = mode }
+            (set semanticCacheMode mode status)
     inferred <-
         State.evalStateT (typecheckLoaded expression resolved) status'
     pure (resolved, inferred)
@@ -521,11 +528,11 @@ loadRelativeToTypecheckAndNormalizeWithMode
     -> IO (Expr Src Void, Either (TypeError Src Void) (Expr Src Void))
 loadRelativeToTypecheckAndNormalizeWithMode parentDirectory mode remoteMode flags source expression = do
     let status =
-            (makeEmptyStatus defaultNewManager defaultOriginHeaders parentDirectory)
-                { _logFlags = flags
-                , _semanticCacheMode = mode
-                , _remoteImportMode = remoteMode
-                }
+            set remoteImportMode remoteMode
+                $ set semanticCacheMode mode
+                $ (makeEmptyStatus defaultNewManager defaultOriginHeaders parentDirectory)
+                    { _logFlags = flags
+                    }
     ((resolved, shared), status') <-
         State.runStateT (loadWithShared expression) status
     when (_logTypecheck flags) $
@@ -549,10 +556,10 @@ loadWithStatus
     -> SemanticCacheMode
     -> Expr Src Import
     -> IO (Expr Src Void)
-loadWithStatus status semanticCacheMode expression =
+loadWithStatus status cacheMode expression =
     State.evalStateT
         (loadWith expression)
-        status { _semanticCacheMode = semanticCacheMode }
+        (set semanticCacheMode cacheMode status)
 
 -- | When an expression is only a code import, return that import.
 singleCodeImport :: Expr Src Import -> Maybe Import
@@ -561,10 +568,13 @@ singleCodeImport (Embed import_) = Just import_
 singleCodeImport _ = Nothing
 
 -- | Look up cached semantics for an import resolved from the status root.
+--
+--   The identity comes from resolution aliases, so this lookup does not
+--   chain the import or evaluate headers again.
 lookupCachedImportSemantics :: Status -> Import -> IO (Maybe ImportSemantics)
 lookupCachedImportSemantics status@Status { _stack, _cache } import_ = do
     let parent = NonEmpty.head _stack
-    (chained, _) <- State.runStateT (chainImport parent import_) status
+    (chained, _) <- State.runStateT (chainImportQuietly parent import_) status
     pure (Dhall.Map.lookup chained _cache)
 
 -- | Assert than an expression is import-free

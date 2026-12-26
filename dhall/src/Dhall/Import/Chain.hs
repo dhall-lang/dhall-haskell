@@ -12,9 +12,11 @@ module Dhall.Import.Chain
     , chainedFromLocalHere
     , chainedChangeMode
     , chainImport
+    , chainImportQuietly
     , rejectRemoteImport
     ) where
 
+import Control.Monad              (when)
 import Control.Monad.IO.Class     (MonadIO (..))
 import Control.Monad.Trans.State.Strict (StateT)
 import Dhall.Import.Errors
@@ -42,6 +44,7 @@ import System.FilePath            ((</>))
 import qualified Control.Monad.State.Strict       as State
 import qualified Data.Text                        as Text
 import qualified Dhall.Core                       as Core
+import qualified Dhall.Map
 import qualified System.Directory                 as Directory
 
 class Semigroup path => Canonicalize path where
@@ -145,16 +148,46 @@ chainedChangeMode mode (Chained (Import importHashed _)) =
 --   the header expression itself.
 chainImport :: Chained -> Import -> StateT Status IO Chained
 chainImport (Chained parent) child@(Import importHashed@(ImportHashed _ (Remote url)) _) = do
+    let unresolved = Chained (canonicalize (parent <> child))
     rejectRemoteImport (canonicalize (parent <> child))
     Status { _normalizeHeadersIn } <- State.get
     url' <- _normalizeHeadersIn url
     let child' = child { importHashed = importHashed { importType = Remote url' } }
-    return (Chained (canonicalize (parent <> child')))
+        resolved = Chained (canonicalize (parent <> child'))
+    when (resolved /= unresolved) $
+        State.modify'
+            ( \s ->
+                s
+                    { _importChainAliases =
+                        Dhall.Map.insert
+                            unresolved
+                            resolved
+                            (_importChainAliases s)
+                    }
+            )
+    return resolved
 
 chainImport (Chained parent) child = do
     let chained = canonicalize (parent <> child)
     rejectRemoteImport chained
     return (Chained chained)
+
+-- | Identity of a child import without evaluating headers or rejecting remotes.
+--
+--   Resolution already chained loaded imports and recorded header aliases.
+--   Cache-key construction, type-checking, grafting, and cache lookups use
+--   this so they do not repeat those effects.
+chainImportQuietly :: Chained -> Import -> StateT Status IO Chained
+chainImportQuietly parent child = do
+    Status { _importChainAliases } <- State.get
+    let unresolved = Chained (canonicalize (chainedImport parent <> child))
+    return
+        ( case Dhall.Map.lookup unresolved _importChainAliases of
+            Just resolved ->
+                resolved
+            Nothing ->
+                unresolved
+        )
 
 -- | Fail a URL import that would fetch when 'RejectRemoteImports' is set.
 --

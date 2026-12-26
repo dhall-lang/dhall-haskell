@@ -21,6 +21,7 @@ import Dhall.Import.Cache
     ( SemisemanticPayload (..)
     , attachEdgeHash
     , computeMerkleSemisemanticHash
+    , rawImportEdgeHash
     , decodeCachedType
     , encodeExpression
     , fetchFromSemanticCache
@@ -30,7 +31,8 @@ import Dhall.Import.Cache
     )
 import Dhall.Import.Chain         (localToPathWith)
 import Dhall.Import.Check
-    ( finishTypecheckedImport
+    ( chooseResolvedArm
+    , finishTypecheckedImport
     , recomputeWellTypedHit
     , storeChildImportType
     , typecheckWithAlreadyCheckedImports
@@ -187,6 +189,12 @@ loadImportWithSemanticCache
                         Left  err -> throwMissingImport (Imported _stack err)
                         Right e   -> return e
 
+                    -- The product is the cached normal form.  A later parent
+                    -- key uses that integrity hash.  When verification is
+                    -- off, a miss loads source instead, and that source
+                    -- product keeps its own merkle edge.
+                    rememberIntegrityEdge import_ semanticHash
+
                     return
                         ( LoadOk ImportSemantics
                             { importSemantics
@@ -236,6 +244,10 @@ loadImportWithSemanticCache
             if actualHash == expectedHash
                 then do
                     zoom cacheWarning (writeToSemanticCache _reportWarning semanticHash bytes)
+                    -- A verified source load must name the same product as a
+                    -- later semantic-cache hit, so the parent disk key stays
+                    -- stable across those two paths.
+                    rememberIntegrityEdge import_ semanticHash
 
                 else do
                     Status{ _stack } <- State.get
@@ -267,9 +279,9 @@ loadImportWithSemanticCache
 -- 'TypecheckedOnly'. A tag-1 hit infers the type from the children and
 -- rewrites the entry as tag 3 when that type is available.
 --
--- Those entries live under @dhall-haskell-v2/@, not the older
--- @dhall-haskell/@ directory, because the keys and stored values are not
--- compatible with the previous cache format.
+-- Those entries live under @dhall-haskell-v3/@, not the older
+-- @dhall-haskell/@ or @dhall-haskell-v2/@ directories, because the keys
+-- and stored values are not compatible with the previous cache formats.
 loadImportWithSemisemanticCache
   :: Chained -> StateT Status IO LoadResult
 loadImportWithSemisemanticCache
@@ -294,13 +306,33 @@ loadImportWithSemisemanticCache
 
     Status { _collectedImportErrors = errorsBefore, _embeddedHoleCount = holesBefore } <-
         State.get
-    Status { _resolveImports, _resolvingAltSrc = savedAltSrc } <- State.get
-    -- Nested files do not own the outer `?` span.  An unnoted alternative
-    -- inside this file must not record under that span.
-    State.modify' (\s -> s { _resolvingAltSrc = Nothing })
+    Status
+        { _resolveImports
+        , _resolvingAltSrc = savedAltSrc
+        , _resolvingAltExpr = savedAltExpr
+        , _altPath = savedAltPath
+        } <- State.get
+    -- Nested files do not own the outer `?`.  An alternative inside this
+    -- file must not record under that outer span or syntax.
+    State.modify'
+        ( \s ->
+            s
+                { _resolvingAltSrc = Nothing
+                , _resolvingAltExpr = Nothing
+                , _altPath = []
+                }
+        )
     (resolvedExpr, twinExpr, _) <-
         _resolveImports parsedImport
-            `finally` State.modify' (\s -> s { _resolvingAltSrc = savedAltSrc })
+            `finally`
+                State.modify'
+                    ( \s ->
+                        s
+                            { _resolvingAltSrc = savedAltSrc
+                            , _resolvingAltExpr = savedAltExpr
+                            , _altPath = savedAltPath
+                            }
+                    )
     Status
         { _importErrorMode
         , _insideImportAlt
@@ -323,10 +355,12 @@ loadImportWithSemisemanticCache
         else do
             Status {..} <- State.get
 
-            -- Cache key: this file's syntax, hashes of its imports, and hashes of the
-            -- starting context and substitutions. See
-            -- https://github.com/dhall-lang/dhall-haskell/issues/1098
-            semisemanticHash <- computeMerkleSemisemanticHash import_ parsedImport
+            -- Cache key: the syntax resolution kept, hashes of the products
+            -- that loaded, and ordered fingerprints of the starting context
+            -- and substitutions. Unused `?` arms are dropped first so key
+            -- construction does not chain or fetch them.
+            chosenImport <- chooseResolvedArm import_ parsedImport
+            semisemanticHash <- computeMerkleSemisemanticHash import_ chosenImport
 
             zoom merkleHashCache
                 (State.modify' (Dhall.Map.insert import_ semisemanticHash))
@@ -338,12 +372,6 @@ loadImportWithSemisemanticCache
             importSemantics0 <- case mCached of
                 Just (SemisemanticCachedType bytesStrict) -> do
                     case decodeCachedType bytesStrict of
-                        Nothing ->
-                            recomputeWellTypedHit
-                                semisemanticHash
-                                parsedImport
-                                resolvedExpr
-                                twinExpr
                         Just typ -> do
                             logWhen _logImport LogImport ("Semisemantic cache hit (typecheck skipped): " <> prettyChained import_)
                             Status { _stack = stackHere } <- State.get
@@ -351,6 +379,13 @@ loadImportWithSemisemanticCache
                                 (State.modify'
                                     (Dhall.Map.insert (NonEmpty.head stackHere) typ))
                             finishTypecheckedImport parsedImport resolvedExpr twinExpr
+                        Nothing ->
+                            recomputeWellTypedHit
+                                semisemanticHash
+                                parsedImport
+                                resolvedExpr
+                                twinExpr
+                                mCached
 
                 Just SemisemanticWellTyped -> do
                     -- A tag-1 hit stored no type.  `recomputeWellTypedHit`
@@ -361,6 +396,7 @@ loadImportWithSemisemanticCache
                         parsedImport
                         resolvedExpr
                         twinExpr
+                        mCached
 
                 -- Missing, corrupt, or unrecognized payload: miss path.
                 _ -> do
@@ -411,9 +447,14 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
     -- importSemantics is alpha-beta-normal by construction!
     let importSemantics = TextLit (Chunks [] text)
 
-    let edgeHash = Dhall.Crypto.sha256Hash (Encoding.encodeUtf8 text)
+    let edgeHash =
+            rawImportEdgeHash
+                RawText
+                (Dhall.Crypto.sha256Hash (Encoding.encodeUtf8 text))
 
     zoom merkleHashCache (State.modify' (Dhall.Map.insert import_ edgeHash))
+
+    rememberImportType import_ (Core.renote Text)
 
     return
         ( LoadOk ImportSemantics
@@ -428,9 +469,11 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
     -- importSemantics is alpha-beta-normal by construction!
     let importSemantics = BytesLit bytes
 
-    let edgeHash = Dhall.Crypto.sha256Hash bytes
+    let edgeHash = rawImportEdgeHash RawBytes (Dhall.Crypto.sha256Hash bytes)
 
     zoom merkleHashCache (State.modify' (Dhall.Map.insert import_ edgeHash))
+
+    rememberImportType import_ (Core.renote Bytes)
 
     return
         ( LoadOk ImportSemantics
@@ -463,9 +506,14 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
                 App (Field locationType $ Core.makeFieldSelection "Environment")
                   (TextLit (Chunks [] (Core.pretty env)))
 
-    let edgeHash = Dhall.Crypto.sha256Hash (encodeExpression importSemantics)
+    let edgeHash =
+            rawImportEdgeHash
+                Location
+                (Dhall.Crypto.sha256Hash (encodeExpression importSemantics))
 
     zoom merkleHashCache (State.modify' (Dhall.Map.insert import_ edgeHash))
+
+    rememberImportType import_ (Core.renote locationType)
 
     return
         ( LoadOk ImportSemantics
@@ -474,3 +522,16 @@ loadImportWithSemisemanticCache import_@(Chained (Import (ImportHashed _ importT
             , importEdgeHash = Nothing
             }
         )
+
+-- | Record the known type of a raw import so a parent can reuse it.
+rememberImportType
+    :: Chained -> Expr Src Void -> StateT Status IO ()
+rememberImportType import_ typ =
+    zoom importTypes (State.modify' (Dhall.Map.insert import_ typ))
+
+-- | Record the integrity hash as this frozen import's parent-key edge.
+rememberIntegrityEdge
+    :: Chained -> Dhall.Crypto.SHA256Digest -> StateT Status IO ()
+rememberIntegrityEdge import_ semanticHash =
+    zoom merkleHashCache
+        (State.modify' (Dhall.Map.insert import_ semanticHash))

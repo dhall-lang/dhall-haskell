@@ -19,9 +19,13 @@ module Dhall.Import.Cache
     , hashExpression
     , hashExpressionToCode
     , computeMerkleSemisemanticHash
+    , rawImportEdgeHash
+    , SemisemanticKey (..)
+    , hashSemisemanticKey
     , fetchFromSemisemanticCache
     , writeToSemisemanticCache
     , decodeCachedType
+    , semisemanticCacheDirectory
     ) where
 
 import Control.Applicative        (Alternative (..))
@@ -31,7 +35,7 @@ import Control.Monad.IO.Class     (MonadIO (..))
 import Control.Monad.State.Strict (MonadState, StateT)
 import Data.Text                  (Text)
 import Data.Void                  (Void, absurd)
-import Dhall.Import.Chain         (chainImport)
+import Dhall.Import.Chain         (chainImportQuietly)
 import Dhall.Import.Types
     ( CacheWarning (..)
     , Chained (..)
@@ -42,9 +46,11 @@ import Dhall.Import.Types
     )
 import Dhall.Parser               (Src)
 import Dhall.Syntax
-    ( Expr (..)
+    ( Chunks (..)
+    , Expr (..)
     , Import (..)
     , ImportHashed (..)
+    , ImportMode (..)
     )
 import System.FilePath            ((</>))
 import System.IO                  (stderr)
@@ -55,6 +61,7 @@ import qualified Control.Monad.State.Strict                  as State
 import qualified Control.Monad.Trans.Maybe                   as Maybe
 import qualified Data.ByteString
 import qualified Data.ByteString.Lazy
+import qualified Data.Sequence                               as Seq
 import qualified Data.Text                                   as Text
 import qualified Data.Text.Encoding                          as Encoding
 import qualified Data.Text.IO
@@ -121,8 +128,7 @@ fetchFromSemanticCache
     -> m (Maybe Data.ByteString.ByteString)
 fetchFromSemanticCache report expectedHash = Maybe.runMaybeT $ do
     cacheFile <- getCacheFile report "dhall" expectedHash
-    True <- liftIO (Directory.doesFileExist cacheFile)
-    liftIO (Data.ByteString.readFile cacheFile)
+    Maybe.MaybeT (liftIO (readCacheFile cacheFile))
 
 -- | Ensure that the given expression is present in the semantic cache. The
 --   given expression should be alpha-beta-normal.
@@ -144,7 +150,7 @@ writeToSemanticCache
 writeToSemanticCache report hash bytes = do
     _ <- Maybe.runMaybeT $ do
         cacheFile <- getCacheFile report "dhall" hash
-        liftIO (AtomicWrite.Binary.atomicWriteFile cacheFile bytes)
+        Maybe.MaybeT (liftIO (writeCacheFile cacheFile bytes))
     return ()
 
 data SemisemanticPayload
@@ -182,28 +188,49 @@ decodeSemisemanticPayload bytes =
 -- without integrity checks.
 --
 -- The older semisemantic cache used @dhall-haskell/@ and stored a full normal
--- form keyed by a hash of the fully resolved expression. This folder uses a
--- different key and a different payload, so the files must not be mixed. The
--- @-v2@ suffix is only a directory name to keep the two layouts apart.
+-- form keyed by a hash of the fully resolved expression. @dhall-haskell-v2/@
+-- used a key that dropped import modes, unused @?@ arms, ordered context, and
+-- substitution order. This folder uses a different key, so the files must not
+-- be mixed. The @-v3@ suffix is only a directory name to keep the layouts apart.
 semisemanticCacheDirectory :: FilePath
-semisemanticCacheDirectory = "dhall-haskell-v2"
+semisemanticCacheDirectory = "dhall-haskell-v3"
+
+-- | Mode tag mixed into a raw import's edge hash.
+--
+-- @as Text@ and @as Bytes@ of the same bytes must not share an edge: a parent
+-- that embeds the result would otherwise keep a stale type after a mode-only
+-- edit.  Code edges use the child's merkle or integrity hash.
+rawImportEdgeHash :: ImportMode -> Dhall.Crypto.SHA256Digest -> Dhall.Crypto.SHA256Digest
+rawImportEdgeHash mode contentHash =
+    Dhall.Crypto.sha256Hash (modePrefix <> Dhall.Crypto.unSHA256Digest contentHash)
+  where
+    modePrefix = case mode of
+        RawText  -> "asText:"
+        RawBytes -> "asBytes:"
+        Location -> "asLocation:"
+        Code     ->
+            -- Exhaustive match only. Code edges use the merkle or integrity hash.
+            "asCode:"
 
 -- | Edge hash of a child import for building a parent's merkle key.
 --
--- Prefer the integrity hash when the import is frozen. Otherwise use a
--- previously computed merkle hash, or a path-stable sentinel if the child was
--- not loaded (e.g. the unused side of an @ImportAlt@).
+-- Prefer the hash of the product that was actually loaded. A source load
+-- stores that hash in '_merkleHashCache'. A frozen import whose integrity
+-- check was skipped stores the source-derived merkle hash. A verified
+-- frozen load, including a semantic-cache hit, stores the declared
+-- integrity hash. An import that was never loaded contributes a
+-- path-stable sentinel.
 edgeHashOf :: Chained -> StateT Status IO Dhall.Crypto.SHA256Digest
-edgeHashOf child =
-    case hash (importHashed (chainedImport child)) of
-        Just integrityHash ->
-            return integrityHash
-        Nothing -> do
-            Status { _merkleHashCache } <- State.get
+edgeHashOf child = do
+    Status { _merkleHashCache } <- State.get
 
-            case Dhall.Map.lookup child _merkleHashCache of
-                Just merkleHash ->
-                    return merkleHash
+    case Dhall.Map.lookup child _merkleHashCache of
+        Just merkleHash ->
+            return merkleHash
+        Nothing ->
+            case hash (importHashed (chainedImport child)) of
+                Just integrityHash ->
+                    return integrityHash
                 Nothing ->
                     return
                         ( Dhall.Crypto.sha256Hash
@@ -219,56 +246,98 @@ replaceEmbedsWithEdgeHashes
 replaceEmbedsWithEdgeHashes parent =
     Syntax.subExpressionsWith
         (\childImport -> do
-            child <- chainImport parent childImport
+            child <- chainImportQuietly parent childImport
             edgeHash <- edgeHashOf child
             return (BytesLit (Dhall.Crypto.unSHA256Digest edgeHash))
         )
         (replaceEmbedsWithEdgeHashes parent)
 
+-- | Ordered binding encoded for a cache-key fingerprint.
+--
+-- A Dhall record would drop repeated context names and would sort keys, so
+-- the fingerprint is a list of @{ name, value }@ records in the order the
+-- type-checker and substitution walker observe.
+orderedBindingList :: [(Text, Expr Void Void)] -> Expr Void Void
+orderedBindingList pairs =
+    ListLit Nothing (Seq.fromList (map bindingRecord pairs))
+  where
+    bindingRecord (name, value) =
+        RecordLit
+            ( Dhall.Map.fromList
+                [ ("name", Core.makeRecordField (TextLit (Chunks [] name)))
+                , ("value", Core.makeRecordField value)
+                ]
+            )
+
 fingerprintStartingContext
     :: Dhall.Context.Context (Expr Src Void) -> Dhall.Crypto.SHA256Digest
 fingerprintStartingContext context =
     hashExpression
-        ( RecordLit
-            ( Dhall.Map.fromList
-                [ (name, Core.makeRecordField (Core.denote value))
-                | (name, value) <- Dhall.Context.toList context
-                ]
-            )
+        ( orderedBindingList
+            [ (name, Core.denote value)
+            | (name, value) <- Dhall.Context.toList context
+            ]
         )
 
 fingerprintSubstitutions
     :: Dhall.Substitution.Substitutions Src Void -> Dhall.Crypto.SHA256Digest
 fingerprintSubstitutions substitutionMap =
     hashExpression
-        ( RecordLit
-            ( fmap Core.makeRecordField
-                (fmap Core.denote substitutionMap)
-            )
+        ( orderedBindingList
+            [ (name, Core.denote value)
+            | (name, value) <- Dhall.Map.toList substitutionMap
+            ]
+        )
+
+-- | Structured input to a semisemantic cache key.
+--
+-- Built from the syntax resolution actually kept, the loaded child edges,
+-- and the current typing environment. Unused @?@ arms are not part of this
+-- value.
+data SemisemanticKey = SemisemanticKey
+    { semisemanticSkeleton :: Expr Void Void
+    -- ^ Denoted selected syntax with each remaining import replaced by its
+    --   edge hash.
+    , semisemanticContextHash :: Dhall.Crypto.SHA256Digest
+    -- ^ Fingerprint of the ordered starting context.
+    , semisemanticSubstitutionsHash :: Dhall.Crypto.SHA256Digest
+    -- ^ Fingerprint of substitutions in insertion order.
+    }
+
+-- | Hash a structured semisemantic key.
+hashSemisemanticKey :: SemisemanticKey -> Dhall.Crypto.SHA256Digest
+hashSemisemanticKey SemisemanticKey {..} =
+    Dhall.Crypto.sha256Hash
+        ( Dhall.Crypto.unSHA256Digest (hashExpression semisemanticSkeleton)
+       <> Dhall.Crypto.unSHA256Digest semisemanticContextHash
+       <> Dhall.Crypto.unSHA256Digest semisemanticSubstitutionsHash
         )
 
 -- | Hash used as the on-disk cache key for a Code import with no integrity
--- check: this file's denoted syntax, with each import replaced by that
--- import's hash, plus hashes of the starting context and substitutions.
+-- check.
+--
+-- @chosenImport@ must already be the syntax resolution kept: unused @?@
+-- arms removed. Each remaining import is replaced by the edge of the
+-- product that loaded. Child identities come from resolution aliases, so
+-- key construction does not chain imports or evaluate headers.
 computeMerkleSemisemanticHash
     :: Chained
     -> Expr Src Import
     -> StateT Status IO Dhall.Crypto.SHA256Digest
-computeMerkleSemisemanticHash parent parsedImport = do
-    let denotedParsed = Core.denote parsedImport
+computeMerkleSemisemanticHash parent chosenImport = do
+    let denotedChosen = Core.denote chosenImport
 
-    skeleton <- replaceEmbedsWithEdgeHashes parent denotedParsed
-
-    let skeletonHash = hashExpression skeleton
+    skeleton <- replaceEmbedsWithEdgeHashes parent denotedChosen
 
     (contextHash, substitutionsHash) <- memoizedMerkleFingerprints
 
     return
-        ( Dhall.Crypto.sha256Hash
-            ( Dhall.Crypto.unSHA256Digest skeletonHash
-           <> Dhall.Crypto.unSHA256Digest contextHash
-           <> Dhall.Crypto.unSHA256Digest substitutionsHash
-            )
+        ( hashSemisemanticKey
+            SemisemanticKey
+                { semisemanticSkeleton = skeleton
+                , semisemanticContextHash = contextHash
+                , semisemanticSubstitutionsHash = substitutionsHash
+                }
         )
 
 memoizedMerkleFingerprints
@@ -300,8 +369,7 @@ fetchFromSemisemanticCache
     -> m (Maybe SemisemanticPayload)
 fetchFromSemisemanticCache report semisemanticHash = Maybe.runMaybeT $ do
     cacheFile <- getCacheFile report semisemanticCacheDirectory semisemanticHash
-    True <- liftIO (Directory.doesFileExist cacheFile)
-    bytes <- liftIO (Data.ByteString.readFile cacheFile)
+    bytes <- Maybe.MaybeT (liftIO (readCacheFile cacheFile))
     Maybe.MaybeT (return (decodeSemisemanticPayload bytes))
 
 writeToSemisemanticCache
@@ -312,12 +380,30 @@ writeToSemisemanticCache
 writeToSemisemanticCache report semisemanticHash payload = do
     _ <- Maybe.runMaybeT $ do
         cacheFile <- getCacheFile report semisemanticCacheDirectory semisemanticHash
-        liftIO
-            ( AtomicWrite.Binary.atomicWriteFile
-                cacheFile
-                (encodeSemisemanticPayload payload)
+        Maybe.MaybeT
+            ( liftIO
+                ( writeCacheFile
+                    cacheFile
+                    (encodeSemisemanticPayload payload)
+                )
             )
     return ()
+
+-- | Read a cache file. A missing file, a concurrent delete, or any other
+--   expected I/O failure is a miss.
+readCacheFile :: FilePath -> IO (Maybe Data.ByteString.ByteString)
+readCacheFile cacheFile =
+    catch
+        (Just <$> Data.ByteString.readFile cacheFile)
+        (\(_ :: IOException) -> return Nothing)
+
+-- | Write a cache file. An unwritable directory or any other expected I/O
+--   failure skips the write. 'Just' '()' means the write succeeded.
+writeCacheFile :: FilePath -> Data.ByteString.ByteString -> IO (Maybe ())
+writeCacheFile cacheFile bytes =
+    catch
+        (AtomicWrite.Binary.atomicWriteFile cacheFile bytes >> return (Just ()))
+        (\(_ :: IOException) -> return Nothing)
 
 getCacheFile
     :: (MonadCatch m, Alternative m, MonadState CacheWarning m, MonadIO m)
@@ -337,8 +423,8 @@ getOrCreateCacheDirectory report cacheName = do
             cacheWarningStatus <- State.get
 
             case cacheWarningStatus of
-                CacheWarned    -> liftIO (report (Text.pack message))
-                CacheNotWarned -> return ()
+                CacheNotWarned -> liftIO (report (Text.pack message))
+                CacheWarned    -> return ()
 
             State.put CacheWarned
 

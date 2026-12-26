@@ -181,16 +181,36 @@ exprHasHole expr =
 -- forms.
 normalizeHeadersIn :: URL -> StateT Status IO URL
 normalizeHeadersIn url@URL { headers = Just headersExpression } = do
-    Status { _stack, _resolvingAltSrc = savedAltSrc } <- State.get
+    Status
+        { _stack
+        , _resolvingAltSrc = savedAltSrc
+        , _resolvingAltExpr = savedAltExpr
+        , _altPath = savedAltPath
+        } <- State.get
     -- Keep the outer load's shared-evaluation flag.  `loadWith` would turn it
     -- off, cache the header file with no body, and a later code import of
     -- that same file would then fail in `normalizeLoaded`.
     -- Header expressions are not the file that owns the current `?`, so a
-    -- nested alternative must not record under the outer span.
-    State.modify' (\s -> s { _resolvingAltSrc = Nothing })
+    -- nested alternative must not record under the outer span or syntax.
+    State.modify'
+        ( \s ->
+            s
+                { _resolvingAltSrc = Nothing
+                , _resolvingAltExpr = Nothing
+                , _altPath = []
+                }
+        )
     loadedExpr <-
         loadInlinedKeepingShared headersExpression
-            `finally` State.modify' (\s -> s { _resolvingAltSrc = savedAltSrc })
+            `finally`
+                State.modify'
+                    ( \s ->
+                        s
+                            { _resolvingAltSrc = savedAltSrc
+                            , _resolvingAltExpr = savedAltExpr
+                            , _altPath = savedAltPath
+                            }
+                    )
     let handler (e :: SomeException) = throwMissingImport (Imported _stack e)
     normalized <- liftIO $ handle handler (normalizeHeaders loadedExpr)
     return url { headers = Just (fmap absurd normalized) }
@@ -237,7 +257,7 @@ substituteRoot = applyStatusSubstitutions
 loadWith :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadWith expression = do
     Status { _sharedEvaluation = saved } <- State.get
-    State.modify' (\s -> s { _sharedEvaluation = False })
+    State.modify' (\s -> s { _sharedEvaluation = False, _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveImports substituted)
         `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
@@ -248,6 +268,7 @@ loadWith expression = do
 --   header loads use it so a shared outer load still records import bodies.
 loadInlinedKeepingShared :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadInlinedKeepingShared expression = do
+    State.modify' (\s -> s { _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveImports substituted)
 
@@ -259,7 +280,7 @@ loadInlinedKeepingShared expression = do
 loadWithHoles :: Expr Src Import -> StateT Status IO (Expr Src ImportHole)
 loadWithHoles expression = do
     Status { _sharedEvaluation = saved } <- State.get
-    State.modify' (\s -> s { _sharedEvaluation = False })
+    State.modify' (\s -> s { _sharedEvaluation = False, _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, _, _) -> inlined) (resolveImports substituted)
         `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
@@ -275,7 +296,7 @@ loadWithShared
     :: Expr Src Import -> StateT Status IO (Expr Src Void, Expr Src ImportRef)
 loadWithShared expression = do
     Status { _sharedEvaluation = saved } <- State.get
-    State.modify' (\s -> s { _sharedEvaluation = True })
+    State.modify' (\s -> s { _sharedEvaluation = True, _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, shared, _) -> (unsafeCoerce inlined, shared)) (resolveImports substituted)
         `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
@@ -290,7 +311,7 @@ loadCollectingShared
     -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef)
 loadCollectingShared expression = do
     Status { _sharedEvaluation = saved } <- State.get
-    State.modify' (\s -> s { _sharedEvaluation = True })
+    State.modify' (\s -> s { _sharedEvaluation = True, _altPath = [] })
     substituted <- substituteRoot expression
     fmap (\(inlined, shared, _) -> (inlined, shared)) (resolveImports substituted)
         `finally` State.modify' (\s -> s { _sharedEvaluation = saved })
@@ -299,6 +320,17 @@ loadCollectingShared expression = do
 --   loads, including the semisemantic walk of each imported file, keep the
 --   flag they were entered with.  The 'Bool' is 'True' when the twin is a
 --   different tree from the inlined expression.
+-- | Resolve one child after extending the current @?@ path by @index@.
+resolveChild
+    :: Int
+    -> Expr Src Import
+    -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef, Bool)
+resolveChild index expression = do
+    Status { _altPath = saved } <- State.get
+    State.modify' (\s -> s { _altPath = index : saved })
+    resolveImports expression
+        `finally` State.modify' (\s -> s { _altPath = saved })
+
 resolveImports
     :: Expr Src Import
     -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef, Bool)
@@ -372,12 +404,27 @@ In any expression `p ? q` the opportunistic caching rule says:
 - The absent import `p` might itself have alternatives which are all absent; descend recursively into those and find the first hash specified, if any. This is done by `findImportHash` below.
  -}
   ImportAlt a b -> do
-    Status { _insideImportAlt = wasInside } <- State.get
-    State.modify' (\s -> s { _insideImportAlt = True })
+    Status
+        { _insideImportAlt = wasInside
+        , _resolvingAltExpr = savedAltExpr
+        } <- State.get
+    State.modify'
+        ( \s ->
+            s
+                { _insideImportAlt = True
+                , _resolvingAltExpr = Just (ImportAlt a b)
+                }
+        )
     let restore =
-            State.modify' (\s -> s { _insideImportAlt = wasInside })
+            State.modify'
+                ( \s ->
+                    s
+                        { _insideImportAlt = wasInside
+                        , _resolvingAltExpr = savedAltExpr
+                        }
+                )
     result <-
-        (do kept <- resolveImports a
+        (do kept <- resolveChild 0 a
             recordResolvedAlt KeptLeftArm
             return kept
         ) `catch` handler₀ `catch` \(e :: SomeException) -> do
@@ -400,7 +447,7 @@ In any expression `p ? q` the opportunistic caching rule says:
               throwM exception₀
           | otherwise = do
               Status { _embeddedHoleCount = holesBefore } <- State.get
-              (inlined, shared, copied) <- resolveImports b `catch` handler₁
+              (inlined, shared, copied) <- resolveChild 1 b `catch` handler₁
               recordResolvedAlt KeptRightArm
               Status { _embeddedHoleCount = holesAfter } <- State.get
 
@@ -437,7 +484,9 @@ In any expression `p ? q` the opportunistic caching rule says:
                                         (Core.denote (unsafeCoerce inlined :: Expr Src Void))
                                     )
 
-                            let bytes = encodeExpression (Core.alphaNormalize normalized)
+                            let alphaNormalized = Core.alphaNormalize normalized
+
+                            let bytes = encodeExpression alphaNormalized
 
                             let actualHash = Dhall.Crypto.sha256Hash bytes
 
@@ -448,8 +497,9 @@ In any expression `p ? q` the opportunistic caching rule says:
 
                                     -- A matching fill is the same product a semantic
                                     -- cache hit would return: the alpha-beta-normal
-                                    -- form, not the delayed TypecheckedOnly fallback.
-                                    let normalForm = asInlined (Core.renote normalized)
+                                    -- form stored in the cache, not the delayed
+                                    -- TypecheckedOnly fallback.
+                                    let normalForm = asInlined (Core.renote alphaNormalized)
                                     return (normalForm, retwin normalForm, False)
                                 else
                                     return (inlined, shared, copied)
@@ -513,8 +563,8 @@ In any expression `p ? q` the opportunistic caching rule says:
                       both (Embed hole)
                   else throwM EnclosingImportFailed
   Let binding body     -> do
-      (bindingInlined, bindingShared, bindingCopied) <- pairBinding binding
-      (bodyInlined, bodyShared, bodyCopied) <- resolveImports body
+      (bindingInlined, bindingShared, bindingCopied, nextIndex) <- pairBinding binding
+      (bodyInlined, bodyShared, bodyCopied) <- resolveChild nextIndex body
       let inlined = Let bindingInlined bodyInlined
       return $
           if bindingCopied || bodyCopied
@@ -526,14 +576,14 @@ In any expression `p ? q` the opportunistic caching rule says:
       resolveRecord RecordLit fields
   Lam cs binding body  -> do
       (bindingInlined, bindingShared, bindingCopied) <- pairFunctionBinding binding
-      (bodyInlined, bodyShared, bodyCopied) <- resolveImports body
+      (bodyInlined, bodyShared, bodyCopied) <- resolveChild 1 body
       let inlined = Lam cs bindingInlined bodyInlined
       return $
           if bindingCopied || bodyCopied
               then (inlined, Lam cs bindingShared bodyShared, True)
               else (inlined, retwin inlined, False)
   Field record selector -> do
-      (recordInlined, recordShared, copied) <- resolveImports record
+      (recordInlined, recordShared, copied) <- resolveChild 0 record
       let inlined = Field recordInlined selector
       return $
           if copied
@@ -541,10 +591,15 @@ In any expression `p ? q` the opportunistic caching rule says:
               else (inlined, retwin inlined, False)
   expression           -> do
       Status { _sharedEvaluation } <- State.get
+      indexRef <- liftIO (newIORef (0 :: Int))
+      let resolveNext child = do
+              index <- liftIO (readIORef indexRef)
+              liftIO (writeIORef indexRef (index + 1))
+              resolveChild index child
       if not _sharedEvaluation
           then do
               inlined <- Syntax.unsafeSubExpressions
-                  (fmap (\(child, _, _) -> child) . resolveImports)
+                  (fmap (\(child, _, _) -> child) . resolveNext)
                   expression
               return (inlined, retwin inlined, False)
           else do
@@ -552,7 +607,7 @@ In any expression `p ? q` the opportunistic caching rule says:
               sharedChildren <- liftIO (newIORef [])
               inlined <- Syntax.unsafeSubExpressions
                   (\child -> do
-                      (childInlined, childShared, childCopied) <- resolveImports child
+                      (childInlined, childShared, childCopied) <- resolveNext child
                       liftIO $ do
                           modifyIORef' sharedChildren (childShared :)
                           when childCopied (writeIORef copiedRef True)
@@ -572,7 +627,15 @@ resolveRecord
     -> Dhall.Map.Map Text (Syntax.RecordField Src Import)
     -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef, Bool)
 resolveRecord make fields = do
-    pairs <- traverse pairRecordField fields
+    indexRef <- liftIO (newIORef (0 :: Int))
+    pairs <-
+        traverse
+            ( \field -> do
+                index <- liftIO (readIORef indexRef)
+                liftIO (writeIORef indexRef (index + 1))
+                pairRecordField index field
+            )
+            fields
     let inlined = make (fmap (\(field, _, _) -> field) pairs)
         copied = any (\(_, _, childCopied) -> childCopied) pairs
     return $
@@ -582,14 +645,18 @@ resolveRecord make fields = do
 
 pairBinding
     :: Syntax.Binding Src Import
-    -> StateT Status IO (Syntax.Binding Src ImportHole, Syntax.Binding Src ImportRef, Bool)
+    -> StateT Status IO (Syntax.Binding Src ImportHole, Syntax.Binding Src ImportRef, Bool, Int)
 pairBinding (Syntax.Binding src0 name src1 annotation src2 bound) = do
-    annotationPair <- traverse pairAnnotation annotation
-    (boundInlined, boundShared, boundCopied) <- resolveImports bound
+    annotationPair <- traverse (pairAnnotation 0) annotation
+    let boundIndex = case annotation of
+            Nothing -> 0
+            Just _ -> 1
+    (boundInlined, boundShared, boundCopied) <- resolveChild boundIndex bound
     let inlinedAnnotation = fmap (\(annotationInlined, _, _) -> annotationInlined) annotationPair
         annotationCopied = any (\(_, _, childCopied) -> childCopied) annotationPair
         inlined =
             Syntax.Binding src0 name src1 inlinedAnnotation src2 boundInlined
+        nextIndex = boundIndex + 1
     return $
         if boundCopied || annotationCopied
             then
@@ -602,14 +669,15 @@ pairBinding (Syntax.Binding src0 name src1 annotation src2 bound) = do
                     src2
                     boundShared
                 , True
+                , nextIndex
                 )
-            else (inlined, retwinBinding inlined, False)
+            else (inlined, retwinBinding inlined, False, nextIndex)
   where
     retwinBinding :: Syntax.Binding Src ImportHole -> Syntax.Binding Src ImportRef
     retwinBinding = unsafeCoerce
 
-    pairAnnotation (src, expr) = do
-        (inlined, shared, copied) <- resolveImports expr
+    pairAnnotation index (src, expr) = do
+        (inlined, shared, copied) <- resolveChild index expr
         let noted = (src, inlined)
         return $
             if copied
@@ -617,14 +685,15 @@ pairBinding (Syntax.Binding src0 name src1 annotation src2 bound) = do
                 else (noted, (src, retwin inlined), False)
 
 pairRecordField
-    :: Syntax.RecordField Src Import
+    :: Int
+    -> Syntax.RecordField Src Import
     -> StateT Status IO
         ( Syntax.RecordField Src ImportHole
         , Syntax.RecordField Src ImportRef
         , Bool
         )
-pairRecordField (Syntax.RecordField src0 expr src1 src2) = do
-    (inlined, shared, copied) <- resolveImports expr
+pairRecordField index (Syntax.RecordField src0 expr src1 src2) = do
+    (inlined, shared, copied) <- resolveChild index expr
     let field = Syntax.RecordField src0 inlined src1 src2
     return $
         if copied
@@ -642,7 +711,7 @@ pairFunctionBinding
         , Bool
         )
 pairFunctionBinding (Syntax.FunctionBinding src0 name src1 src2 annotation) = do
-    (inlined, shared, copied) <- resolveImports annotation
+    (inlined, shared, copied) <- resolveChild 0 annotation
     let binding = Syntax.FunctionBinding src0 name src1 src2 inlined
     return $
         if copied

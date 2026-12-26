@@ -74,7 +74,7 @@ dhall - a programmable configuration language
 :   alpha-normalize output
 
 **-\-no-cache**
-:   Don't use cache to resolve imports
+:   Skip semantic-cache reads for hash-protected imports. Verified products are still written, and the ordinary-code disk cache (`dhall-haskell-v3/`) is still read and written.
 
 **-\-no-remote**
 :   Reject http and https imports used as code, as Text, or as Bytes, including integrity-checked cache hits. as Location, local files, and env imports are unchanged.

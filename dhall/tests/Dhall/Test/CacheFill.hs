@@ -16,13 +16,14 @@ import Data.Void                        (Void)
 import Dhall.Src                        (Src)
 import System.FilePath                  (takeDirectory, takeFileName, (</>))
 import Test.Tasty                       (TestTree)
-import Test.Tasty.HUnit                 (assertBool, assertEqual, testCase)
+import Test.Tasty.HUnit                 (assertBool, assertEqual, assertFailure, testCase)
 
 import qualified Data.Text              as Text
 import qualified Dhall
 import qualified Dhall.Core             as Core
 import qualified Dhall.Import           as Import
 import qualified Dhall.Parser           as Parser
+import qualified Dhall.TypeCheck        as TypeCheck
 import qualified Lens.Micro
 import qualified System.Directory       as Directory
 import qualified System.Environment     as Environment
@@ -352,5 +353,28 @@ fillReturnsNormalizedTermTest = withTempCache $ \_cacheDir -> do
         "matching fill should return the beta-normal form"
         nf
         (Core.alphaNormalize (Core.denote resolved :: Core.Expr Void Void))
+
+    warm <-
+        Import.loadRelativeTo dir Import.UseSemanticCache parsedAlt
+
+    assertEqual
+        "cold fill and warm hit should return the same raw form"
+        (Core.denote resolved :: Core.Expr Void Void)
+        (Core.denote warm :: Core.Expr Void Void)
+
+    coldType <- case TypeCheck.typeOf resolved of
+        Left err ->
+            assertFailure ("cold fill type inference failed: " <> show err)
+        Right typ ->
+            return typ
+    warmType <- case TypeCheck.typeOf warm of
+        Left err ->
+            assertFailure ("warm hit type inference failed: " <> show err)
+        Right typ ->
+            return typ
+    assertEqual
+        "cold fill and warm hit should infer the same type"
+        coldType
+        warmType
 
     Directory.removeFile tempFile

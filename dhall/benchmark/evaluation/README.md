@@ -52,7 +52,7 @@ No script reads or writes `~/.cache/dhall`. Each `run.sh` creates a temporary
 warm the next.
 
 `*-cold` empties that directory and then runs the command. The run fills the
-semantic cache (`dhall/`) and the semisemantic cache (`dhall-haskell-v2/`).
+semantic cache (`dhall/`) and the semisemantic cache (`dhall-haskell-v3/`).
 `*-warm` runs the same command again without emptying the directory. The next
 command starts by emptying it, so `file4-cold` is not warmed by `file3`.
 
@@ -177,7 +177,7 @@ Used by: `substitutions.composer_proxy.many_imports.*`
 
 This is the right number for a **repeat import load with a populated disk
 cache**, matching a customer run that is not starting from an empty
-`~/.cache`. Import code paths can hit `dhall-haskell-v2/` marker entries.
+`~/.cache`. Import code paths can hit `dhall-haskell-v3/` marker entries.
 
 ### Mode C — Source cost deferral (implicit)
 
@@ -224,15 +224,16 @@ See `large6/README.md` for the full per-variant matrix. See
 | Cache | Directory | `resolve` bench | `resolve_cold_cache_on` |
 |-------|-----------|-----------------|-------------------------|
 | Semantic (integrity-hash products) | `dhall/` | Off (`IgnoreSemanticCache`) | On |
-| Semisemantic v2 (merkle key → inferred type or well-typed marker) | `dhall-haskell-v2/` | **On** (warmed by prep in Mode A) | On (fresh dir) |
+| Semisemantic v3 (merkle key → inferred type or well-typed marker) | `dhall-haskell-v3/` | **On** (warmed by prep in Mode A) | On (fresh dir) |
 
 Unhashed Code imports key the semisemantic cache by a **merkle hash** of the
 local denoted AST with child edge hashes (plus starting-context /
 substitution fingerprints), not by CBOR of the fully substituted tree. The
 payload is the inferred type (skip typecheck on hit, then rebuild the value
 from the children) or a well-typed marker (infer the type from the children
-and rewrite the entry). Normalization is not stored. Legacy `dhall-haskell/`
-entries are ignored.
+and rewrite the entry when that type is recovered). A marker that still has
+no type is left unchanged. Normalization is not stored. Legacy
+`dhall-haskell/` entries are ignored.
 
 `dhall --no-cache` disables only the semantic cache, not semisemantic. That is
 why Mode A `resolve` can be much faster than a true cold CLI run (e.g. large3
