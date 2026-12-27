@@ -538,21 +538,34 @@ restoreSharedCache Cache
         || Import._semanticCacheMode status /= semanticCacheMode =
         status
     | otherwise =
-        status
-            { Import._graph = graph
-            , Import._cache = sem
-            , Import._importTypes =
-                if Dhall.Context.toList (Import._startingContext status)
+        let sameContext =
+                Dhall.Context.toList (Import._startingContext status)
                     == Dhall.Context.toList startingContext
-                    then types
-                    else Dhall.Map.empty
-            , Import._importRefs = refs
-            , Import._importBodies = bodies
-            , Import._importRefCount = refCount
-            , Import._merkleHashCache = merkle
-            , Import._resolvedAlts = alts
-            , Import._importChainAliases = aliases
-            }
+        in  status
+                { Import._graph = graph
+                , Import._cache =
+                    if sameContext
+                        then sem
+                        else
+                            fmap
+                                (\cached ->
+                                    cached { Import.importEdgeHash = Nothing }
+                                )
+                                sem
+                , Import._importTypes =
+                    if sameContext
+                        then types
+                        else Dhall.Map.empty
+                , Import._importRefs = refs
+                , Import._importBodies = bodies
+                , Import._importRefCount = refCount
+                , Import._merkleHashCache =
+                    if sameContext
+                        then merkle
+                        else Dhall.Map.empty
+                , Import._resolvedAlts = alts
+                , Import._importChainAliases = aliases
+                }
 
 -- | Record the import maps and shared twin produced by a load.
 cacheFromStatus

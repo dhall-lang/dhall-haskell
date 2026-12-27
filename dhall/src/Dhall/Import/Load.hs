@@ -22,7 +22,7 @@ import Dhall.Import.Cache
     , attachEdgeHash
     , computeMerkleSemisemanticHash
     , rawImportEdgeHash
-    , unloadedImportEdgeHash
+    , loadedProductEdgeHash
     , decodeCachedType
     , encodeExpression
     , fetchFromSemanticCache
@@ -360,23 +360,21 @@ loadImportWithSemisemanticCache
             -- that loaded, and ordered fingerprints of the starting context
             -- and substitutions. Unused `?` arms are dropped first so key
             -- construction does not chain or fetch them. If the kept arm is
-            -- unknown, skip the disk cache rather than key unused syntax.
+            -- unknown, skip the disk cache rather than key unused syntax,
+            -- and name this file by the product that loaded so a parent key
+            -- still changes when that product changes.
             maybeChosen <- chooseResolvedArm import_ parsedImport
 
             importSemantics0 <- case maybeChosen of
                 Nothing -> do
-                    zoom merkleHashCache
-                        ( State.modify'
-                            ( Dhall.Map.insert
-                                import_
-                                (unloadedImportEdgeHash import_)
-                            )
-                        )
-                    typecheckFromSource
-                        parsedImport
-                        resolvedExpr
-                        twinExpr
-                        Nothing
+                    loaded <-
+                        typecheckFromSource
+                            parsedImport
+                            resolvedExpr
+                            twinExpr
+                            Nothing
+                    rememberLoadedProductEdge import_ loaded
+                    return loaded
                 Just chosenImport -> do
                     semisemanticHash <-
                         computeMerkleSemisemanticHash import_ chosenImport
@@ -570,3 +568,18 @@ rememberIntegrityEdge
 rememberIntegrityEdge import_ semanticHash =
     zoom merkleHashCache
         (State.modify' (Dhall.Map.insert import_ semanticHash))
+
+-- | Name a loaded import by its product when a syntax key is unavailable.
+rememberLoadedProductEdge :: Chained -> LoadResult -> StateT Status IO ()
+rememberLoadedProductEdge import_ loaded =
+    case loaded of
+        LoadOk ImportSemantics { importSemantics } ->
+            zoom merkleHashCache
+                ( State.modify'
+                    ( Dhall.Map.insert
+                        import_
+                        (loadedProductEdgeHash importSemantics)
+                    )
+                )
+        LoadHole _ ->
+            return ()

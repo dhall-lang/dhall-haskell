@@ -33,8 +33,12 @@
   unnoted `?` is also keyed by its path, so substitutions and repeated
   alternatives still find the arm that loaded. If that arm record is
   missing, compositional checking declines and the loader skips the
-  semisemantic cache. Parent keys use a path-stable sentinel when a
-  loaded-product edge hash is missing, rather than the declared digest.
+  semisemantic cache. If the kept `?` arm is unknown, the file is named
+  by a hash of the product that loaded. A missing stored edge uses that
+  product hash when the child is still in `_cache`, rather than the
+  declared digest. Changing the starting context through the lens drops
+  stored merkle edges, so a reused `Status` does not keep parent keys
+  from the previous context.
 * Shared evaluation of a cache hit restores a body even when the caller
   copied `_cache` onto a fresh `Status`. Nested URL-header loads keep the
   outer load's shared-evaluation choice, so a later code import of the same

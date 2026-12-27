@@ -93,7 +93,11 @@ evaluate headers. The same
 edge hash is stored on the in-memory `_cache` entry as `importEdgeHash`.
 A later `Status` that reuses `_cache` copies that hash back into
 `_merkleHashCache` when the map has no entry, so a parent rebuilt from
-cached children still names the same `dhall-haskell-v3/` file.
+cached children still names the same `dhall-haskell-v3/` file. If that
+stored hash is missing and the child is still in `_cache`, the parent
+names the child by a hash of the loaded tree. A child that was not
+loaded contributes a path-stable sentinel. The declared integrity hash
+is not used as a substitute.
 - `_resolvedAlts` records which arm of each `?` resolution kept, keyed by
 the file that contains the alternative and that alternative's path from
 the root of the file, source span, or syntax. Type-checking looks up the
@@ -128,9 +132,10 @@ The ordinary-code disk cache and the in-memory maps above are still used.
 reused when the same files are loaded again with the same starting
 context, substitutions, remote policy, hash-verification setting, and
 semantic-cache mode. Setting the starting-context lens to a different
-context clears `_importTypes`. Setting the substitutions lens, or
-changing hash verification, remote policy, or semantic-cache mode,
-clears the loaded import maps.
+context clears `_importTypes` and `_merkleHashCache`, and drops stored
+edge hashes from `_cache`. Cached values stay. Setting the substitutions
+lens, or changing hash verification, remote policy, or semantic-cache
+mode, clears the loaded import maps.
 
 When hash verification is off, a hashed import is a source product. The
 language server drops that import, and every parent that depends on it,
@@ -302,8 +307,10 @@ The load of an ordinary code file, in `loadImportWithSemisemanticCache`, is:
 
    or it pulled in a placeholder from an earlier failure, do not type-check
     or cache it. Replace it with a placeholder. The errors are already listed.
-4. Compute the cache key and look in `dhall-haskell-v3/`. A missing or
-unreadable cache file is a miss.
+4. Drop unused `?` arms, compute the cache key, and look in
+`dhall-haskell-v3/`. A missing or unreadable cache file is a miss. If
+the kept arm is unknown, skip the disk cache and name this file by the
+product that loaded.
 5. On a byte-3 hit, restore the type and build the value (section 6). On a
 
    byte-1 hit, or a byte-3 entry that does not decode, infer the type from
@@ -376,12 +383,11 @@ the imports it mentions.
 It first picks the side of each `?` that actually loaded
 (`chooseResolvedArm`). When resolution recorded the kept arm for that
 file and path, source span, or syntax, that record is used. Path is
-consulted first. If no record is present, the left arm is kept when its
-imports are already in `_cache`, without chaining those imports or
-evaluating remote headers. Parsed source is noted by both parsers. It
-then asks whether every import in that choice is already in `_cache`.
-If any is missing, it gives up and the caller type-checks the inlined
-expression instead.
+consulted first. If no record is present, the choice is unknown: the
+checker declines rather than guessing from cache membership. Parsed
+source is noted by both parsers. It then asks whether every import in
+that choice is already in `_cache`. If any is missing, it gives up and
+the caller type-checks the inlined expression instead.
 
 When every child is present, each child's type comes from `_importTypes` when
 it was stored, and otherwise from type-checking that child's finished value.
@@ -393,15 +399,17 @@ type-checking. The inferred type is stored in `_importTypes`.
 
 `typecheckLoaded` is the same check for the root expression the user wrote.
 It needs the `Status` from the same load, including `_resolvedAlts`. A later
-`Status` that copies only `_cache` falls back to the cache heuristic for
-`?`. The language server restores `_resolvedAlts` with the other cache
-maps, so a later load of a cached file still follows the arm that loaded. The parsed root is still unsubstituted: the checker applies the
-substitution map itself. The inlined tree from a public load already has
-those substitutions, so the fallback type-checks that tree as it is. A
-compositional type error is returned after every import in the error has
-been replaced by the cached value of that import. When substitutions are
-present, the error is rebuilt with annotated substitution values. If an
-import cannot be grafted, the inlined checker runs instead.
+`Status` that copies only `_cache` declines compositional checking for
+`?` and type-checks the inlined tree. The language server restores
+`_resolvedAlts` with the other cache maps, so a later load of a cached
+file still follows the arm that loaded. The parsed root is still
+unsubstituted: the checker applies the substitution map itself. The
+inlined tree from a public load already has those substitutions, so the
+fallback type-checks that tree as it is. A compositional type error is
+returned after every import in the error has been replaced by the cached
+value of that import. When substitutions are present, the error is
+rebuilt with annotated substitution values. If an import cannot be
+grafted, the inlined checker runs instead.
 
 A file whose whole text is one import does not need a fresh check. Its type
 is the child's type (`storeChildImportType`).

@@ -11,7 +11,7 @@ module Dhall.Test.SemisemanticCache where
 import Control.Exception            (SomeException, bracket, try)
 import Control.Monad                (void)
 import Data.Foldable                (traverse_)
-import Data.List                    (sort)
+import Data.List                    (sort, (\\))
 import Data.IORef                   (modifyIORef', newIORef, readIORef)
 import Data.Void                    (Void)
 import Dhall.Src                    (Src)
@@ -72,6 +72,9 @@ getTests = return
         , testCase "Unused remote under let, list, and merge is not chained" unusedAlternativeUnderLetListMergeTest
         , testCase "Unnoted unused remote under let, list, and merge is not chained" unnotedUnusedAlternativeUnderLetListMergeTest
         , testCase "Missing loaded-product edge does not reuse a declared hash" missingEdgeHashDoesNotReuseDeclaredHashTest
+        , testCase "Unknown ? arm names the child by the loaded product" unknownArmUsesLoadedProductEdgeTest
+        , testCase "Missing edge hash follows the cached child product" missingEdgeHashFollowsCachedProductTest
+        , testCase "Starting-context lens drops stored merkle edges" startingContextLensDropsMerkleEdgesTest
         ])
 
 withTempCache :: (FilePath -> IO a) -> IO a
@@ -834,6 +837,9 @@ reusedStatusContextChangeTest = withTempCache $ \_cacheDir ->
         assertEqual "first reused-status type" Core.Natural typNatural
 
         let status2 = Lens.Micro.set Import.startingContext textCtx status1
+        assertBool
+            "starting-context change clears stored merkle edges"
+            (null (Map.toList (Import._merkleHashCache status2)))
         (loadedText, status3) <-
             State.runStateT (Import.loadWith parsed) status2
         checkedText <-
@@ -1339,12 +1345,13 @@ stripNotes expr =
     Lens.Micro.over Core.subExpressions stripNotes expr
 
 -- | A reused cache that lost loaded-product edges must not key a parent by
---   the child's declared digest.
+--   the child's declared digest. With verification off, the loaded product
+--   is the source tree, which can differ from that digest.
 missingEdgeHashDoesNotReuseDeclaredHashTest :: IO ()
 missingEdgeHashDoesNotReuseDeclaredHashTest = withTempCache $ \cacheDir ->
     Temp.withSystemTempDirectory "dhall-missing-edge" $ \dir -> do
-        Text.IO.writeFile (dir </> "child.dhall") "1\n"
-        childNF <- Dhall.inputExpr "1"
+        Text.IO.writeFile (dir </> "child.dhall") "1 + 1\n"
+        childNF <- Dhall.inputExpr "2"
         let hashText =
                 Import.hashExpressionToCode
                     ( Core.alphaNormalize
@@ -1355,14 +1362,22 @@ missingEdgeHashDoesNotReuseDeclaredHashTest = withTempCache $ \cacheDir ->
             ("{ n = ./child.dhall " <> hashText <> " }\n")
         parentParsed <-
             Core.throws (Parser.exprFromText "(test)" "./parent.dhall\n")
-        (_, status1) <-
-            State.runStateT
-                (Import.loadWith parentParsed)
-                (Import.emptyStatus dir)
-        filesAfterFirst <- listCacheFiles cacheDir
+        let verifiedStatus = Import.emptyStatus dir
+        _ <- State.evalStateT (Import.loadWith parentParsed) verifiedStatus
+        filesAfterVerified <- listCacheFiles cacheDir
         assertBool
-            "first verified parent load should write a cache entry"
-            (length filesAfterFirst >= 2)
+            "verified parent load should write a cache entry"
+            (not (null filesAfterVerified))
+
+        let editorStatus =
+                Lens.Micro.set Import.verifySemanticHash False
+                    $ Lens.Micro.set
+                        Import.semanticCacheMode
+                        Import.IgnoreSemanticCache
+                    $ Import.emptyStatus dir
+        (_, status1) <-
+            State.runStateT (Import.loadWith parentParsed) editorStatus
+        filesAfterSource <- listCacheFiles cacheDir
 
         let strippedCache =
                 fmap
@@ -1385,4 +1400,153 @@ missingEdgeHashDoesNotReuseDeclaredHashTest = withTempCache $ \cacheDir ->
         filesAfterReuse <- listCacheFiles cacheDir
         assertBool
             "missing edge hashes must not reuse the declared-hash parent key"
-            (length filesAfterReuse > length filesAfterFirst)
+            (not (null (filesAfterReuse \\ filesAfterVerified)))
+        assertBool
+            "missing edge hashes must name the loaded source product"
+            (not (null (filesAfterReuse \\ filesAfterSource)))
+        reused <- State.evalStateT (Import.loadWith parentParsed) status2
+        typReused <- inferredType reused
+        expectedTyp <- Dhall.inputExpr "{ n : Natural }"
+        assertEqual
+            "missing-edge reuse keeps the unverified parent type"
+            expectedTyp
+            typReused
+
+-- | Drop every recorded @?@ arm after resolution so the loader cannot
+--   name the kept arm.
+dropResolvedAlts :: Import.Status -> Import.Status
+dropResolvedAlts status =
+    status
+        { Import._resolveImports = \expr -> do
+            resolved <- Import._resolveImports status expr
+            State.modify' (\s -> s { Import._resolvedAlts = Map.empty })
+            return resolved
+        }
+
+-- | An unknown kept arm skips that file's disk cache. The parent key must
+--   still follow the child's loaded product, not a path-only sentinel.
+unknownArmUsesLoadedProductEdgeTest :: IO ()
+unknownArmUsesLoadedProductEdgeTest = withTempCache $ \_cacheDir ->
+    Temp.withSystemTempDirectory "dhall-unknown-arm-edge" $ \dir -> do
+        Text.IO.writeFile (dir </> "left.dhall") "1\n"
+        Text.IO.writeFile (dir </> "right.dhall") "True\n"
+        Text.IO.writeFile
+            (dir </> "child.dhall")
+            "./left.dhall ? ./right.dhall\n"
+        Text.IO.writeFile (dir </> "parent.dhall") "{ n = ./child.dhall }\n"
+        parentParsed <-
+            Core.throws (Parser.exprFromText "(test)" "./parent.dhall\n")
+
+        let status0 = dropResolvedAlts (Import.emptyStatus dir)
+        first <- State.evalStateT (Import.loadWith parentParsed) status0
+        typFirst <- inferredType first
+        expectedNatural <- Dhall.inputExpr "{ n : Natural }"
+        assertEqual "initial unknown-arm parent type" expectedNatural typFirst
+
+        Text.IO.writeFile (dir </> "left.dhall") "\"hello\"\n"
+
+        let status1 = dropResolvedAlts (Import.emptyStatus dir)
+        second <- State.evalStateT (Import.loadWith parentParsed) status1
+        typSecond <- inferredType second
+        expectedText <- Dhall.inputExpr "{ n : Text }"
+        assertEqual
+            "unknown-arm parent type must follow the child's new product"
+            expectedText
+            typSecond
+
+-- | A reused cache that lost stored edges must name the child by the
+--   cached product. Changing that product must refresh the parent type.
+missingEdgeHashFollowsCachedProductTest :: IO ()
+missingEdgeHashFollowsCachedProductTest = withTempCache $ \_cacheDir ->
+    Temp.withSystemTempDirectory "dhall-missing-edge-product" $ \dir -> do
+        Text.IO.writeFile (dir </> "child.dhall") "1\n"
+        Text.IO.writeFile (dir </> "parent.dhall") "{ n = ./child.dhall }\n"
+        parentParsed <-
+            Core.throws (Parser.exprFromText "(test)" "./parent.dhall\n")
+        (_, status1) <-
+            State.runStateT
+                (Import.loadWith parentParsed)
+                (Import.emptyStatus dir)
+
+        let withoutParent =
+                Map.fromList
+                    [ ( chained
+                      , sem { Import.importEdgeHash = Nothing }
+                      )
+                    | (chained, sem) <- Map.toList (Import._cache status1)
+                    , let Import.Chained imp = chained
+                    , not
+                        ( "parent.dhall"
+                            `Text.isInfixOf` Import.prettyImport imp
+                        )
+                    ]
+            reused status cache =
+                status
+                    { Import._cache = cache
+                    , Import._merkleHashCache = Map.empty
+                    , Import._importTypes = Map.empty
+                    }
+        firstReuse <-
+            State.evalStateT
+                (Import.loadWith parentParsed)
+                (reused status1 withoutParent)
+        typFirst <- inferredType firstReuse
+        expectedNatural <- Dhall.inputExpr "{ n : Natural }"
+        assertEqual
+            "missing-edge reuse keeps the cached child type"
+            expectedNatural
+            typFirst
+
+        let textProduct =
+                Map.mapWithKey
+                    ( \chained sem ->
+                        let Import.Chained imp = chained
+                        in  if "child.dhall"
+                                `Text.isInfixOf` Import.prettyImport imp
+                                then
+                                    sem
+                                        { Import.importSemantics =
+                                            Core.TextLit (Core.Chunks [] "hello")
+                                        , Import.importEdgeHash = Nothing
+                                        }
+                                else sem
+                    )
+                    withoutParent
+        secondReuse <-
+            State.evalStateT
+                (Import.loadWith parentParsed)
+                (reused status1 textProduct)
+        typSecond <- inferredType secondReuse
+        expectedText <- Dhall.inputExpr "{ n : Text }"
+        assertEqual
+            "parent type must follow the cached child's new product"
+            expectedText
+            typSecond
+
+-- | Changing the starting context through the lens must drop merkle edges
+--   computed under the previous context.
+startingContextLensDropsMerkleEdgesTest :: IO ()
+startingContextLensDropsMerkleEdgesTest = withTempCache $ \_cacheDir ->
+    Temp.withSystemTempDirectory "dhall-context-merkle" $ \dir -> do
+        Text.IO.writeFile (dir </> "uses-x.dhall") "x\n"
+        parsed <-
+            Core.throws (Parser.exprFromText "(test)" "./uses-x.dhall\n")
+        let naturalCtx = Context.insert "x" Core.Natural Context.empty
+            textCtx = Context.insert "x" Core.Text Context.empty
+            status0 =
+                Lens.Micro.set Import.startingContext naturalCtx (Import.emptyStatus dir)
+        (_, status1) <-
+            State.runStateT (Import.loadWith parsed) status0
+        assertBool
+            "first load stores merkle edges"
+            (not (null (Map.toList (Import._merkleHashCache status1))))
+        let status2 = Lens.Micro.set Import.startingContext textCtx status1
+        assertBool
+            "context lens clears merkle edges"
+            (null (Map.toList (Import._merkleHashCache status2)))
+        assertBool
+            "context lens drops stored edge hashes from the memory cache"
+            ( all
+                (\sem -> Import.importEdgeHash sem == Nothing)
+                (Map.elems (Import._cache status2))
+            )

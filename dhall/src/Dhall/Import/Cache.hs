@@ -20,6 +20,7 @@ module Dhall.Import.Cache
     , hashExpressionToCode
     , computeMerkleSemisemanticHash
     , rawImportEdgeHash
+    , loadedProductEdgeHash
     , unloadedImportEdgeHash
     , SemisemanticKey (..)
     , hashSemisemanticKey
@@ -212,11 +213,22 @@ rawImportEdgeHash mode contentHash =
             -- Exhaustive match only. Code edges use the merkle or integrity hash.
             "asCode:"
 
--- | Path-stable sentinel for an import whose loaded-product hash is missing.
+-- | Hash of the product that actually loaded.
+--
+-- Used when a syntax-based merkle key cannot be built, or when a reused
+-- cache lost the stored edge. The hash follows the loaded tree, so a
+-- parent key still changes when that product changes. This is not an
+-- integrity hash: the tree may be type-checked and still unnormalized.
+loadedProductEdgeHash :: Expr Void Void -> Dhall.Crypto.SHA256Digest
+loadedProductEdgeHash = hashExpression
+
+-- | Path-stable sentinel for an import that was not loaded.
 --
 -- A declared integrity hash is not a substitute: an editor load with
 -- verification off names the source product, which can differ from that
--- digest after the frozen file changes.
+-- digest after the frozen file changes. A loaded child uses
+-- 'loadedProductEdgeHash' instead, so the parent key still follows that
+-- product.
 unloadedImportEdgeHash :: Chained -> Dhall.Crypto.SHA256Digest
 unloadedImportEdgeHash child =
     Dhall.Crypto.sha256Hash
@@ -228,17 +240,23 @@ unloadedImportEdgeHash child =
 -- stores that hash in '_merkleHashCache'. A frozen import whose integrity
 -- check was skipped stores the source-derived merkle hash. A verified
 -- frozen load, including a semantic-cache hit, stores the declared
--- integrity hash. If that loaded-product hash is missing, the child
--- contributes a path-stable sentinel rather than the declared digest.
+-- integrity hash. If that stored hash is missing and the child is still
+-- in '_cache', the child's loaded tree is hashed. A child that was not
+-- loaded contributes a path-stable sentinel rather than the declared
+-- digest.
 edgeHashOf :: Chained -> StateT Status IO Dhall.Crypto.SHA256Digest
 edgeHashOf child = do
-    Status { _merkleHashCache } <- State.get
+    Status { _merkleHashCache, _cache } <- State.get
 
     case Dhall.Map.lookup child _merkleHashCache of
         Just merkleHash ->
             return merkleHash
         Nothing ->
-            return (unloadedImportEdgeHash child)
+            case Dhall.Map.lookup child _cache of
+                Just ImportSemantics { importSemantics } ->
+                    return (loadedProductEdgeHash importSemantics)
+                Nothing ->
+                    return (unloadedImportEdgeHash child)
 
 replaceEmbedsWithEdgeHashes
     :: Chained

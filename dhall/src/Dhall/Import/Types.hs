@@ -131,7 +131,8 @@ data ImportSemantics = ImportSemantics
     --   was computed.  A memory-cache hit restores this into
     --   '_merkleHashCache'.  A verified frozen import stores its integrity
     --   hash.  An unverified source load stores the source-derived merkle
-    --   hash.
+    --   hash.  When the kept @?@ arm is unknown, the hash names the loaded
+    --   product.
     }
 
 -- | `parent` imports (i.e. depends on) `child`
@@ -250,8 +251,9 @@ data Status = Status
     --   source load of a frozen import stores the source-derived merkle
     --   hash when hash verification is off. A verified frozen load,
     --   including a semantic-cache hit, stores the declared integrity
-    --   hash. Caching these avoids encoding a child's full normal form
-    --   just to name the parent cache entry.
+    --   hash. When the kept @?@ arm is unknown, the entry stores a hash
+    --   of the loaded product. Caching these avoids encoding a child's
+    --   full normal form just to name the parent cache entry.
 
     , _importChainAliases :: Map Chained Chained
     -- ^ Header-normalized identity of a remote import, keyed by the
@@ -416,10 +418,14 @@ data Status = Status
     '_startingContext', '_substitutions', '_remoteImportMode',
     '_verifySemanticHash', and '_semanticCacheMode'.
 
-    Changing '_startingContext' through the lens clears '_importTypes'.
-    Changing '_substitutions' through the lens also clears '_cache' and
-    the other loaded-import maps, because cached values already have
-    substitutions applied. Disk keys include the matching fingerprints.
+    Changing '_startingContext' through the lens clears '_importTypes'
+    and '_merkleHashCache', and drops stored edge hashes from '_cache'.
+    Cached values stay, because they do not depend on the starting
+    context. A parent rebuilt from those values names each child by the
+    loaded product until a fresh edge hash is stored. Changing
+    '_substitutions' through the lens also clears '_cache' and the other
+    loaded-import maps, because cached values already have substitutions
+    applied. Disk keys include the matching fingerprints.
 
     '_verifySemanticHash', '_remoteImportMode', and '_semanticCacheMode'
     change which product is loaded. Setting any of those lenses to a
@@ -660,6 +666,11 @@ startingContext =
                         { _startingContext = x
                         , _merkleContextFingerprint = Nothing
                         , _importTypes = Map.empty
+                        , _merkleHashCache = Map.empty
+                        , _cache =
+                            fmap
+                                (\sem -> sem { importEdgeHash = Nothing })
+                                (_cache s)
                         }
         )
 
