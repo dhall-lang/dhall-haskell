@@ -29,6 +29,9 @@
   in-memory types or products those settings affect. An unnoted `?` records
   the arm that loaded, and a missing arm record no longer chains unused
   imports.
+* A matching `?` fill still keeps the normalized fallback. Other files
+  graft the arm that loaded, without copying and comparing both trees on
+  every cache hit.
 * The language server restores the import cache on collected loads. An
   unnoted `?` is also keyed by its path, so substitutions and repeated
   alternatives still find the arm that loaded. If that arm record is

@@ -312,6 +312,7 @@ loadImportWithSemisemanticCache
         , _resolvingAltSrc = savedAltSrc
         , _resolvingAltExpr = savedAltExpr
         , _altPath = savedAltPath
+        , _keptNormalizedFill = savedFill
         } <- State.get
     -- Nested files do not own the outer `?`.  An alternative inside this
     -- file must not record under that outer span or syntax.
@@ -321,109 +322,116 @@ loadImportWithSemisemanticCache
                 { _resolvingAltSrc = Nothing
                 , _resolvingAltExpr = Nothing
                 , _altPath = []
+                , _keptNormalizedFill = False
                 }
         )
-    (resolvedExpr, twinExpr, _) <-
-        _resolveImports parsedImport
-            `finally`
-                State.modify'
-                    ( \s ->
-                        s
-                            { _resolvingAltSrc = savedAltSrc
-                            , _resolvingAltExpr = savedAltExpr
-                            , _altPath = savedAltPath
-                            }
-                    )
-    Status
-        { _importErrorMode
-        , _insideImportAlt
-        , _collectedImportErrors = errorsAfter
-        , _embeddedHoleCount = holesAfter
-        } <- State.get
-    -- A nested file that recorded import errors, or that inlined a hole from
-    -- an earlier import, is not type-checked or cached.  Those errors are
-    -- already in the list, so this import becomes a hole instead of a second
-    -- message.  Returning it here keeps the sources recorded for this import.
-    -- The hole count matters when the failed import was a cache hit: the
-    -- error list does not grow, but resolving it still embeds the hole.
-    if _importErrorMode == CollectErrors
-        && not _insideImportAlt
-        && (length errorsAfter /= length errorsBefore
-            || holesAfter /= holesBefore)
-        then do
-            hole <- nextPlaceholder
-            return (LoadHole hole)
-        else do
-            Status {..} <- State.get
+    let restoreFill =
+            State.modify' (\s -> s { _keptNormalizedFill = savedFill })
+    -- Keep the fill flag until this file has chosen its semantics. Nested
+    -- loads restore it afterward so a parent fill is not lost.
+    (do
+        (resolvedExpr, twinExpr, _) <-
+            _resolveImports parsedImport
+                `finally`
+                    State.modify'
+                        ( \s ->
+                            s
+                                { _resolvingAltSrc = savedAltSrc
+                                , _resolvingAltExpr = savedAltExpr
+                                , _altPath = savedAltPath
+                                }
+                        )
+        Status
+            { _importErrorMode
+            , _insideImportAlt
+            , _collectedImportErrors = errorsAfter
+            , _embeddedHoleCount = holesAfter
+            } <- State.get
+        -- A nested file that recorded import errors, or that inlined a hole from
+        -- an earlier import, is not type-checked or cached.  Those errors are
+        -- already in the list, so this import becomes a hole instead of a second
+        -- message.  Returning it here keeps the sources recorded for this import.
+        -- The hole count matters when the failed import was a cache hit: the
+        -- error list does not grow, but resolving it still embeds the hole.
+        if _importErrorMode == CollectErrors
+            && not _insideImportAlt
+            && (length errorsAfter /= length errorsBefore
+                || holesAfter /= holesBefore)
+            then do
+                hole <- nextPlaceholder
+                return (LoadHole hole)
+            else do
+                Status {..} <- State.get
 
-            -- Cache key: the syntax resolution kept, hashes of the products
-            -- that loaded, and ordered fingerprints of the starting context
-            -- and substitutions. Unused `?` arms are dropped first so key
-            -- construction does not chain or fetch them. If the kept arm is
-            -- unknown, skip the disk cache rather than key unused syntax,
-            -- and name this file by the product that loaded so a parent key
-            -- still changes when that product changes.
-            maybeChosen <- chooseResolvedArm import_ parsedImport
+                -- Cache key: the syntax resolution kept, hashes of the products
+                -- that loaded, and ordered fingerprints of the starting context
+                -- and substitutions. Unused `?` arms are dropped first so key
+                -- construction does not chain or fetch them. If the kept arm is
+                -- unknown, skip the disk cache rather than key unused syntax,
+                -- and name this file by the product that loaded so a parent key
+                -- still changes when that product changes.
+                maybeChosen <- chooseResolvedArm import_ parsedImport
 
-            importSemantics0 <- case maybeChosen of
-                Nothing -> do
-                    loaded <-
-                        typecheckFromSource
-                            parsedImport
-                            resolvedExpr
-                            twinExpr
-                            Nothing
-                    rememberLoadedProductEdge import_ loaded
-                    return loaded
-                Just chosenImport -> do
-                    semisemanticHash <-
-                        computeMerkleSemisemanticHash import_ chosenImport
-
-                    zoom merkleHashCache
-                        (State.modify' (Dhall.Map.insert import_ semisemanticHash))
-
-                    mCached <-
-                        zoom cacheWarning
-                            (fetchFromSemisemanticCache _reportWarning semisemanticHash)
-
-                    case mCached of
-                        Just (SemisemanticCachedType bytesStrict) -> do
-                            case decodeCachedType bytesStrict of
-                                Just typ -> do
-                                    logWhen _logImport LogImport ("Semisemantic cache hit (typecheck skipped): " <> prettyChained import_)
-                                    Status { _stack = stackHere } <- State.get
-                                    zoom importTypes
-                                        (State.modify'
-                                            (Dhall.Map.insert (NonEmpty.head stackHere) typ))
-                                    finishTypecheckedImport parsedImport resolvedExpr twinExpr
-                                Nothing ->
-                                    recomputeWellTypedHit
-                                        semisemanticHash
-                                        parsedImport
-                                        resolvedExpr
-                                        twinExpr
-                                        mCached
-
-                        Just SemisemanticWellTyped -> do
-                            -- A tag-1 hit stored no type.  `recomputeWellTypedHit`
-                            -- may still type-check this file from its children.
-                            logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
-                            recomputeWellTypedHit
-                                semisemanticHash
-                                parsedImport
-                                resolvedExpr
-                                twinExpr
-                                mCached
-
-                        -- Missing, corrupt, or unrecognized payload: miss path.
-                        _ ->
+                importSemantics0 <- case maybeChosen of
+                    Nothing -> do
+                        loaded <-
                             typecheckFromSource
                                 parsedImport
                                 resolvedExpr
                                 twinExpr
-                                (Just semisemanticHash)
+                                Nothing
+                        rememberLoadedProductEdge import_ loaded
+                        return loaded
+                    Just chosenImport -> do
+                        semisemanticHash <-
+                            computeMerkleSemisemanticHash import_ chosenImport
 
-            return importSemantics0
+                        zoom merkleHashCache
+                            (State.modify' (Dhall.Map.insert import_ semisemanticHash))
+
+                        mCached <-
+                            zoom cacheWarning
+                                (fetchFromSemisemanticCache _reportWarning semisemanticHash)
+
+                        case mCached of
+                            Just (SemisemanticCachedType bytesStrict) -> do
+                                case decodeCachedType bytesStrict of
+                                    Just typ -> do
+                                        logWhen _logImport LogImport ("Semisemantic cache hit (typecheck skipped): " <> prettyChained import_)
+                                        Status { _stack = stackHere } <- State.get
+                                        zoom importTypes
+                                            (State.modify'
+                                                (Dhall.Map.insert (NonEmpty.head stackHere) typ))
+                                        finishTypecheckedImport parsedImport resolvedExpr twinExpr
+                                    Nothing ->
+                                        recomputeWellTypedHit
+                                            semisemanticHash
+                                            parsedImport
+                                            resolvedExpr
+                                            twinExpr
+                                            mCached
+
+                            Just SemisemanticWellTyped -> do
+                                -- A tag-1 hit stored no type.  `recomputeWellTypedHit`
+                                -- may still type-check this file from its children.
+                                logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
+                                recomputeWellTypedHit
+                                    semisemanticHash
+                                    parsedImport
+                                    resolvedExpr
+                                    twinExpr
+                                    mCached
+
+                            -- Missing, corrupt, or unrecognized payload: miss path.
+                            _ ->
+                                typecheckFromSource
+                                    parsedImport
+                                    resolvedExpr
+                                    twinExpr
+                                    (Just semisemanticHash)
+
+                return importSemantics0
+        ) `finally` restoreFill
   where
     typecheckFromSource parsedImport resolvedExpr twinExpr maybeHash = do
         Status {..} <- State.get

@@ -408,6 +408,12 @@ data Status = Status
     --   from the current node toward the root of the file.  The head is the
     --   innermost index.  A 'Note' is transparent.  Nested file loads and
     --   header loads reset this to @[]@.
+
+    , _keptNormalizedFill :: Bool
+    -- ^ 'True' when a matching @missing sha256:… ? fallback@ fill replaced
+    --   this file's inlined tree with the beta-normal form.  Grafting the
+    --   parsed fallback would restore the delayed child.  Nested file loads
+    --   and header loads save and restore this flag.
     }
 
 {- Reusing 'Status' fields across loads
@@ -585,6 +591,8 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
     _resolvingAltExpr = Nothing
 
     _altPath = []
+
+    _keptNormalizedFill = False
 
 -- | Lens from a `Status` to its `_stack` field
 stack :: Lens' Status (NonEmpty Chained)

@@ -515,7 +515,7 @@ finishTypecheckedImport
     -> Expr Src ImportRef
     -> StateT Status IO LoadResult
 finishTypecheckedImport parsedImport resolvedExpr twinExpr = do
-    Status { _stack } <- State.get
+    Status { _stack, _keptNormalizedFill } <- State.get
     let parent = NonEmpty.head _stack
     -- Graft the arm resolution kept. Walking the original parsed tree would
     -- chain unused alternatives and could load their headers. If the kept
@@ -525,27 +525,22 @@ finishTypecheckedImport parsedImport resolvedExpr twinExpr = do
     -- tree with the normalized fallback. Grafting the parsed fallback would
     -- restore the delayed child and lose that normal form, so an imported
     -- Prelude wrapper would type-check from the child's annotation instead
-    -- of the filled lambda.
-    maybeChosen <- chooseResolvedArm parent parsedImport
-
-    substitutedResolved <-
-        applyStatusSubstitutions (holeFree resolvedExpr)
-    let resolvedSemantics = Core.denote substitutedResolved
-
+    -- of the filled lambda. Comparing the grafted tree with the inlined
+    -- tree on every file copies both trees, including on a cache hit.
     semantics <-
-        case maybeChosen of
-            Just chosen -> do
-                grafted <-
-                    sharedImportValue
-                        parent
-                        chosen
-                        (holeFree resolvedExpr)
-                        twinExpr
-                if grafted == resolvedSemantics
-                    then return grafted
-                    else return resolvedSemantics
-            Nothing ->
-                return resolvedSemantics
+        if _keptNormalizedFill
+            then denoteResolved resolvedExpr
+            else do
+                maybeChosen <- chooseResolvedArm parent parsedImport
+                case maybeChosen of
+                    Just chosen ->
+                        sharedImportValue
+                            parent
+                            chosen
+                            (holeFree resolvedExpr)
+                            twinExpr
+                    Nothing ->
+                        denoteResolved resolvedExpr
 
     return
         ( LoadOk ImportSemantics
@@ -554,6 +549,11 @@ finishTypecheckedImport parsedImport resolvedExpr twinExpr = do
             , importEdgeHash = Nothing
             }
         )
+  where
+    denoteResolved expr = do
+        substitutedResolved <-
+            applyStatusSubstitutions (holeFree expr)
+        return (Core.denote substitutedResolved)
 
 -- | Rebuild a denoted type error with annotated substitution values.
 --

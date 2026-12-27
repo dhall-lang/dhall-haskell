@@ -187,6 +187,7 @@ normalizeHeadersIn url@URL { headers = Just headersExpression } = do
         , _resolvingAltSrc = savedAltSrc
         , _resolvingAltExpr = savedAltExpr
         , _altPath = savedAltPath
+        , _keptNormalizedFill = savedFill
         } <- State.get
     -- Keep the outer load's shared-evaluation flag.  `loadWith` would turn it
     -- off, cache the header file with no body, and a later code import of
@@ -199,6 +200,7 @@ normalizeHeadersIn url@URL { headers = Just headersExpression } = do
                 { _resolvingAltSrc = Nothing
                 , _resolvingAltExpr = Nothing
                 , _altPath = []
+                , _keptNormalizedFill = False
                 }
         )
     loadedExpr <-
@@ -210,6 +212,7 @@ normalizeHeadersIn url@URL { headers = Just headersExpression } = do
                             { _resolvingAltSrc = savedAltSrc
                             , _resolvingAltExpr = savedAltExpr
                             , _altPath = savedAltPath
+                            , _keptNormalizedFill = savedFill
                             }
                     )
     let handler (e :: SomeException) = throwMissingImport (Imported _stack e)
@@ -512,6 +515,7 @@ In any expression `p ? q` the opportunistic caching rule says:
                                     -- semantic-cache hit still returns the alpha names
                                     -- stored on disk.
                                     let normalForm = asInlined (Core.renote normalized)
+                                    State.modify' (\s -> s { _keptNormalizedFill = True })
                                     return (normalForm, retwin normalForm, False)
                                 else
                                     return (inlined, shared, copied)
