@@ -109,6 +109,7 @@ getTests = do
                 , nestedLoadWithThenSharedNormalizes
                 , urlHeadersThenCodeImportNormalizes
                 , merkleHashRestoredOnCacheReuse
+                , merkleHashRestoredOnRawCacheReuse
                 , hashedImportIntegrityOnSharedPath
                 , opportunisticFillWritesSemanticCache
                 , resolveWithoutBodiesFillsSemanticCache
@@ -602,6 +603,68 @@ merkleHashRestoredOnCacheReuse =
                             (not (null filesAfterFirst))
                         -- Keep the child in memory, but drop the parent so the
                         -- reload has to rebuild the parent's disk-cache key.
+                        let withoutParent =
+                                Map.fromList
+                                    [ (chained, sem)
+                                    | (chained, sem) <-
+                                        Map.toList (Import._cache firstStatus)
+                                    , let Import.Chained imp = chained
+                                    , not
+                                        ( "parent.dhall"
+                                            `Text.isInfixOf` Import.prettyImport imp
+                                        )
+                                    ]
+                            reused =
+                                (Import.emptyStatus dir)
+                                    { Import._cache = withoutParent
+                                    , Import._importTypes = Import._importTypes firstStatus
+                                    , Import._graph = Import._graph firstStatus
+                                    }
+                        _ <-
+                            State.runStateT
+                                (Import.loadWithShared parentParsed)
+                                reused
+                        filesAfterReuse <- cacheFiles cacheDir
+                        List.sort filesAfterReuse
+                            Tasty.HUnit.@?= List.sort filesAfterFirst
+
+-- | Restored edge hashes must also cover raw imports, not only Code.
+merkleHashRestoredOnRawCacheReuse :: TestTree
+merkleHashRestoredOnRawCacheReuse =
+    Tasty.HUnit.testCase "memory-cache reuse restores a raw import disk-cache key" $
+        Temp.withSystemTempDirectory "dhall-merkle-raw-cache" $ \cacheDir ->
+            Temp.withSystemTempDirectory "dhall-merkle-raw-src" $ \dir -> do
+                originalCache <- lookupEnv "XDG_CACHE_HOME"
+                Exception.bracket
+                    (setEnv "XDG_CACHE_HOME" cacheDir)
+                    (\_ ->
+                        maybe
+                            (unsetEnv "XDG_CACHE_HOME")
+                            (setEnv "XDG_CACHE_HOME")
+                            originalCache)
+                    $ \_ -> do
+                        ByteString.Char8.writeFile (dir </> "note.txt") "abc"
+                        Text.IO.writeFile
+                            (dir </> "parent.dhall")
+                            "{ x = ./note.txt as Text }\n"
+                        parentParsed <-
+                            Core.throws
+                                (Parser.exprFromText "(test)" "./parent.dhall\n")
+                        let status0 = Import.emptyStatus dir
+                        (_, firstStatus) <-
+                            State.runStateT
+                                (Import.loadWithShared parentParsed)
+                                status0
+                        let cacheFiles dir' = do
+                                let disk = dir' </> "dhall-haskell-v2"
+                                exists <- Directory.doesDirectoryExist disk
+                                if exists
+                                    then Directory.listDirectory disk
+                                    else pure []
+                        filesAfterFirst <- cacheFiles cacheDir
+                        Tasty.HUnit.assertBool
+                            "first raw-parent load should write a semisemantic cache entry"
+                            (not (null filesAfterFirst))
                         let withoutParent =
                                 Map.fromList
                                     [ (chained, sem)

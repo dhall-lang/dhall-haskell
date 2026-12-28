@@ -14,6 +14,8 @@ module Dhall.Import.Check
     , typecheckLoaded
     , typecheckLoadedBounded
     , chooseResolvedArm
+    , exprHasImportAlt
+    , typecheckChosenImports
     , recordResolvedAlt
     , storeChildImportType
     , recomputeWellTypedHit
@@ -23,6 +25,8 @@ module Dhall.Import.Check
     , cachedImportType
     ) where
 
+import Control.Applicative        ((<|>))
+import Control.Monad              (zipWithM)
 import Control.Monad.Trans.State.Strict (StateT)
 import Data.Void                  (Void)
 import Dhall.Import.Cache
@@ -30,7 +34,7 @@ import Dhall.Import.Cache
     , encodeExpression
     , writeToSemisemanticCache
     )
-import Dhall.Import.Chain         (chainImport)
+import Dhall.Import.Chain         (chainImportQuietly)
 import Dhall.Import.Errors        (Imported (..), throwMissingImport)
 import Dhall.Import.Shared
     ( LoadResult (..)
@@ -44,14 +48,16 @@ import Dhall.Import.Subst
     , startingTypingContext
     )
 import Dhall.Import.Types
-    ( Chained
+    ( Chained (..)
     , ImportHole
     , ImportRef
     , ImportSemantics (..)
     , NormalizationStatus (..)
     , ResolvedAltArm (..)
+    , ResolvedAltKey (..)
     , Status (..)
     , cacheWarning
+    , extendAltPath
     , importTypes
     , logWhen
     , prettyChained
@@ -113,8 +119,34 @@ typecheckWithAlreadyCheckedImportsBounded
     -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void, Bool)))
 typecheckWithAlreadyCheckedImportsBounded budget starting parsed = do
     Status { _stack } <- State.get
+    maybeChosen <- chooseResolvedArm (NonEmpty.head _stack) parsed
+    case maybeChosen of
+        Nothing ->
+            return Nothing
+        Just chosen ->
+            typecheckChosenImportsBounded budget starting chosen
+
+-- | Type-check a file whose unused @?@ arms have already been dropped.
+--
+--   The loader chooses those arms once, then reuses that tree for the cache
+--   key, this check, and grafting.  Public checkers still choose from the
+--   parsed expression.
+typecheckChosenImports
+    :: Dhall.Context.Context (Expr Src Void)
+    -> Expr Src Import
+    -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void)))
+typecheckChosenImports starting chosen = do
+    checked <- typecheckChosenImportsBounded Nothing starting chosen
+    return (fmap (fmap fst) checked)
+
+typecheckChosenImportsBounded
+    :: Maybe Int
+    -> Dhall.Context.Context (Expr Src Void)
+    -> Expr Src Import
+    -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void, Bool)))
+typecheckChosenImportsBounded budget starting chosen = do
+    Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
-    chosen <- chooseResolvedArm parent parsed
     available <- childrenCached parent chosen
     if not available
         then return Nothing
@@ -185,8 +217,20 @@ typecheckParsedInContext
     -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void)))
 typecheckParsedInContext ctx parsed = do
     Status { _stack } <- State.get
+    maybeChosen <- chooseResolvedArm (NonEmpty.head _stack) parsed
+    case maybeChosen of
+        Nothing ->
+            return Nothing
+        Just chosen ->
+            typecheckChosenInContext ctx chosen
+
+typecheckChosenInContext
+    :: Dhall.TypeCheck.TypingContext Src
+    -> Expr Src Import
+    -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void)))
+typecheckChosenInContext ctx chosen = do
+    Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
-    chosen <- chooseResolvedArm parent parsed
     available <- childrenCached parent chosen
     if not available
         then return Nothing
@@ -311,7 +355,7 @@ importCheckEnvironment parent expr = do
                 )
   where
     importRow parentImport imp = do
-        child <- chainImport parentImport imp
+        child <- chainImportQuietly parentImport imp
         Status { _cache } <- State.get
         case Dhall.Map.lookup child _cache of
             Nothing ->
@@ -337,34 +381,155 @@ embedTyper types imp =
 --
 --   The parsed expression still contains both arms.  When resolution recorded
 --   which arm it kept, that record is used.  The key is the file that
---   contains the alternative and that alternative's source span.  Otherwise
---   the arm that loaded is the one whose imports are all in the cache.
---   Checking the other arm would require imports that were never fetched,
---   and the caller would then type-check the inlined file instead.
-chooseResolvedArm :: Chained -> Expr Src Import -> StateT Status IO (Expr Src Import)
-chooseResolvedArm parent (Note src expr) = do
-    Status { _resolvedAlts } <- State.get
-    case (Core.shallowDenote expr, Dhall.Map.lookup (parent, src) _resolvedAlts) of
-        (ImportAlt left _, Just KeptLeftArm) ->
-            Note src <$> chooseResolvedArm parent left
-        (ImportAlt _ right, Just KeptRightArm) ->
-            Note src <$> chooseResolvedArm parent right
-        _ ->
-            Note src <$> chooseResolvedArm parent expr
-chooseResolvedArm parent (ImportAlt left right) = do
-    chosenLeft <- chooseResolvedArm parent left
-    ready <- childrenCached parent chosenLeft
-    if ready
-        then return chosenLeft
-        else chooseResolvedArm parent right
-chooseResolvedArm parent expr =
-    Syntax.subExpressions (chooseResolvedArm parent) expr
+--   contains the alternative and that alternative's path from the root of
+--   the file, then its source span, then its syntax.  Path is preferred so
+--   two alternatives that share a dummy source span still keep distinct
+--   arms.  If no record exists, the choice is unknown: this returns
+--   'Nothing' instead of guessing from cache membership.  The caller then
+--   type-checks the inlined file, and the loader skips the semisemantic
+--   cache rather than keying unused syntax.
+--
+--   A file with no @?@ is already the syntax resolution kept, so this
+--   returns that tree without rebuilding it.  Recorded arms are looked up
+--   only at an actual @?@.
+chooseResolvedArm
+    :: Chained -> Expr Src Import -> StateT Status IO (Maybe (Expr Src Import))
+chooseResolvedArm parent expr
+    | not (exprHasImportAlt expr) =
+        return (Just expr)
+    | otherwise =
+        fmap (fmap snd) (chooseResolvedArmAt parent [] expr)
 
+-- | 'True' when the expression still contains a @?@.
+exprHasImportAlt :: Expr Src Import -> Bool
+exprHasImportAlt expression =
+    case Core.shallowDenote expression of
+        ImportAlt _ _ ->
+            True
+        other ->
+            foldr
+                (\child found -> found || exprHasImportAlt child)
+                False
+                (toListOf Syntax.subExpressions other)
+
+-- | Choose recorded arms under @path@.
+--
+--   The 'Bool' is 'True' when the returned tree is the original expression.
+--   A parent shares that original node when every child is unchanged, so a
+--   subtree with no remaining @?@ is not copied.
+chooseResolvedArmAt
+    :: Chained
+    -> [Int]
+    -> Expr Src Import
+    -> StateT Status IO (Maybe (Bool, Expr Src Import))
+chooseResolvedArmAt parent path (Note src expr) =
+    case Core.shallowDenote expr of
+        ImportAlt left right -> do
+            chosen <-
+                chooseRecordedAlt
+                    parent
+                    path
+                    (Just src)
+                    (ImportAlt left right)
+                    left
+                    right
+            return
+                ( (\(_, chosenExpr) -> (False, Note src chosenExpr))
+                    <$> chosen
+                )
+        _ -> do
+            chosen <- chooseResolvedArmAt parent path expr
+            return $ case chosen of
+                Nothing ->
+                    Nothing
+                Just (True, _) ->
+                    Just (True, Note src expr)
+                Just (False, chosenExpr) ->
+                    Just (False, Note src chosenExpr)
+chooseResolvedArmAt parent path alt@(ImportAlt left right) = do
+    chosen <- chooseRecordedAlt parent path Nothing alt left right
+    -- The kept arm is a different node from the @?@, so the parent must
+    -- rebuild even when that arm itself was shared.
+    return ((\(_, chosenExpr) -> (False, chosenExpr)) <$> chosen)
+chooseResolvedArmAt parent path expr = do
+    let children = toListOf Syntax.subExpressions expr
+    chosenChildren <-
+        zipWithM
+            ( \index child ->
+                chooseResolvedArmAt parent (extendAltPath index path) child
+            )
+            [0 ..]
+            children
+    case sequence chosenChildren of
+        Nothing ->
+            return Nothing
+        Just pairs
+            | all fst pairs ->
+                return (Just (True, expr))
+            | otherwise -> do
+                rebuilt <-
+                    (`State.evalStateT` map snd pairs) $
+                        Syntax.subExpressions (\_ -> nextChosen) expr
+                return (Just (False, rebuilt))
+  where
+    nextChosen :: StateT [Expr Src Import] (StateT Status IO) (Expr Src Import)
+    nextChosen = do
+        remaining <- State.get
+        case remaining of
+            chosen : rest -> do
+                State.put rest
+                return chosen
+            [] ->
+                State.lift $
+                    Core.internalError
+                        "Dhall.Import.Check.chooseResolvedArmAt: child order"
+
+chooseRecordedAlt
+    :: Chained
+    -> [Int]
+    -> Maybe Src
+    -> Expr Src Import
+    -> Expr Src Import
+    -> Expr Src Import
+    -> StateT Status IO (Maybe (Bool, Expr Src Import))
+chooseRecordedAlt parent path src alt left right = do
+    recorded <- lookupResolvedAlt parent path src (Just alt)
+    case recorded of
+        Just KeptLeftArm ->
+            chooseResolvedArmAt parent (extendAltPath 0 path) left
+        Just KeptRightArm ->
+            chooseResolvedArmAt parent (extendAltPath 1 path) right
+        Nothing ->
+            return Nothing
+
+lookupResolvedAlt
+    :: Chained
+    -> [Int]
+    -> Maybe Src
+    -> Maybe (Expr Src Import)
+    -> StateT Status IO (Maybe ResolvedAltArm)
+lookupResolvedAlt parent path src alt = do
+    Status { _resolvedAlts } <- State.get
+    let bySrc =
+            src >>= \note ->
+                Dhall.Map.lookup (parent, ResolvedAltSrc note) _resolvedAlts
+        byPath =
+            Dhall.Map.lookup (parent, ResolvedAltPath path) _resolvedAlts
+        byExpr =
+            alt >>= \expr ->
+                Dhall.Map.lookup (parent, ResolvedAltExpr expr) _resolvedAlts
+    return (byPath <|> bySrc <|> byExpr)
+
+-- | Cache membership after resolution, without chaining again.
+--
+--   A remote import is stored under its header-normalized identity.
+--   '_importChainAliases' maps the identity before that normalization onto
+--   the stored key.  Re-chaining here could reject a remote or evaluate
+--   headers that resolution already handled.
 childrenCached :: Chained -> Expr Src Import -> StateT Status IO Bool
 childrenCached parent expr = do
     Status { _cache } <- State.get
-    let embeds = importsOf expr
-    chained <- mapM (chainImport parent) embeds
+    chained <- mapM (chainImportQuietly parent) (importsOf expr)
     return (all (`Dhall.Map.member` _cache) chained)
 
 importsOf :: Expr Src Import -> [Import]
@@ -377,38 +542,53 @@ embedsHaveTypes :: Map.Map Import (Expr Src Void) -> Expr Src Import -> Bool
 embedsHaveTypes types expr =
     all (`Map.member` types) (importsOf expr)
 
--- | Remember which arm of @?@ resolution kept, when that alternative has a
---   source span.  The record is keyed by the file currently being resolved
---   and that span.
+-- | Remember which arm of @?@ resolution kept.  A noted alternative is
+--   keyed by its source span.  Every alternative is also keyed by its
+--   path from the root of the file and by its syntax.
 recordResolvedAlt :: ResolvedAltArm -> StateT Status IO ()
 recordResolvedAlt arm = do
-    Status { _resolvingAltSrc, _stack } <- State.get
-    case _resolvingAltSrc of
-        Nothing ->
-            return ()
-        Just src ->
-            State.modify'
-                ( \s ->
-                    s
-                        { _resolvedAlts =
-                            Dhall.Map.insert
-                                (NonEmpty.head _stack, src)
-                                arm
-                                (_resolvedAlts s)
-                        }
-                )
+    Status { _resolvingAltSrc, _resolvingAltExpr, _altPath, _stack } <- State.get
+    let parent = NonEmpty.head _stack
+        insertKey key alts =
+            Dhall.Map.insert (parent, key) arm alts
+        withSrc alts =
+            case _resolvingAltSrc of
+                Nothing ->
+                    alts
+                Just src ->
+                    insertKey (ResolvedAltSrc src) alts
+        withPath alts =
+            insertKey (ResolvedAltPath _altPath) alts
+        withExpr alts =
+            case _resolvingAltExpr of
+                Nothing ->
+                    alts
+                Just expr ->
+                    insertKey (ResolvedAltExpr expr) alts
+    State.modify'
+        (\s -> s { _resolvedAlts = withExpr (withPath (withSrc (_resolvedAlts s))) })
 
 -- | Reuse the type of the one import this file contains.
 --
---   Does not type-check the inlined child.  The child was loaded first, so
---   its type is already in '_importTypes' when this file is a cache hit or a
---   fresh single-import shortcut.
+--   The child was loaded first.  Its type is taken from '_importTypes' when
+--   present, otherwise inferred from the cached value.  Raw children now
+--   record their types at load time, so a wrapper can store tag 3.
 storeChildImportType :: Import -> StateT Status IO ()
 storeChildImportType imp = do
-    Status { _stack, _importTypes } <- State.get
+    Status { _stack, _cache, _importTypes } <- State.get
     let here = NonEmpty.head _stack
-    child <- chainImport here imp
-    case Dhall.Map.lookup child _importTypes of
+    child <- chainImportQuietly here imp
+    maybeTyp <-
+        case Dhall.Map.lookup child _importTypes of
+            Just typ ->
+                return (Just typ)
+            Nothing ->
+                case Dhall.Map.lookup child _cache of
+                    Just sem ->
+                        Just <$> cachedImportType child sem
+                    Nothing ->
+                        return Nothing
+    case maybeTyp of
         Nothing ->
             return ()
         Just typ ->
@@ -419,34 +599,63 @@ storeChildImportType imp = do
 recomputeWellTypedHit
     :: Dhall.Crypto.SHA256Digest
     -> Expr Src Import
+    -> Maybe (Expr Src Import)
     -> Expr Src ImportHole
     -> Expr Src ImportRef
+    -> Maybe SemisemanticPayload
     -> StateT Status IO LoadResult
-recomputeWellTypedHit semisemanticHash parsedImport resolvedExpr twinExpr = do
+recomputeWellTypedHit
+    semisemanticHash
+    parsedImport
+    maybeChosen
+    resolvedExpr
+    twinExpr
+    previous = do
     case Core.shallowDenote parsedImport of
         Embed imp ->
             storeChildImportType imp
         _ ->
-            storeCompositionalImportType parsedImport
-    writeCurrentImportType semisemanticHash
-    finishTypecheckedImport parsedImport resolvedExpr twinExpr
+            case maybeChosen of
+                Just chosen ->
+                    storeCompositionalImportType chosen
+                Nothing ->
+                    return ()
+    upgradeSemisemanticEntry semisemanticHash previous
+    finishTypecheckedImport maybeChosen resolvedExpr twinExpr
 
 -- | Semantics of a type-checked file, sharing each child that is already
 --   denoted.  Denoting the inlined tree instead would copy those children.
 finishTypecheckedImport
-    :: Expr Src Import
+    :: Maybe (Expr Src Import)
     -> Expr Src ImportHole
     -> Expr Src ImportRef
     -> StateT Status IO LoadResult
-finishTypecheckedImport parsedImport resolvedExpr twinExpr = do
-    Status { _stack } <- State.get
-
+finishTypecheckedImport maybeChosen resolvedExpr twinExpr = do
+    Status { _stack, _keptNormalizedFill } <- State.get
+    let parent = NonEmpty.head _stack
+    -- Graft the arm resolution kept. The loader already dropped unused
+    -- alternatives, so this reuses that tree. If the kept arm is unknown,
+    -- keep the already inlined tree.
+    --
+    -- A matching @missing sha256:… ? fallback@ fill replaces the inlined
+    -- tree with the normalized fallback. Grafting the parsed fallback would
+    -- restore the delayed child and lose that normal form, so an imported
+    -- Prelude wrapper would type-check from the child's annotation instead
+    -- of the filled lambda. Comparing the grafted tree with the inlined
+    -- tree on every file copies both trees, including on a cache hit.
     semantics <-
-        sharedImportValue
-            (NonEmpty.head _stack)
-            parsedImport
-            (holeFree resolvedExpr)
-            twinExpr
+        if _keptNormalizedFill
+            then denoteResolved resolvedExpr
+            else
+                case maybeChosen of
+                    Just chosen ->
+                        sharedImportValue
+                            parent
+                            chosen
+                            (holeFree resolvedExpr)
+                            twinExpr
+                    Nothing ->
+                        denoteResolved resolvedExpr
 
     return
         ( LoadOk ImportSemantics
@@ -455,6 +664,11 @@ finishTypecheckedImport parsedImport resolvedExpr twinExpr = do
             , importEdgeHash = Nothing
             }
         )
+  where
+    denoteResolved expr = do
+        substitutedResolved <-
+            applyStatusSubstitutions (holeFree expr)
+        return (Core.denote substitutedResolved)
 
 -- | Rebuild a denoted type error with annotated substitution values.
 --
@@ -516,27 +730,53 @@ graftContext parent context = do
 -- | Write this file's type when we have one.  Otherwise record that it
 --   type-checks, which is all an older cache entry stored.
 writeCurrentImportType :: Dhall.Crypto.SHA256Digest -> StateT Status IO ()
-writeCurrentImportType semisemanticHash = do
+writeCurrentImportType semisemanticHash =
+    upgradeSemisemanticEntry semisemanticHash Nothing
+
+-- | Own the valid disk payload transitions for one cache key.
+--
+-- A recovered type is written as tag 3. A first miss with no type is written
+-- as tag 1. A tag-1 hit that still cannot recover a type is left unchanged,
+-- so a warm run does not rewrite the same marker. An invalid tag-3 body is
+-- replaced: tag 3 when the type is recovered, otherwise tag 1.
+upgradeSemisemanticEntry
+    :: Dhall.Crypto.SHA256Digest
+    -> Maybe SemisemanticPayload
+    -> StateT Status IO ()
+upgradeSemisemanticEntry semisemanticHash previous = do
     Status { _stack, _importTypes, _reportWarning } <- State.get
-    let payload =
-            case Dhall.Map.lookup (NonEmpty.head _stack) _importTypes of
-                Just typ ->
-                    SemisemanticCachedType
+    case Dhall.Map.lookup (NonEmpty.head _stack) _importTypes of
+        Just typ ->
+            zoom cacheWarning
+                ( writeToSemisemanticCache
+                    _reportWarning
+                    semisemanticHash
+                    ( SemisemanticCachedType
                         (encodeExpression (Core.denote typ :: Expr Void Void))
-                Nothing ->
-                    SemisemanticWellTyped
-    zoom cacheWarning
-        (writeToSemisemanticCache _reportWarning semisemanticHash payload)
+                    )
+                )
+        Nothing ->
+            case previous of
+                Just SemisemanticWellTyped ->
+                    return ()
+                _ ->
+                    zoom cacheWarning
+                        ( writeToSemisemanticCache
+                            _reportWarning
+                            semisemanticHash
+                            SemisemanticWellTyped
+                        )
 
 -- | Type-check this file from the types of its children and store the result.
 --
---   A failure leaves the map unchanged.  On a cache hit the file is already
---   known to type-check.
+--   @chosenImport@ must already be the syntax resolution kept.  A failure
+--   leaves the map unchanged.  On a cache hit the file is already known to
+--   type-check.
 storeCompositionalImportType :: Expr Src Import -> StateT Status IO ()
-storeCompositionalImportType parsedImport = do
+storeCompositionalImportType chosenImport = do
     Status { _startingContext, _stack } <- State.get
     logWhen _logTypecheck LogTypecheck ("Typechecking " <> prettyChained (NonEmpty.head _stack))
-    checked <- typecheckWithAlreadyCheckedImports _startingContext parsedImport
+    checked <- typecheckChosenImports _startingContext chosenImport
     case checked of
         Just (Right inferred) ->
             zoom importTypes

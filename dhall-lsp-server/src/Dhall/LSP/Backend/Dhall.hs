@@ -40,7 +40,7 @@ import Control.Monad.Trans.State.Strict (StateT, evalStateT, get, put, runStateT
 import Data.Bifunctor                   (first)
 import Data.IORef                       (IORef, modifyIORef', readIORef)
 import Data.List.NonEmpty               (NonEmpty ((:|)))
-import Data.Maybe                       (isJust)
+import Data.Maybe                       (isJust, isNothing)
 import Data.Text                        (Text)
 import Data.Time.Clock                  (UTCTime, diffUTCTime, getCurrentTime)
 import Data.Void                        (Void)
@@ -59,6 +59,7 @@ import qualified Data.Map.Strict             as Map
 import qualified Data.Set                    as Set
 import qualified Data.Text                   as Text
 import qualified Dhall
+import qualified Dhall.Context
 import qualified Dhall.Core                  as Dhall
 import qualified Dhall.Crypto
 import qualified Dhall.Import                as Import
@@ -117,8 +118,8 @@ type ImportGraph = [Import.Depends]
 --   Code imports may be typechecked but not β-normal; hashed Code imports are
 --   β-normal. By reusing caches we can speed up diagnostics etc. significantly!
 --   A later load restores '_cache', '_importTypes', '_graph', '_importRefs',
---   '_importBodies', '_importRefCount', '_merkleHashCache', and
---   '_resolvedAlts' onto a fresh 'Import.Status'.
+--   '_importBodies', '_importRefCount', '_merkleHashCache',
+--   '_resolvedAlts', and '_importChainAliases' onto a fresh 'Import.Status'.
 data Cache =
     Cache
         { cacheGraph :: ImportGraph
@@ -135,9 +136,23 @@ data Cache =
         , cacheMerkleHashCache :: Dhall.Map.Map Import.Chained Dhall.Crypto.SHA256Digest
         -- ^ Edge hashes restored onto the next 'Status' so a parent rebuilt
         --   from cached children still names the same disk-cache entry.
-        , cacheResolvedAlts :: Dhall.Map.Map (Import.Chained, Src) Import.ResolvedAltArm
+        , cacheResolvedAlts :: Dhall.Map.Map (Import.Chained, Import.ResolvedAltKey) Import.ResolvedAltArm
         -- ^ Arm of @?@ that resolution kept, restored so a later load of a
         --   cached file still type-checks the arm that actually loaded.
+        , cacheImportChainAliases :: Dhall.Map.Map Import.Chained Import.Chained
+        -- ^ Header-normalized identity of each remote import, restored so a
+        --   quiet @?@ fallback can test cache membership without evaluating
+        --   headers.
+        , cacheStartingContext :: Dhall.Context.Context (Expr Src Void)
+        -- ^ Starting context of the load that produced this cache.
+        , cacheSubstitutions :: Dhall.Map.Map Text (Expr Src Void)
+        -- ^ Substitutions of the load that produced this cache.
+        , cacheVerifySemanticHash :: Bool
+        -- ^ Hash-verification setting of the load that produced this cache.
+        , cacheRemoteImportMode :: Import.RemoteImportMode
+        -- ^ Remote-import policy of the load that produced this cache.
+        , cacheSemanticCacheMode :: Import.SemanticCacheMode
+        -- ^ Semantic-cache mode of the load that produced this cache.
         , cacheEval :: Maybe (Import.Status, Expr Src Import.ImportRef)
         -- ^ Shared twin from the last load that did not use a custom
         --   normalizer.  'normalize' evaluates this instead of the inlined
@@ -166,12 +181,23 @@ emptyCache =
         0
         Dhall.Map.empty
         Dhall.Map.empty
+        Dhall.Map.empty
+        Dhall.Context.empty
+        Dhall.Map.empty
+        True
+        Import.AllowRemoteImports
+        Import.UseSemanticCache
         Nothing
 
--- | Invalidate any _unhashed_ imports of the given file. Hashed imports are
---   kept around as per
+-- | Invalidate imports of the given file.
+--
+--   Unhashed imports of that file are always dropped, including @as Text@,
+--   @as Bytes@, and @as Location@.  Hashed imports stay when the cached
+--   load verified hashes, as required by
 --   https://github.com/dhall-lang/dhall-lang/blob/master/standard/imports.md.
---   Transitively invalidates any imports depending on the changed file.
+--   When hash verification was off, a hashed import is a source product, so
+--   it is dropped with the unhashed imports.  Parents that depend on a
+--   dropped import are invalidated transitively.
 invalidate :: FileIdentifier -> Cache -> Cache
 invalidate (FileIdentifier chained) Cache
     { cacheGraph = dependencies
@@ -182,6 +208,12 @@ invalidate (FileIdentifier chained) Cache
     , cacheImportRefCount = refCount
     , cacheMerkleHashCache = merkle
     , cacheResolvedAlts = alts
+    , cacheImportChainAliases = aliases
+    , cacheStartingContext = startingContext
+    , cacheSubstitutions = substitutions
+    , cacheVerifySemanticHash = verifySemanticHash
+    , cacheRemoteImportMode = remoteImportMode
+    , cacheSemanticCacheMode = semanticCacheMode
     } =
   Cache
       { cacheGraph = dependencies'
@@ -202,10 +234,29 @@ invalidate (FileIdentifier chained) Cache
                 | (key@(altFile, _), arm) <- Dhall.Map.toList alts
                 , Set.notMember altFile invalidImports
                 ]
+      , cacheImportChainAliases =
+            Dhall.Map.fromList
+                [ (unresolved, resolved)
+                | (unresolved, resolved) <- Dhall.Map.toList aliases
+                , Set.notMember unresolved invalidImports
+                , Set.notMember resolved invalidImports
+                ]
+      , cacheStartingContext = startingContext
+      , cacheSubstitutions = substitutions
+      , cacheVerifySemanticHash = verifySemanticHash
+      , cacheRemoteImportMode = remoteImportMode
+      , cacheSemanticCacheMode = semanticCacheMode
       , cacheEval = Nothing
       }
   where
-    imports = map Import.parent dependencies ++ map Import.child dependencies
+    imports =
+        Set.toList
+            ( Set.fromList
+                ( map Import.parent dependencies
+                    ++ map Import.child dependencies
+                    ++ Dhall.Map.keys sem
+                )
+            )
 
     adjacencyLists = foldr
                        -- add reversed edges to adjacency lists
@@ -223,10 +274,22 @@ invalidate (FileIdentifier chained) Cache
         do vertex <- vertexFromImport import_
            return (Graph.reachable graph vertex)
 
-    codeImport = Import.chainedChangeMode Dhall.Code chained
-    textImport = Import.chainedChangeMode Dhall.RawText chained
-    invalidImports = Set.fromList $ codeImport : reachableImports codeImport
-                                    ++ textImport : reachableImports textImport
+    sameTarget (Import.Chained left) (Import.Chained right) =
+        Dhall.importType (Dhall.importHashed left)
+            == Dhall.importType (Dhall.importHashed right)
+
+    keepHashed = verifySemanticHash
+
+    droppedDirect =
+        [ import_
+        | import_ <- imports
+        , sameTarget chained import_
+        , not keepHashed || isNothing (Dhall.hash (Dhall.importHashed (Import.chainedImport import_)))
+        ]
+
+    invalidImports =
+        Set.fromList
+            (droppedDirect ++ concatMap reachableImports droppedDirect)
 
     dependencies' = filter (\(Import.Depends parent child) -> Set.notMember parent invalidImports
                                 && Set.notMember child invalidImports) dependencies
@@ -262,7 +325,8 @@ parseWithHeader backend =
 --
 --   The next 'Status' reuses '_graph', '_cache', '_importTypes',
 --   '_importRefs', '_importBodies', '_importRefCount',
---   '_merkleHashCache', and '_resolvedAlts' from the previous load.
+--   '_merkleHashCache', '_resolvedAlts', and '_importChainAliases'
+--   from the previous load.
 load
     :: EvaluateSettings
     -> Import.RemoteImportMode
@@ -333,9 +397,10 @@ loadCollected settings remoteImportMode (FileIdentifier chained) expr cache nega
                set Import.remote (rememberFailure negative (view Import.remote emptyStatus)) .
                set Import.remoteBytes (rememberFailure negative (view Import.remoteBytes emptyStatus)) .
                set Import.stack (chained :| []) .
-               set Import.verifySemanticHash False .
                set Import.importErrorMode Import.CollectErrors
-                 $ restoreSharedCache cache emptyStatus
+                 $ restoreSharedCache cache
+                 $ set Import.verifySemanticHash False
+                   emptyStatus
   let customNormalizer = isJust (view Dhall.normalizer settings)
       resolve
           | customNormalizer = do
@@ -445,6 +510,11 @@ rememberFailure ref remote url = do
                     return result
 
 -- | Copy the reusable import maps from a previous load onto a fresh 'Status'.
+--
+--   Cached values already have substitutions applied, and cached types
+--   depend on the starting context.  A change to either typing environment,
+--   or to hash verification, remote policy, or semantic-cache mode, drops
+--   the maps those settings affect.
 restoreSharedCache :: Cache -> Import.Status -> Import.Status
 restoreSharedCache Cache
     { cacheGraph = graph
@@ -455,17 +525,47 @@ restoreSharedCache Cache
     , cacheImportRefCount = refCount
     , cacheMerkleHashCache = merkle
     , cacheResolvedAlts = alts
-    } status =
-    status
-        { Import._graph = graph
-        , Import._cache = sem
-        , Import._importTypes = types
-        , Import._importRefs = refs
-        , Import._importBodies = bodies
-        , Import._importRefCount = refCount
-        , Import._merkleHashCache = merkle
-        , Import._resolvedAlts = alts
-        }
+    , cacheImportChainAliases = aliases
+    , cacheStartingContext = startingContext
+    , cacheSubstitutions = substitutions
+    , cacheVerifySemanticHash = verifySemanticHash
+    , cacheRemoteImportMode = remoteImportMode
+    , cacheSemanticCacheMode = semanticCacheMode
+    } status
+    | Import._substitutions status /= substitutions
+        || Import._verifySemanticHash status /= verifySemanticHash
+        || Import._remoteImportMode status /= remoteImportMode
+        || Import._semanticCacheMode status /= semanticCacheMode =
+        status
+    | otherwise =
+        let sameContext =
+                Dhall.Context.toList (Import._startingContext status)
+                    == Dhall.Context.toList startingContext
+        in  status
+                { Import._graph = graph
+                , Import._cache =
+                    if sameContext
+                        then sem
+                        else
+                            fmap
+                                (\cached ->
+                                    cached { Import.importEdgeHash = Nothing }
+                                )
+                                sem
+                , Import._importTypes =
+                    if sameContext
+                        then types
+                        else Dhall.Map.empty
+                , Import._importRefs = refs
+                , Import._importBodies = bodies
+                , Import._importRefCount = refCount
+                , Import._merkleHashCache =
+                    if sameContext
+                        then merkle
+                        else Dhall.Map.empty
+                , Import._resolvedAlts = alts
+                , Import._importChainAliases = aliases
+                }
 
 -- | Record the import maps and shared twin produced by a load.
 cacheFromStatus
@@ -482,6 +582,12 @@ cacheFromStatus status twin =
         , cacheImportRefCount = Import._importRefCount status
         , cacheMerkleHashCache = Import._merkleHashCache status
         , cacheResolvedAlts = Import._resolvedAlts status
+        , cacheImportChainAliases = Import._importChainAliases status
+        , cacheStartingContext = Import._startingContext status
+        , cacheSubstitutions = Import._substitutions status
+        , cacheVerifySemanticHash = Import._verifySemanticHash status
+        , cacheRemoteImportMode = Import._remoteImportMode status
+        , cacheSemanticCacheMode = Import._semanticCacheMode status
         , cacheEval = fmap (\shared -> (status, shared)) twin
         }
 

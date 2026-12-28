@@ -16,13 +16,14 @@ import Data.Void                        (Void)
 import Dhall.Src                        (Src)
 import System.FilePath                  (takeDirectory, takeFileName, (</>))
 import Test.Tasty                       (TestTree)
-import Test.Tasty.HUnit                 (assertBool, assertEqual, testCase)
+import Test.Tasty.HUnit                 (assertBool, assertEqual, assertFailure, testCase)
 
 import qualified Data.Text              as Text
 import qualified Dhall
 import qualified Dhall.Core             as Core
 import qualified Dhall.Import           as Import
 import qualified Dhall.Parser           as Parser
+import qualified Dhall.TypeCheck        as TypeCheck
 import qualified Lens.Micro
 import qualified System.Directory       as Directory
 import qualified System.Environment     as Environment
@@ -317,11 +318,12 @@ fillFromUnnormalizedImportTest = withTempCache $ \cacheDir -> do
 
     Directory.removeFile tempFile
 
--- | A matching opportunistic fill must return the same normal form a semantic
--- cache hit would, not the delayed TypecheckedOnly fallback. Otherwise
--- @dhall type@ of Prelude @missing sha256:… ? ./file@ wrappers infers
--- anonymous @∀(_ : A) → B@ types instead of the named binders from the
--- normalized lambda.
+-- | A matching opportunistic fill must return the beta-normal form with the
+--   original binder names, not the delayed TypecheckedOnly fallback and not
+--   the alpha-normalized cache payload. Otherwise @dhall type@ of Prelude
+--   @missing sha256:… ? ./file@ wrappers infers anonymous @∀(_ : A) → B@
+--   types. A later semantic-cache hit still returns the alpha names stored
+--   on disk.
 fillReturnsNormalizedTermTest :: IO ()
 fillReturnsNormalizedTermTest = withTempCache $ \_cacheDir -> do
     let source =
@@ -348,9 +350,55 @@ fillReturnsNormalizedTermTest = withTempCache $ \_cacheDir -> do
     resolved <-
         Import.loadRelativeTo dir Import.UseSemanticCache parsedAlt
 
+    let resolvedNF = Core.denote resolved :: Core.Expr Void Void
+
     assertEqual
         "matching fill should return the beta-normal form"
-        nf
-        (Core.alphaNormalize (Core.denote resolved :: Core.Expr Void Void))
+        (Core.normalize resolvedNF)
+        resolvedNF
+
+    assertEqual
+        "matching fill should keep the original binder name"
+        (Just ("n" :: Text))
+        (lambdaBinder resolvedNF)
+
+    warm <-
+        Import.loadRelativeTo dir Import.UseSemanticCache parsedAlt
+
+    assertEqual
+        "cold fill and warm hit should agree after alpha-normalization"
+        (Core.alphaNormalize resolvedNF)
+        (Core.alphaNormalize (Core.denote warm :: Core.Expr Void Void))
+
+    coldType <- case TypeCheck.typeOf resolved of
+        Left err ->
+            assertFailure ("cold fill type inference failed: " <> show err)
+        Right typ ->
+            return (Core.denote typ)
+    warmType <- case TypeCheck.typeOf warm of
+        Left err ->
+            assertFailure ("warm hit type inference failed: " <> show err)
+        Right typ ->
+            return (Core.denote typ)
+    assertEqual
+        "cold fill should infer the named binder"
+        (Just ("n" :: Text))
+        (piBinder coldType)
+    assertEqual
+        "cold fill and warm hit should infer the same type after alpha-normalization"
+        (Core.alphaNormalize coldType)
+        (Core.alphaNormalize warmType)
 
     Directory.removeFile tempFile
+
+lambdaBinder :: Core.Expr Void Void -> Maybe Text
+lambdaBinder (Core.Lam _ binding _) =
+    Just (Core.functionBindingVariable binding)
+lambdaBinder _ =
+    Nothing
+
+piBinder :: Core.Expr Void Void -> Maybe Text
+piBinder (Core.Pi _ name _ _) =
+    Just name
+piBinder _ =
+    Nothing
