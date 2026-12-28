@@ -18,7 +18,7 @@ import Control.Monad              (foldM, when)
 import Control.Monad.Trans.Class  (lift)
 import Control.Monad.Trans.State.Strict (StateT)
 import Data.Void                  (Void)
-import Dhall.Import.Chain         (chainImport)
+import Dhall.Import.Chain         (chainImportQuietly)
 import Dhall.Import.Types
     ( Chained
     , ImportSemantics (..)
@@ -102,7 +102,8 @@ startingTypingContext context =
 --
 --   Fails when a child was not loaded.  A type error that still mentions
 --   such an import is discarded, and the caller type-checks the inlined
---   tree instead.
+--   tree instead.  Child identities come from resolution aliases, so
+--   grafting does not chain imports or evaluate headers.
 graftDenotedImports
     :: Chained
     -> Expr s Import
@@ -111,7 +112,7 @@ graftDenotedImports parent =
     Syntax.subExpressionsWith replace (graftDenotedImports parent)
   where
     replace imp = do
-        child <- lift (chainImport parent imp)
+        child <- lift (chainImportQuietly parent imp)
         Status { _cache } <- lift State.get
         case Dhall.Map.lookup child _cache of
             Nothing ->

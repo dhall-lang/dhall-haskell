@@ -8,8 +8,9 @@
 
 import Control.Applicative ((<|>))
 import Control.Applicative.Combinators (skipManyTill)
-import Control.Lens                ((^.))
+import Control.Lens                ((^.), set)
 import Control.Monad.IO.Class      (liftIO)
+import Data.IORef                  (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int                    (Int32)
 import Data.Maybe                  (fromJust, isJust)
 import Data.Time.Clock             (diffUTCTime, getCurrentTime)
@@ -86,9 +87,20 @@ import Dhall.LSP.State
     )
 import Dhall.Parser
     ( ParserImplementation (HappyParser, MegaparsecParser)
+    , Src
     )
+import qualified Dhall
+import qualified Dhall.Core
+import qualified Dhall.Import            as Import
 import qualified Dhall.LSP.Backend.Dhall as Backend
 import qualified Dhall.LSP.Handlers      as Handlers
+import qualified Dhall.Map
+import System.Directory
+    ( createDirectoryIfMissing
+    , getTemporaryDirectory
+    , removePathForcibly
+    )
+import System.FilePath                   ((</>))
 import Dhall.Pretty               (CharacterSet (..), ChooseCharacterSet (..))
 import System.Environment          (setEnv)
 import qualified Data.Text       as T
@@ -846,6 +858,7 @@ main = do
   clipText <- testSpec "Clip user text" clipTextSpec
   documentLink <- testSpec "Document links" documentLinkSpec
   logging <- testSpec "Logging" loggingSpec
+  cacheReuse <- testSpec "Collected load cache" cacheReuseSpec
   defaultMain
     ( testGroup "Tests"
         [ diagnostics,
@@ -865,9 +878,125 @@ main = do
           commentTrim,
           clipText,
           documentLink,
-          logging
+          logging,
+          cacheReuse
         ]
     )
+
+cacheReuseSpec :: Spec
+cacheReuseSpec =
+  describe "Dhall.LSP.Backend.Dhall.loadCollected" $ do
+    it "restores the previous import maps on the next collected load" $ do
+      tmp <- getTemporaryDirectory
+      let dir = tmp </> "dhall-lsp-collected-cache"
+      removePathForcibly dir
+      createDirectoryIfMissing True dir
+      writeFile (dir </> "child.dhall") "1\n"
+      parsed <-
+        case Backend.parse HappyParser "./child.dhall\n" of
+          Right expr ->
+            return expr
+          Left _ -> do
+            expectationFailure "failed to parse ./child.dhall"
+            error "failed to parse ./child.dhall"
+      let fileId = Backend.fileIdentifierFromFilePath (dir </> "parent.dhall")
+      logsRef <- newIORef []
+      negative <- newIORef mempty
+      let settings =
+            set Dhall.reportLog (\_ msg -> modifyIORef' logsRef (msg :))
+              . set Dhall.logFlags
+                  (Dhall.defaultLogFlags { Dhall._logImport = True })
+              $ Dhall.defaultEvaluateSettings
+      first <-
+        Backend.loadCollected
+          settings
+          Import.AllowRemoteImports
+          fileId
+          parsed
+          Backend.emptyCache
+          negative
+      firstLogs <- readIORef logsRef
+      writeIORef logsRef []
+      case first of
+        Left _ ->
+          expectationFailure "first collected load failed"
+        Right (cache1, _, _, _) -> do
+          Dhall.Map.size (Backend.cachedSemantics cache1) `shouldSatisfy` (> 0)
+          second <-
+            Backend.loadCollected
+              settings
+              Import.AllowRemoteImports
+              fileId
+              parsed
+              cache1
+              negative
+          secondLogs <- readIORef logsRef
+          case second of
+            Left _ ->
+              expectationFailure "second collected load failed"
+            Right (cache2, _, _, _) -> do
+              Dhall.Map.size (Backend.cachedSemantics cache2) `shouldSatisfy` (> 0)
+              let resolving = T.isInfixOf "Resolving "
+              length (filter resolving firstLogs)
+                `shouldSatisfy` (> 0)
+              length (filter resolving secondLogs)
+                `shouldSatisfy` (== 0)
+      removePathForcibly dir
+    it "reloads a hashed child after that file changes when verification is off" $ do
+      tmp <- getTemporaryDirectory
+      let dir = tmp </> "dhall-lsp-unverified-hashed-child"
+      removePathForcibly dir
+      createDirectoryIfMissing True dir
+      writeFile (dir </> "child.dhall") "1\n"
+      childNF <- Dhall.inputExpr "1"
+      let hashCode =
+            Import.hashExpressionToCode
+              (Dhall.Core.alphaNormalize (Dhall.Core.denote childNF))
+      parsed <-
+        case Backend.parse
+          HappyParser
+          ("./child.dhall " <> hashCode <> "\n") of
+          Right expr ->
+            return expr
+          Left _ -> do
+            expectationFailure "failed to parse hashed child import"
+            error "failed to parse hashed child import"
+      let parentId = Backend.fileIdentifierFromFilePath (dir </> "parent.dhall")
+          childId = Backend.fileIdentifierFromFilePath (dir </> "child.dhall")
+      negative <- newIORef mempty
+      first <-
+        Backend.loadCollected
+          Dhall.defaultEvaluateSettings
+          Import.AllowRemoteImports
+          parentId
+          parsed
+          Backend.emptyCache
+          negative
+      case first of
+        Left _ ->
+          expectationFailure "first hashed collected load failed"
+        Right (cache1, loaded1, _, _) -> do
+          Dhall.Core.normalize loaded1
+            `shouldBe` (Dhall.Core.NaturalLit 1 :: Dhall.Core.Expr Src Import.ImportHole)
+          writeFile (dir </> "child.dhall") "\"hello\"\n"
+          let cache2 = Backend.invalidate childId cache1
+          second <-
+            Backend.loadCollected
+              Dhall.defaultEvaluateSettings
+              Import.AllowRemoteImports
+              parentId
+              parsed
+              cache2
+              negative
+          case second of
+            Left _ ->
+              expectationFailure "second hashed collected load failed"
+            Right (_, loaded2, _, _) ->
+              Dhall.Core.normalize loaded2
+                `shouldBe` ( Dhall.Core.TextLit (Dhall.Core.Chunks [] "hello")
+                              :: Dhall.Core.Expr Src Import.ImportHole
+                           )
+      removePathForcibly dir
 
 -- | Send a command and read the document once its workspace edit is applied.
 --

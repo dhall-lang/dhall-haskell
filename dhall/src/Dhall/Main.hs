@@ -48,10 +48,8 @@ import Dhall.Import
     , MissingImports (..)
     , RemoteImportMode (..)
     , SemanticCacheMode (..)
-    , _remoteImportMode
     , _logFlags
     , _parserImplementation
-    , _semanticCacheMode
     , _importErrorMode
     , _collectedImportErrors
     , CollectedImportError (..)
@@ -578,7 +576,7 @@ parseMode =
             IgnoreSemanticCache
             (   Options.Applicative.long "no-cache"
             <>  Options.Applicative.help
-                  "Handle protected imports as if the cache was empty"
+                  "Skip semantic-cache reads for hash-protected imports. Verified products are still written, and the ordinary-code disk cache is still used"
             )
 
     parseVersion =
@@ -836,13 +834,14 @@ command (Options {..}) = do
             ((resolved, shared), status) <-
                 State.runStateT
                     (Dhall.Import.loadWithShared expression)
-                    (toStatus file)
-                        { _semanticCacheMode = cacheMode
-                        , _importErrorMode = CollectErrors
-                        , _remoteImportMode = remoteImportMode
+                    ( set Dhall.Import.remoteImportMode remoteImportMode
+                    $ set Dhall.Import.semanticCacheMode cacheMode
+                    $ (toStatus file)
+                        { _importErrorMode = CollectErrors
                         , _logFlags = logFlags
                         , _parserImplementation = parserImplementation
                         }
+                    )
             dieOnImportErrors (reverse (_collectedImportErrors status))
             return (resolved, shared, status)
 
@@ -1099,7 +1098,16 @@ command (Options {..}) = do
             expression <- getExpression file
 
             (Dhall.Import.Types.Status { _graph, _stack, _collectedImportErrors }) <-
-                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode, _logFlags = logFlags, _parserImplementation = parserImplementation }
+                State.execStateT
+                    (Dhall.Import.loadWith expression)
+                    ( set Dhall.Import.remoteImportMode remoteImportMode
+                    $ set Dhall.Import.semanticCacheMode semanticCacheMode
+                    $ (toStatus file)
+                        { _importErrorMode = CollectErrors
+                        , _logFlags = logFlags
+                        , _parserImplementation = parserImplementation
+                        }
+                    )
 
             dieOnImportErrors (reverse _collectedImportErrors)
 
@@ -1138,7 +1146,16 @@ command (Options {..}) = do
             expression <- getExpression file
 
             (Dhall.Import.Types.Status { _cache, _collectedImportErrors }) <-
-                State.execStateT (Dhall.Import.loadWith expression) (toStatus file) { _semanticCacheMode = semanticCacheMode, _importErrorMode = CollectErrors, _remoteImportMode = remoteImportMode, _logFlags = logFlags, _parserImplementation = parserImplementation }
+                State.execStateT
+                    (Dhall.Import.loadWith expression)
+                    ( set Dhall.Import.remoteImportMode remoteImportMode
+                    $ set Dhall.Import.semanticCacheMode semanticCacheMode
+                    $ (toStatus file)
+                        { _importErrorMode = CollectErrors
+                        , _logFlags = logFlags
+                        , _parserImplementation = parserImplementation
+                        }
+                    )
 
             dieOnImportErrors (reverse _collectedImportErrors)
 

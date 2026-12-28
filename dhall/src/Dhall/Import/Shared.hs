@@ -33,7 +33,7 @@ import Control.Monad.IO.Class     (liftIO)
 import Control.Monad.Trans.State.Strict (StateT)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Void                  (Void)
-import Dhall.Import.Chain         (chainImport)
+import Dhall.Import.Chain         (chainImportQuietly)
 import Dhall.Import.Subst
     ( applyStatusSubstitutions
     , graftDenotedImports
@@ -280,7 +280,7 @@ ensureNormalized import_ ImportSemantics { importSemantics, importEdgeHash } = d
 lookupSharedBody :: Status -> Import -> IO (Maybe (Expr Src ImportRef))
 lookupSharedBody status@Status { _stack, _importRefs, _importBodies } import_ = do
     let parent = NonEmpty.head _stack
-    chained <- State.evalStateT (chainImport parent import_) status
+    chained <- State.evalStateT (chainImportQuietly parent import_) status
     pure $ do
         ref <- Dhall.Map.lookup chained _importRefs
         Dhall.Map.lookup ref _importBodies
