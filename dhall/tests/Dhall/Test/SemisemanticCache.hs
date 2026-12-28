@@ -75,6 +75,8 @@ getTests = return
         , testCase "Unknown ? arm names the child by the loaded product" unknownArmUsesLoadedProductEdgeTest
         , testCase "Missing edge hash follows the cached child product" missingEdgeHashFollowsCachedProductTest
         , testCase "Starting-context lens drops stored merkle edges" startingContextLensDropsMerkleEdgesTest
+        , testCase "No-alternative import still caches and reloads" noAlternativeImportCachesTest
+        , testCase "Cached alternative import keeps the loaded arm" cachedAlternativeKeepsLoadedArmTest
         ])
 
 withTempCache :: (FilePath -> IO a) -> IO a
@@ -1550,3 +1552,60 @@ startingContextLensDropsMerkleEdgesTest = withTempCache $ \_cacheDir ->
                 (\sem -> Import.importEdgeHash sem == Nothing)
                 (Map.elems (Import._cache status2))
             )
+
+-- | A file with no @?@ keeps its parsed tree.  The cache key and grafted
+--   value must still match a later reload.
+noAlternativeImportCachesTest :: IO ()
+noAlternativeImportCachesTest = withTempCache $ \cacheDir ->
+    Temp.withSystemTempDirectory "dhall-no-alt" $ \dir -> do
+        let childPath = dir </> "child.dhall"
+        let parentPath = dir </> "parent.dhall"
+        Text.IO.writeFile childPath "let x = 1 in let y = x in y\n"
+        Text.IO.writeFile parentPath "./child.dhall\n"
+
+        first <- inputFile parentPath
+        filesAfterFirst <- listCacheFiles cacheDir
+        assertBool
+            "a file with no alternative should write a semisemantic cache entry"
+            (not (null filesAfterFirst))
+        assertNormalizedEqual
+            "no-alternative import value"
+            (Core.NaturalLit 1)
+            first
+
+        second <- inputFile parentPath
+        assertNormalizedEqual
+            "cached no-alternative reload should keep the value"
+            first
+            second
+        typ <- inferredType second
+        assertEqual "cached no-alternative reload should keep the type" Core.Natural typ
+
+-- | After unused @?@ arms are dropped once, a cache hit must still graft
+--   the arm that loaded.
+cachedAlternativeKeepsLoadedArmTest :: IO ()
+cachedAlternativeKeepsLoadedArmTest = withTempCache $ \cacheDir ->
+    Temp.withSystemTempDirectory "dhall-cached-alt" $ \dir -> do
+        Text.IO.writeFile (dir </> "local.dhall") "1\n"
+        Text.IO.writeFile
+            (dir </> "child.dhall")
+            "./local.dhall ? ./missing.dhall\n"
+        Text.IO.writeFile (dir </> "parent.dhall") "./child.dhall\n"
+
+        first <- inputFile (dir </> "parent.dhall")
+        filesAfterFirst <- listCacheFiles cacheDir
+        assertBool
+            "the kept alternative should write a semisemantic cache entry"
+            (not (null filesAfterFirst))
+        assertNormalizedEqual
+            "kept alternative value"
+            (Core.NaturalLit 1)
+            first
+
+        second <- inputFile (dir </> "parent.dhall")
+        assertNormalizedEqual
+            "cached alternative reload should keep the loaded arm"
+            first
+            second
+        typ <- inferredType second
+        assertEqual "cached alternative reload should keep the type" Core.Natural typ

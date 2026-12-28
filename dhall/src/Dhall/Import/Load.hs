@@ -36,7 +36,7 @@ import Dhall.Import.Check
     , finishTypecheckedImport
     , recomputeWellTypedHit
     , storeChildImportType
-    , typecheckWithAlreadyCheckedImports
+    , typecheckChosenImports
     , writeCurrentImportType
     )
 import Dhall.Import.Errors
@@ -366,7 +366,8 @@ loadImportWithSemisemanticCache
                 -- Cache key: the syntax resolution kept, hashes of the products
                 -- that loaded, and ordered fingerprints of the starting context
                 -- and substitutions. Unused `?` arms are dropped first so key
-                -- construction does not chain or fetch them. If the kept arm is
+                -- construction does not chain or fetch them. That chosen tree
+                -- is reused for type-checking and grafting. If the kept arm is
                 -- unknown, skip the disk cache rather than key unused syntax,
                 -- and name this file by the product that loaded so a parent key
                 -- still changes when that product changes.
@@ -377,6 +378,7 @@ loadImportWithSemisemanticCache
                         loaded <-
                             typecheckFromSource
                                 parsedImport
+                                Nothing
                                 resolvedExpr
                                 twinExpr
                                 Nothing
@@ -402,11 +404,15 @@ loadImportWithSemisemanticCache
                                         zoom importTypes
                                             (State.modify'
                                                 (Dhall.Map.insert (NonEmpty.head stackHere) typ))
-                                        finishTypecheckedImport parsedImport resolvedExpr twinExpr
+                                        finishTypecheckedImport
+                                            maybeChosen
+                                            resolvedExpr
+                                            twinExpr
                                     Nothing ->
                                         recomputeWellTypedHit
                                             semisemanticHash
                                             parsedImport
+                                            maybeChosen
                                             resolvedExpr
                                             twinExpr
                                             mCached
@@ -418,6 +424,7 @@ loadImportWithSemisemanticCache
                                 recomputeWellTypedHit
                                     semisemanticHash
                                     parsedImport
+                                    maybeChosen
                                     resolvedExpr
                                     twinExpr
                                     mCached
@@ -426,6 +433,7 @@ loadImportWithSemisemanticCache
                             _ ->
                                 typecheckFromSource
                                     parsedImport
+                                    maybeChosen
                                     resolvedExpr
                                     twinExpr
                                     (Just semisemanticHash)
@@ -433,7 +441,7 @@ loadImportWithSemisemanticCache
                 return importSemantics0
         ) `finally` restoreFill
   where
-    typecheckFromSource parsedImport resolvedExpr twinExpr maybeHash = do
+    typecheckFromSource parsedImport maybeChosen resolvedExpr twinExpr maybeHash = do
         Status {..} <- State.get
         substitutedExpr <-
             applyStatusSubstitutions
@@ -447,11 +455,15 @@ loadImportWithSemisemanticCache
                         writeCurrentImportType semisemanticHash
                     Nothing ->
                         return ()
-                finishTypecheckedImport parsedImport resolvedExpr twinExpr
+                finishTypecheckedImport maybeChosen resolvedExpr twinExpr
 
             _ -> do
                 logWhen _logTypecheck LogTypecheck ("Typechecking " <> prettyChained import_)
-                checked <- typecheckWithAlreadyCheckedImports _startingContext parsedImport
+                checked <- case maybeChosen of
+                    Just chosen ->
+                        typecheckChosenImports _startingContext chosen
+                    Nothing ->
+                        return Nothing
                 typ <- case checked of
                     Just (Right inferred) ->
                         return (Right inferred)
@@ -478,7 +490,7 @@ loadImportWithSemisemanticCache
                     Nothing ->
                         return ()
 
-                finishTypecheckedImport parsedImport resolvedExpr twinExpr
+                finishTypecheckedImport maybeChosen resolvedExpr twinExpr
 
 -- `as Text` and `as Bytes` imports aren't cached since they are well-typed and
 -- normal by construction

@@ -32,6 +32,9 @@
 * A matching `?` fill still keeps the normalized fallback. Other files
   graft the arm that loaded, without copying and comparing both trees on
   every cache hit.
+* A file with no `?` keeps its parsed tree for the cache key. The loader
+  chooses unused arms once and reuses that tree for type-checking and
+  grafting. Recorded arms are looked up only at an actual `?`.
 * The language server restores the import cache on collected loads. An
   unnoted `?` is also keyed by its path, so substitutions and repeated
   alternatives still find the arm that loaded. If that arm record is
