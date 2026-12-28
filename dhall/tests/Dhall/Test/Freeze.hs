@@ -12,6 +12,7 @@ import Test.Tasty   (TestTree)
 import qualified Data.Text        as Text
 import qualified Data.Text.IO     as Text.IO
 import qualified Dhall.Core       as Core
+import qualified Dhall.Map        as Map
 import qualified Dhall.Freeze     as Freeze
 import qualified Dhall.Import     as Import
 import qualified Dhall.Parser     as Parser
@@ -44,6 +45,9 @@ getTests = do
             , Tasty.HUnit.testCase
                 "freeze --cache preserves as Location results"
                 freezeCachePreservesLocationTest
+            , Tasty.HUnit.testCase
+                "freeze after a shared diamond load keeps both uses"
+                freezeSharedDiamondTest
             ]
 
     return testTree
@@ -103,3 +107,44 @@ freezeCachePreservesLocationTest =
                         (not ("missing" `Text.isInfixOf` Core.pretty frozen))
 
                     Directory.removeFile (dir </> "here.dhall")
+
+-- | Freeze hashes a diamond after 'loadWithShared'.  Both uses of the
+--   shared child must still evaluate to the same value.
+freezeSharedDiamondTest :: IO ()
+freezeSharedDiamondTest =
+    Temp.withSystemTempDirectory "dhall-freeze-shared-cache" $ \cacheDir ->
+        Temp.withSystemTempDirectory "dhall-freeze-shared-src" $ \dir -> do
+            originalCache <- Environment.lookupEnv "XDG_CACHE_HOME"
+            let restore =
+                    maybe
+                        (Environment.unsetEnv "XDG_CACHE_HOME")
+                        (Environment.setEnv "XDG_CACHE_HOME")
+                        originalCache
+            bracket
+                (Environment.setEnv "XDG_CACHE_HOME" cacheDir)
+                (const restore)
+                $ \_ -> do
+                    Text.IO.writeFile (dir </> "leaf.dhall") "1\n"
+                    Text.IO.writeFile (dir </> "mid.dhall") "./leaf.dhall\n"
+                    Text.IO.writeFile
+                        (dir </> "root.dhall")
+                        "{ a = ./mid.dhall, b = ./mid.dhall }\n"
+                    parsed <-
+                        Core.throws
+                            (Parser.exprFromText "(test)" "./root.dhall\n")
+                    frozen <- Freeze.freezeExpression dir AllImports Cache parsed
+                    frozenLoaded <-
+                        Import.loadRelativeTo
+                            dir
+                            Import.UseSemanticCache
+                            frozen
+                    Core.normalize (Core.denote frozenLoaded)
+                        Tasty.HUnit.@?=
+                            ( Core.RecordLit
+                                ( Map.fromList
+                                    [ ("a", Core.makeRecordField (Core.NaturalLit 1))
+                                    , ("b", Core.makeRecordField (Core.NaturalLit 1))
+                                    ]
+                                )
+                                :: Core.Expr Void Void
+                            )

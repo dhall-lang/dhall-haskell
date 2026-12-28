@@ -9,6 +9,7 @@
 module Dhall.Import.Subst
     ( applyStatusSubstitutions
     , applyAnnotatedSubstitutions
+    , exprHasImportAlt
     , graftDenotedImports
     , startingTypingContext
     ) where
@@ -37,6 +38,7 @@ import qualified Dhall.Map
 import qualified Dhall.Substitution
 import qualified Dhall.Syntax                     as Syntax
 import qualified Dhall.TypeCheck
+import Lens.Micro                                 (toListOf)
 
 -- | Apply 'Status' substitutions, resolving the map at most once per run.
 --
@@ -88,6 +90,15 @@ applySubstitutions denote expression = do
                 resolved
                 (unsafeCoerce expression :: Expr Src Void)
     return (unsafeCoerce substituted)
+
+-- | 'True' when the expression still contains a @?@.
+exprHasImportAlt :: Expr s a -> Bool
+exprHasImportAlt expression =
+    case Core.shallowDenote expression of
+        ImportAlt _ _ ->
+            True
+        other ->
+            any exprHasImportAlt (toListOf Syntax.subExpressions other)
 
 startingTypingContext
     :: Dhall.Context.Context (Expr Src Void)

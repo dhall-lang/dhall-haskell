@@ -5,7 +5,9 @@
   substitution value that introduces `?` still selects one arm. The inlined
   fallback no longer substitutes that tree a second time, so a name that
   survived an ordered substitution stays unsubstituted. Grafting uses the
-  selected `?` arm and rejects a leftover alternative.
+  selected `?` arm and rejects a leftover alternative. A compositional type
+  error after such a substitution still drops the unused arm, so the checker
+  can keep the substitution parse source.
 * After `loadWithShared`, hashing and freezing still evaluate a retained
   twin. `_sharedEvaluation` only records whether the current traversal is
   building that twin. `alphaBetaNormalForIntegrityHash` uses the normalizer

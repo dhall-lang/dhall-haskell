@@ -36,7 +36,8 @@ import qualified Data.List.NonEmpty as NonEmpty
 import Data.Void                  (Void)
 import Dhall.Import.Chain         (chainImportQuietly)
 import Dhall.Import.Subst
-    ( graftDenotedImports
+    ( exprHasImportAlt
+    , graftDenotedImports
     , startingTypingContext
     )
 import Dhall.Import.Types
@@ -163,7 +164,7 @@ sharedImportValue chained parsedImport resolvedExpr twinExpr = do
                 Just expr ->
                     return expr
                 Nothing
-                    | hasImportAlt selected ->
+                    | exprHasImportAlt selected ->
                         Core.internalError
                             "Dhall.Import.Shared.sharedImportValue: selected syntax still contains ?"
                     | otherwise ->
@@ -254,14 +255,6 @@ importRefsOf (Embed ref) =
     [ref]
 importRefsOf expression =
     concatMap importRefsOf (toListOf Syntax.subExpressions expression)
-
-hasImportAlt :: Expr s a -> Bool
-hasImportAlt expression =
-    case Core.shallowDenote expression of
-        ImportAlt _ _ ->
-            True
-        other ->
-            any hasImportAlt (toListOf Syntax.subExpressions other)
 
 -- | Normalize an import for an integrity hash or a matching @?@ fill.
 --

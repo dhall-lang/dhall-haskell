@@ -16,7 +16,6 @@ import Control.Monad              (when)
 import Control.Monad.Catch        (finally, throwM)
 import Control.Monad.IO.Class     (MonadIO (..))
 import Control.Monad.Trans.State.Strict (StateT)
-import Data.Maybe                 (fromMaybe)
 import Data.Void                  (Void)
 import Dhall.Import.Cache
     ( SemisemanticPayload (..)
@@ -394,89 +393,82 @@ loadImportWithSemisemanticCache
                         then return maybeChosen
                         else chooseResolvedArm import_ parsedImport
 
-                importSemantics0 <- case maybeChosen of
-                    Nothing -> do
+                let skipCache = do
                         loaded <-
                             typecheckFromSource
+                                parsedImport
                                 parsedResolved
-                                maybeKey
-                                Nothing
+                                maybeChosen
                                 resolvedExpr
                                 twinExpr
                                 Nothing
                         rememberLoadedProductEdge import_ loaded
                         return loaded
-                    Just _chosenImport -> case maybeKey of
-                        Nothing -> do
-                            loaded <-
-                                typecheckFromSource
+
+                importSemantics0 <- case (maybeChosen, maybeKey) of
+                    (Just _, Just keyImport) -> do
+                        semisemanticHash <-
+                            computeMerkleSemisemanticHash import_ keyImport
+
+                        zoom merkleHashCache
+                            (State.modify' (Dhall.Map.insert import_ semisemanticHash))
+
+                        mCached <-
+                            zoom cacheWarning
+                                (fetchFromSemisemanticCache _reportWarning semisemanticHash)
+
+                        case mCached of
+                            Just (SemisemanticCachedType bytesStrict) -> do
+                                case decodeCachedType bytesStrict of
+                                    Just typ -> do
+                                        logWhen _logImport LogImport ("Semisemantic cache hit (typecheck skipped): " <> prettyChained import_)
+                                        Status { _stack = stackHere } <- State.get
+                                        zoom importTypes
+                                            (State.modify'
+                                                (Dhall.Map.insert (NonEmpty.head stackHere) typ))
+                                        finishTypecheckedImport
+                                            maybeChosen
+                                            resolvedExpr
+                                            twinExpr
+                                    Nothing ->
+                                        recomputeWellTypedHit
+                                            semisemanticHash
+                                            parsedResolved
+                                            keyImport
+                                            maybeChosen
+                                            resolvedExpr
+                                            twinExpr
+                                            mCached
+
+                            Just SemisemanticWellTyped -> do
+                                -- A tag-1 hit stored no type.  `recomputeWellTypedHit`
+                                -- may still type-check this file from its children.
+                                logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
+                                recomputeWellTypedHit
+                                    semisemanticHash
                                     parsedResolved
-                                    maybeKey
+                                    keyImport
                                     maybeChosen
                                     resolvedExpr
                                     twinExpr
-                                    Nothing
-                            rememberLoadedProductEdge import_ loaded
-                            return loaded
-                        Just keyImport -> do
-                            semisemanticHash <-
-                                computeMerkleSemisemanticHash import_ keyImport
+                                    mCached
 
-                            zoom merkleHashCache
-                                (State.modify' (Dhall.Map.insert import_ semisemanticHash))
-
-                            mCached <-
-                                zoom cacheWarning
-                                    (fetchFromSemisemanticCache _reportWarning semisemanticHash)
-
-                            case mCached of
-                                Just (SemisemanticCachedType bytesStrict) -> do
-                                    case decodeCachedType bytesStrict of
-                                        Just typ -> do
-                                            logWhen _logImport LogImport ("Semisemantic cache hit (typecheck skipped): " <> prettyChained import_)
-                                            Status { _stack = stackHere } <- State.get
-                                            zoom importTypes
-                                                (State.modify'
-                                                    (Dhall.Map.insert (NonEmpty.head stackHere) typ))
-                                            finishTypecheckedImport
-                                                maybeChosen
-                                                resolvedExpr
-                                                twinExpr
-                                        Nothing ->
-                                            recomputeWellTypedHit
-                                                semisemanticHash
-                                                parsedResolved
-                                                maybeChosen
-                                                resolvedExpr
-                                                twinExpr
-                                                mCached
-
-                                Just SemisemanticWellTyped -> do
-                                    -- A tag-1 hit stored no type.  `recomputeWellTypedHit`
-                                    -- may still type-check this file from its children.
-                                    logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
-                                    recomputeWellTypedHit
-                                        semisemanticHash
-                                        parsedResolved
-                                        maybeChosen
-                                        resolvedExpr
-                                        twinExpr
-                                        mCached
-
-                                -- Missing, corrupt, or unrecognized payload: miss path.
-                                _ ->
-                                    typecheckFromSource
-                                        parsedResolved
-                                        maybeKey
-                                        maybeChosen
-                                        resolvedExpr
-                                        twinExpr
-                                        (Just semisemanticHash)
+                            -- Missing, corrupt, or unrecognized payload: miss path.
+                            _ ->
+                                typecheckFromSource
+                                    parsedImport
+                                    parsedResolved
+                                    maybeChosen
+                                    resolvedExpr
+                                    twinExpr
+                                    (Just semisemanticHash)
+                    _ ->
+                        skipCache
 
                 return importSemantics0
         ) `finally` restoreFill
   where
-    typecheckFromSource parsedResolved maybeKey maybeChosen resolvedExpr twinExpr maybeHash = do
+    typecheckFromSource parsedImport parsedResolved maybeChosen resolvedExpr twinExpr maybeHash = do
         Status {..} <- State.get
         -- The resolved tree already has this file's substitutions applied.
         -- Substituting it again would rewrite names that survived the first
@@ -500,7 +492,7 @@ loadImportWithSemisemanticCache
                         typecheckSubstitutedImports
                             _startingContext
                             chosen
-                            (fromMaybe parsedResolved maybeKey)
+                            parsedImport
                     Nothing ->
                         return Nothing
                 typ <- case checked of

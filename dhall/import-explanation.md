@@ -322,8 +322,10 @@ product that loaded.
    - Otherwise type-check this file from its children's types (section 8).
    A compositional type error is grafted so the printed expressions are
    import-free. When substitutions are present, the error is rebuilt with
-   annotated substitution values so the parse source is kept. If that
-   check cannot run, type-check the inlined expression.
+   annotated substitution values so the parse source is kept. Unused
+   `?` arms are dropped again after that annotated walk, because a
+   substitution value can introduce a `?`. If that check cannot run,
+   type-check the inlined expression.
    - Store the type and write the disk entry.
    - Build the value and return it marked type-checked, not yet simplified.
 
@@ -414,8 +416,9 @@ unsubstituted: the checker substitutes that tree, then drops unused
 substitutions, so the fallback type-checks that tree as it is. A compositional type error is
 returned after every import in the error has been replaced by the cached
 value of that import. When substitutions are present, the error is
-rebuilt with annotated substitution values. If an import cannot be
-grafted, the inlined checker runs instead.
+rebuilt with annotated substitution values, then unused `?` arms are
+dropped again. If an import cannot be grafted, the inlined checker
+runs instead.
 
 A file whose whole text is one import does not need a fresh check. Its type
 is the child's type (`storeChildImportType`).
