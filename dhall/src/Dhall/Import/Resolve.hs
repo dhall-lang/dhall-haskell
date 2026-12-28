@@ -44,7 +44,7 @@ import Dhall.Import.Chain
     ( chainImport
     , localToPathWith
     )
-import Dhall.Import.Check         (recordResolvedAlt)
+import Dhall.Import.Check         (exprHasImportAlt, recordResolvedAlt)
 import Dhall.Import.Errors
     ( Cycle (..)
     , EnclosingImportFailed (..)
@@ -187,6 +187,7 @@ normalizeHeadersIn url@URL { headers = Just headersExpression } = do
         , _resolvingAltSrc = savedAltSrc
         , _resolvingAltExpr = savedAltExpr
         , _altPath = savedAltPath
+        , _trackAltPath = savedTrackAltPath
         , _keptNormalizedFill = savedFill
         } <- State.get
     -- Keep the outer load's shared-evaluation flag.  `loadWith` would turn it
@@ -200,6 +201,7 @@ normalizeHeadersIn url@URL { headers = Just headersExpression } = do
                 { _resolvingAltSrc = Nothing
                 , _resolvingAltExpr = Nothing
                 , _altPath = []
+                , _trackAltPath = True
                 , _keptNormalizedFill = False
                 }
         )
@@ -212,6 +214,7 @@ normalizeHeadersIn url@URL { headers = Just headersExpression } = do
                             { _resolvingAltSrc = savedAltSrc
                             , _resolvingAltExpr = savedAltExpr
                             , _altPath = savedAltPath
+                            , _trackAltPath = savedTrackAltPath
                             , _keptNormalizedFill = savedFill
                             }
                     )
@@ -260,13 +263,23 @@ substituteRoot = applyStatusSubstitutions
 
 loadWith :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadWith expression = do
-    Status { _sharedEvaluation = saved, _altPath = savedPath } <- State.get
+    Status
+        { _sharedEvaluation = saved
+        , _altPath = savedPath
+        , _trackAltPath = savedTrack
+        } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = False, _altPath = [] })
     substituted <- substituteRoot expression
-    fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveImports substituted)
+    fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveTracked substituted)
         `finally`
             State.modify'
-                (\s -> s { _sharedEvaluation = saved, _altPath = savedPath })
+                ( \s ->
+                    s
+                        { _sharedEvaluation = saved
+                        , _altPath = savedPath
+                        , _trackAltPath = savedTrack
+                        }
+                )
 
 -- | Resolve imports and return only the inlined expression.
 --
@@ -274,11 +287,13 @@ loadWith expression = do
 --   header loads use it so a shared outer load still records import bodies.
 loadInlinedKeepingShared :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadInlinedKeepingShared expression = do
-    Status { _altPath = savedPath } <- State.get
+    Status { _altPath = savedPath, _trackAltPath = savedTrack } <- State.get
     State.modify' (\s -> s { _altPath = [] })
     substituted <- substituteRoot expression
-    fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveImports substituted)
-        `finally` State.modify' (\s -> s { _altPath = savedPath })
+    fmap (\(inlined, _, _) -> unsafeCoerce inlined) (resolveTracked substituted)
+        `finally`
+            State.modify'
+                (\s -> s { _altPath = savedPath, _trackAltPath = savedTrack })
 
 -- | 'loadWith' for 'CollectErrors'.
 --
@@ -287,13 +302,23 @@ loadInlinedKeepingShared expression = do
 --   empty.
 loadWithHoles :: Expr Src Import -> StateT Status IO (Expr Src ImportHole)
 loadWithHoles expression = do
-    Status { _sharedEvaluation = saved, _altPath = savedPath } <- State.get
+    Status
+        { _sharedEvaluation = saved
+        , _altPath = savedPath
+        , _trackAltPath = savedTrack
+        } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = False, _altPath = [] })
     substituted <- substituteRoot expression
-    fmap (\(inlined, _, _) -> inlined) (resolveImports substituted)
+    fmap (\(inlined, _, _) -> inlined) (resolveTracked substituted)
         `finally`
             State.modify'
-                (\s -> s { _sharedEvaluation = saved, _altPath = savedPath })
+                ( \s ->
+                    s
+                        { _sharedEvaluation = saved
+                        , _altPath = savedPath
+                        , _trackAltPath = savedTrack
+                        }
+                )
 
 -- | Resolve imports, returning the inlined expression and a twin.
 --
@@ -305,13 +330,23 @@ loadWithHoles expression = do
 loadWithShared
     :: Expr Src Import -> StateT Status IO (Expr Src Void, Expr Src ImportRef)
 loadWithShared expression = do
-    Status { _sharedEvaluation = saved, _altPath = savedPath } <- State.get
+    Status
+        { _sharedEvaluation = saved
+        , _altPath = savedPath
+        , _trackAltPath = savedTrack
+        } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = True, _altPath = [] })
     substituted <- substituteRoot expression
-    fmap (\(inlined, shared, _) -> (unsafeCoerce inlined, shared)) (resolveImports substituted)
+    fmap (\(inlined, shared, _) -> (unsafeCoerce inlined, shared)) (resolveTracked substituted)
         `finally`
             State.modify'
-                (\s -> s { _sharedEvaluation = saved, _altPath = savedPath })
+                ( \s ->
+                    s
+                        { _sharedEvaluation = saved
+                        , _altPath = savedPath
+                        , _trackAltPath = savedTrack
+                        }
+                )
 
 -- | 'loadWithShared' for 'CollectErrors'.
 --
@@ -322,28 +357,48 @@ loadCollectingShared
     :: Expr Src Import
     -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef)
 loadCollectingShared expression = do
-    Status { _sharedEvaluation = saved, _altPath = savedPath } <- State.get
+    Status
+        { _sharedEvaluation = saved
+        , _altPath = savedPath
+        , _trackAltPath = savedTrack
+        } <- State.get
     State.modify' (\s -> s { _sharedEvaluation = True, _altPath = [] })
     substituted <- substituteRoot expression
-    fmap (\(inlined, shared, _) -> (inlined, shared)) (resolveImports substituted)
+    fmap (\(inlined, shared, _) -> (inlined, shared)) (resolveTracked substituted)
         `finally`
             State.modify'
-                (\s -> s { _sharedEvaluation = saved, _altPath = savedPath })
+                ( \s ->
+                    s
+                        { _sharedEvaluation = saved
+                        , _altPath = savedPath
+                        , _trackAltPath = savedTrack
+                        }
+                )
 
--- | 'loadWithShared' sets '_sharedEvaluation' and then calls this.  Nested
---   loads, including the semisemantic walk of each imported file, keep the
---   flag they were entered with.  The 'Bool' is 'True' when the twin is a
---   different tree from the inlined expression.
 -- | Resolve one child after extending the current @?@ path by @index@.
+--
+--   A file with no @?@ writes no arm record, so the path is left unchanged
+--   and the child is resolved directly.
 resolveChild
     :: Int
     -> Expr Src Import
     -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef, Bool)
 resolveChild index expression = do
-    Status { _altPath = saved } <- State.get
-    State.modify' (\s -> s { _altPath = extendAltPath index saved })
+    Status { _trackAltPath, _altPath = saved } <- State.get
+    if not _trackAltPath
+        then resolveImports expression
+        else do
+            State.modify' (\s -> s { _altPath = extendAltPath index saved })
+            resolveImports expression
+                `finally` State.modify' (\s -> s { _altPath = saved })
+
+-- | Record whether this tree needs @?@ path tracking, then resolve it.
+resolveTracked
+    :: Expr Src Import
+    -> StateT Status IO (Expr Src ImportHole, Expr Src ImportRef, Bool)
+resolveTracked expression = do
+    State.modify' (\s -> s { _trackAltPath = exprHasImportAlt expression })
     resolveImports expression
-        `finally` State.modify' (\s -> s { _altPath = saved })
 
 resolveImports
     :: Expr Src Import

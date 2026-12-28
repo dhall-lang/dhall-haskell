@@ -14,6 +14,7 @@ module Dhall.Import.Check
     , typecheckLoaded
     , typecheckLoadedBounded
     , chooseResolvedArm
+    , exprHasImportAlt
     , typecheckChosenImports
     , recordResolvedAlt
     , storeChildImportType
@@ -25,6 +26,7 @@ module Dhall.Import.Check
     ) where
 
 import Control.Applicative        ((<|>))
+import Control.Monad              (zipWithM)
 import Control.Monad.Trans.State.Strict (StateT)
 import Data.Void                  (Void)
 import Dhall.Import.Cache
@@ -396,7 +398,7 @@ chooseResolvedArm parent expr
     | not (exprHasImportAlt expr) =
         return (Just expr)
     | otherwise =
-        chooseResolvedArmAt parent [] expr
+        fmap (fmap snd) (chooseResolvedArmAt parent [] expr)
 
 -- | 'True' when the expression still contains a @?@.
 exprHasImportAlt :: Expr Src Import -> Bool
@@ -410,11 +412,16 @@ exprHasImportAlt expression =
                 False
                 (toListOf Syntax.subExpressions other)
 
+-- | Choose recorded arms under @path@.
+--
+--   The 'Bool' is 'True' when the returned tree is the original expression.
+--   A parent shares that original node when every child is unchanged, so a
+--   subtree with no remaining @?@ is not copied.
 chooseResolvedArmAt
     :: Chained
     -> [Int]
     -> Expr Src Import
-    -> StateT Status IO (Maybe (Expr Src Import))
+    -> StateT Status IO (Maybe (Bool, Expr Src Import))
 chooseResolvedArmAt parent path (Note src expr) =
     case Core.shallowDenote expr of
         ImportAlt left right -> do
@@ -426,25 +433,56 @@ chooseResolvedArmAt parent path (Note src expr) =
                     (ImportAlt left right)
                     left
                     right
-            return (Note src <$> chosen)
-        _ ->
-            fmap (Note src) <$> chooseResolvedArmAt parent path expr
-chooseResolvedArmAt parent path alt@(ImportAlt left right) =
-    chooseRecordedAlt parent path Nothing alt left right
-chooseResolvedArmAt parent path expr =
-    (`State.evalStateT` (0 :: Int)) $
-        Maybe.runMaybeT $
-            Syntax.subExpressions
-                (\child -> Maybe.MaybeT (chooseChild child))
-                expr
+            return
+                ( (\(_, chosenExpr) -> (False, Note src chosenExpr))
+                    <$> chosen
+                )
+        _ -> do
+            chosen <- chooseResolvedArmAt parent path expr
+            return $ case chosen of
+                Nothing ->
+                    Nothing
+                Just (True, _) ->
+                    Just (True, Note src expr)
+                Just (False, chosenExpr) ->
+                    Just (False, Note src chosenExpr)
+chooseResolvedArmAt parent path alt@(ImportAlt left right) = do
+    chosen <- chooseRecordedAlt parent path Nothing alt left right
+    -- The kept arm is a different node from the @?@, so the parent must
+    -- rebuild even when that arm itself was shared.
+    return ((\(_, chosenExpr) -> (False, chosenExpr)) <$> chosen)
+chooseResolvedArmAt parent path expr = do
+    let children = toListOf Syntax.subExpressions expr
+    chosenChildren <-
+        zipWithM
+            ( \index child ->
+                chooseResolvedArmAt parent (extendAltPath index path) child
+            )
+            [0 ..]
+            children
+    case sequence chosenChildren of
+        Nothing ->
+            return Nothing
+        Just pairs
+            | all fst pairs ->
+                return (Just (True, expr))
+            | otherwise -> do
+                rebuilt <-
+                    (`State.evalStateT` map snd pairs) $
+                        Syntax.subExpressions (\_ -> nextChosen) expr
+                return (Just (False, rebuilt))
   where
-    chooseChild
-        :: Expr Src Import
-        -> StateT Int (StateT Status IO) (Maybe (Expr Src Import))
-    chooseChild child = do
-        index <- State.get
-        State.put (index + 1)
-        State.lift (chooseResolvedArmAt parent (extendAltPath index path) child)
+    nextChosen :: StateT [Expr Src Import] (StateT Status IO) (Expr Src Import)
+    nextChosen = do
+        remaining <- State.get
+        case remaining of
+            chosen : rest -> do
+                State.put rest
+                return chosen
+            [] ->
+                State.lift $
+                    Core.internalError
+                        "Dhall.Import.Check.chooseResolvedArmAt: child order"
 
 chooseRecordedAlt
     :: Chained
@@ -453,7 +491,7 @@ chooseRecordedAlt
     -> Expr Src Import
     -> Expr Src Import
     -> Expr Src Import
-    -> StateT Status IO (Maybe (Expr Src Import))
+    -> StateT Status IO (Maybe (Bool, Expr Src Import))
 chooseRecordedAlt parent path src alt left right = do
     recorded <- lookupResolvedAlt parent path src (Just alt)
     case recorded of

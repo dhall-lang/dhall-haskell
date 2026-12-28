@@ -33,6 +33,7 @@ import Dhall.Import.Cache
 import Dhall.Import.Chain         (localToPathWith)
 import Dhall.Import.Check
     ( chooseResolvedArm
+    , exprHasImportAlt
     , finishTypecheckedImport
     , recomputeWellTypedHit
     , storeChildImportType
@@ -312,6 +313,7 @@ loadImportWithSemisemanticCache
         , _resolvingAltSrc = savedAltSrc
         , _resolvingAltExpr = savedAltExpr
         , _altPath = savedAltPath
+        , _trackAltPath = savedTrackAltPath
         , _keptNormalizedFill = savedFill
         } <- State.get
     -- Nested files do not own the outer `?`.  An alternative inside this
@@ -322,6 +324,7 @@ loadImportWithSemisemanticCache
                 { _resolvingAltSrc = Nothing
                 , _resolvingAltExpr = Nothing
                 , _altPath = []
+                , _trackAltPath = exprHasImportAlt parsedImport
                 , _keptNormalizedFill = False
                 }
         )
@@ -339,6 +342,7 @@ loadImportWithSemisemanticCache
                                 { _resolvingAltSrc = savedAltSrc
                                 , _resolvingAltExpr = savedAltExpr
                                 , _altPath = savedAltPath
+                                , _trackAltPath = savedTrackAltPath
                                 }
                         )
         Status

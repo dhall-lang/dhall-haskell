@@ -34,7 +34,9 @@
   every cache hit.
 * A file with no `?` keeps its parsed tree for the cache key. The loader
   chooses unused arms once and reuses that tree for type-checking and
-  grafting. Recorded arms are looked up only at an actual `?`.
+  grafting. Recorded arms are looked up only at an actual `?`. Resolving a
+  file with no `?` skips alternative-path updates. Choosing arms shares any
+  subtree that did not change.
 * The language server restores the import cache on collected loads. An
   unnoted `?` is also keyed by its path, so substitutions and repeated
   alternatives still find the arm that loaded. If that arm record is

@@ -409,6 +409,12 @@ data Status = Status
     --   innermost index.  A 'Note' is transparent.  Nested file loads and
     --   header loads reset this to @[]@.
 
+    , _trackAltPath :: Bool
+    -- ^ 'True' while resolving a tree that contains @?@.  Path updates are
+    --   skipped when the current file has no alternative, because no arm
+    --   record will be written.  Nested file loads and header loads set this
+    --   from the tree they are about to resolve.
+
     , _keptNormalizedFill :: Bool
     -- ^ 'True' when a matching @missing sha256:… ? fallback@ fill replaced
     --   this file's inlined tree with the beta-normal form.  Grafting the
@@ -591,6 +597,8 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
     _resolvingAltExpr = Nothing
 
     _altPath = []
+
+    _trackAltPath = True
 
     _keptNormalizedFill = False
 
