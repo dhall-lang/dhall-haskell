@@ -281,9 +281,9 @@ loadImportWithSemanticCache
 -- 'TypecheckedOnly'. A tag-1 hit infers the type from the children and
 -- rewrites the entry as tag 3 when that type is available.
 --
--- Those entries live under @dhall-haskell-v3/@, not the older
--- @dhall-haskell/@ or @dhall-haskell-v2/@ directories, because the keys
--- and stored values are not compatible with the previous cache formats.
+-- Those entries live under @dhall-haskell-v2/@, not the older
+-- @dhall-haskell/@ directory, because the keys and stored values are not
+-- compatible with the previous cache format.
 loadImportWithSemisemanticCache
   :: Chained -> StateT Status IO LoadResult
 loadImportWithSemisemanticCache

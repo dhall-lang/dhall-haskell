@@ -6,7 +6,7 @@
   skips hash verification. Unused alternatives are not chained while the
   key is built. Remaining imports, type-checking, grafting, and cache
   lookups identify children from resolution aliases rather than chaining
-  them again. Entries live in `dhall-haskell-v3/`.
+  them again. Entries live in `dhall-haskell-v2/`.
 * When hash verification is off, a hashed import is a source product. The
   language server drops that import, and every parent that depends on it,
   when the file changes. Changing semantic-cache mode through the lens

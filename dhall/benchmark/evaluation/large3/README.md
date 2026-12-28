@@ -13,8 +13,8 @@ See `../README.md` for how the evaluation harness measures resolve vs typecheck 
 
 Each group reports `resolve`, `typecheck`, and `evaluation`:
 
-- **Prep** resolves with disk caches on (warms semisemantic v3).
-- **`resolve`** re-resolves with semantic cache off; semisemantic v3 still helps.
+- **Prep** resolves with disk caches on (warms semisemantic v2).
+- **`resolve`** re-resolves with semantic cache off; semisemantic v2 still helps.
 - **`typecheck` / `evaluation`** run on the pre-resolved AST from prep.
 
 `get_config*` only needs configuration defaults, but `./package.dhall` still
@@ -22,7 +22,7 @@ imports `Render`, so import resolution walks the full package graph either way.
 `get_config.*.evaluation` is ~160 μs because the projected NF is tiny after
 the expensive resolve.
 
-Semisemantic entries live under `~/.cache/dhall-haskell-v3/` (merkle key →
+Semisemantic entries live under `~/.cache/dhall-haskell-v2/` (merkle key →
 inferred type or well-typed marker). The normal form is not stored.
 
 Bench resolve is **not** fully cold: prep warms semisemantic cache, so re-resolve

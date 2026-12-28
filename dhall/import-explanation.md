@@ -93,7 +93,7 @@ evaluate headers. The same
 edge hash is stored on the in-memory `_cache` entry as `importEdgeHash`.
 A later `Status` that reuses `_cache` copies that hash back into
 `_merkleHashCache` when the map has no entry, so a parent rebuilt from
-cached children still names the same `dhall-haskell-v3/` file. If that
+cached children still names the same `dhall-haskell-v2/` file. If that
 stored hash is missing and the child is still in `_cache`, the parent
 names the child by a hash of the loaded tree. A child that was not
 loaded contributes a path-stable sentinel. The declared integrity hash
@@ -270,10 +270,9 @@ disk. Its union type is recorded the same way.
 
 ## 5. The disk cache for ordinary code files
 
-Unhashed `Code` imports use a second directory, `dhall-haskell-v3/`. Older
-directories, `dhall-haskell/` and `dhall-haskell-v2/`, used different keys.
-The layouts must not be mixed. Files in these directories are named
-`1220` plus a hash.
+Unhashed `Code` imports use a second directory, `dhall-haskell-v2/`. An older
+directory, `dhall-haskell/`, used a different key. The layouts must not be
+mixed. Files in these directories are named `1220` plus a hash.
 
 The key for an ordinary code file is a fingerprint of:
 
@@ -308,7 +307,7 @@ The load of an ordinary code file, in `loadImportWithSemisemanticCache`, is:
    or it pulled in a placeholder from an earlier failure, do not type-check
     or cache it. Replace it with a placeholder. The errors are already listed.
 4. Drop unused `?` arms, compute the cache key, and look in
-`dhall-haskell-v3/`. A missing or unreadable cache file is a miss. If
+`dhall-haskell-v2/`. A missing or unreadable cache file is a miss. If
 the kept arm is unknown, skip the disk cache and name this file by the
 product that loaded.
 5. On a byte-3 hit, restore the type and build the value (section 6). On a
@@ -636,7 +635,7 @@ simplified `True`.
 **Back in** `lib.dhall`**.** Both children of the file are done (`dep.dhall` is
 the only one). The ordinary-code cache misses. The file is type-checked from
 `dep.dhall`'s type. The inferred type is stored in `_importTypes` and written
-to `dhall-haskell-v3/` with a leading byte 3. The value stored in `_cache`
+to `dhall-haskell-v2/` with a leading byte 3. The value stored in `_cache`
 has `dep.dhall` filled in by pointer to `dep.dhall`'s value. The shared body
 still names `dep.dhall` by its number. The value is marked type-checked, not
 simplified.

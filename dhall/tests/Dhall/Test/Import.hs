@@ -592,7 +592,7 @@ merkleHashRestoredOnCacheReuse =
                                 (Import.loadWithShared parentParsed)
                                 status0
                         let cacheFiles dir' = do
-                                let disk = dir' </> "dhall-haskell-v3"
+                                let disk = dir' </> "dhall-haskell-v2"
                                 exists <- Directory.doesDirectoryExist disk
                                 if exists
                                     then Directory.listDirectory disk
@@ -656,7 +656,7 @@ merkleHashRestoredOnRawCacheReuse =
                                 (Import.loadWithShared parentParsed)
                                 status0
                         let cacheFiles dir' = do
-                                let disk = dir' </> "dhall-haskell-v3"
+                                let disk = dir' </> "dhall-haskell-v2"
                                 exists <- Directory.doesDirectoryExist disk
                                 if exists
                                     then Directory.listDirectory disk

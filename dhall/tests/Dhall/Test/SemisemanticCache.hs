@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Unit tests for the disk cache used by Code imports without integrity
--- checks (@$XDG_CACHE_HOME/dhall-haskell-v3/@).
+-- checks (@$XDG_CACHE_HOME/dhall-haskell-v2/@).
 --
 -- Imports still typecheck in memory. The on-disk entry for a new Code import
 -- is tag 3 plus the CBOR encoding of the inferred type. Tag 1 is an older
@@ -96,7 +96,7 @@ withTempCache action =
 
 -- Same directory name as 'Import' uses under @$XDG_CACHE_HOME@.
 semisemanticCacheDir :: FilePath -> FilePath
-semisemanticCacheDir cacheDir = cacheDir </> "dhall-haskell-v3"
+semisemanticCacheDir cacheDir = cacheDir </> "dhall-haskell-v2"
 
 listCacheFiles :: FilePath -> IO [FilePath]
 listCacheFiles cacheDir = do

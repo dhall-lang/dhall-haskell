@@ -36,7 +36,7 @@ Generated at prep (not committed):
 | `package.dhall` | list of aggregators |
 
 Overlapping **unhashed** parents are the Source-cost amplifier: Code hits
-`_cache` / `dhall-haskell-v3/` on repeat; Source currently re-walks parent
+`_cache` / `dhall-haskell-v2/` on repeat; Source currently re-walks parent
 artifacts. Hashed leaves exercise Source preserve/inline of hash-protected
 children.
 

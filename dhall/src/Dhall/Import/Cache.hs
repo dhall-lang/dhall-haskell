@@ -189,12 +189,11 @@ decodeSemisemanticPayload bytes =
 -- without integrity checks.
 --
 -- The older semisemantic cache used @dhall-haskell/@ and stored a full normal
--- form keyed by a hash of the fully resolved expression. @dhall-haskell-v2/@
--- used a key that dropped import modes, unused @?@ arms, ordered context, and
--- substitution order. This folder uses a different key, so the files must not
--- be mixed. The @-v3@ suffix is only a directory name to keep the layouts apart.
+-- form keyed by a hash of the fully resolved expression. This folder uses a
+-- different key and a different payload, so the files must not be mixed. The
+-- @-v2@ suffix is only a directory name to keep the two layouts apart.
 semisemanticCacheDirectory :: FilePath
-semisemanticCacheDirectory = "dhall-haskell-v3"
+semisemanticCacheDirectory = "dhall-haskell-v2"
 
 -- | Mode tag mixed into a raw import's edge hash.
 --
