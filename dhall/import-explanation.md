@@ -155,9 +155,10 @@ type-checking.
 `_resolvedSubstitutions` is that map prepared for use, computed at most
 once per run. Public load entry points apply this map once to the root
 expression. Each imported file applies it to the parsed syntax before
-resolving imports, and the compositional checker applies it to the raw
-parsed file. The fully inlined tree is not substituted a second time:
-chaining is forward-only, so a second walk is not idempotent.
+resolving imports. The compositional checker substitutes the parsed file
+first, then drops unused `?` arms, because those arms were recorded on
+the substituted tree. The fully inlined tree is not substituted a second
+time: chaining is forward-only, so a second walk is not idempotent.
 - `_normalizeHeadersIn` and `_resolveImports` are installed by
 `emptyStatus` and `remoteStatus`. `emptyStatusWith` leaves them as
 errors so chaining and loading can live in separate modules.
@@ -364,7 +365,9 @@ children by pointer.
 
 **When only the inlined expression is being built**
 
-1. Keep the arm of each `?` that resolution selected.
+1. Keep the arm of each `?` that resolution selected on the substituted
+   file. A substitution value can introduce a `?` that the raw file did
+   not contain, so the choice is made on that substituted tree.
 2. Replace each import in that selected syntax with the child's finished
 
    value from `_cache`.
@@ -406,9 +409,9 @@ It needs the `Status` from the same load, including `_resolvedAlts`. A later
 `?` and type-checks the inlined tree. The language server restores
 `_resolvedAlts` with the other cache maps, so a later load of a cached
 file still follows the arm that loaded. The parsed root is still
-unsubstituted: the checker applies the substitution map itself. The
-inlined tree from a public load already has those substitutions, so the
-fallback type-checks that tree as it is. A compositional type error is
+unsubstituted: the checker substitutes that tree, then drops unused
+`?` arms. The inlined tree from a public load already has those
+substitutions, so the fallback type-checks that tree as it is. A compositional type error is
 returned after every import in the error has been replaced by the cached
 value of that import. When substitutions are present, the error is
 rebuilt with annotated substitution values. If an import cannot be
@@ -479,11 +482,15 @@ this pretty-printer, so they never run CSE.
 `alphaBetaNormalForIntegrityHash` produces the fully simplified form whose
 hash is the integrity hash:
 
-- An already simplified import is only renamed to canonical bound names.
 - The normalizer argument is the one used. `Nothing` selects the builtin
 simplifier, even if `Status` carries a custom one.
+- An already simplified import is only renamed to canonical bound names
+when the requested normalizer is the builtin one. A custom normalizer
+still sees the inlined value, because the stored tree may have been
+simplified by a different normalizer.
 - With no custom simplifier, a retained shared body is simplified with
-`normalizeLoaded` when bodies were kept. That choice does not depend on
+`normalizeLoaded` when bodies were kept and every import reference in
+that twin still has a body. That choice does not depend on
 `_sharedEvaluation`, which is restored after `loadWithShared` returns.
 Otherwise the inlined value is simplified.
 - With a custom simplifier, the inlined value is simplified with that

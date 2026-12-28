@@ -253,11 +253,12 @@ originHeadersLoader headersExpr = do
 
 -- | Apply 'Status' substitutions to a public load's root expression.
 --
---   Nested files are substituted when they are type-checked and when their
---   values are built.  The root is not loaded through that path, so the
---   public entry points substitute it once here.  Callers then type-check
---   the unsubstituted parsed root, and the inlined fallback sees a tree
---   that already has substitutions applied.
+--   Nested files substitute their own parsed syntax before resolving
+--   imports.  The root is not loaded through that path, so the public
+--   entry points substitute it once here.  Callers then type-check the
+--   unsubstituted parsed root: the checker substitutes that tree itself,
+--   then drops unused @?@ arms.  The inlined fallback sees a tree that
+--   already has substitutions applied.
 substituteRoot :: Expr Src Import -> StateT Status IO (Expr Src Import)
 substituteRoot = applyStatusSubstitutions
 

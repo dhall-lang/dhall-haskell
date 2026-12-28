@@ -32,7 +32,6 @@ module Dhall.Import.Shared
 import Control.Monad              (when)
 import Control.Monad.IO.Class     (liftIO)
 import Control.Monad.Trans.State.Strict (StateT)
-import Data.Maybe                 (isJust)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Void                  (Void)
 import Dhall.Import.Chain         (chainImportQuietly)
@@ -154,16 +153,22 @@ sharedImportValue chained parsedImport resolvedExpr twinExpr = do
 
             liftIO (bindChildren children (Core.denote twinExpr))
         else do
+            let selected = Core.denote parsedImport
+
             grafted <-
                 Maybe.runMaybeT
-                    (graftDenotedImports chained (Core.denote parsedImport))
+                    (graftDenotedImports chained selected)
 
             case grafted of
                 Just expr ->
                     return expr
-                Nothing ->
-                    Core.internalError
-                        "Dhall.Import.Shared.sharedImportValue: selected import is missing from the cache"
+                Nothing
+                    | hasImportAlt selected ->
+                        Core.internalError
+                            "Dhall.Import.Shared.sharedImportValue: selected syntax still contains ?"
+                    | otherwise ->
+                        Core.internalError
+                            "Dhall.Import.Shared.sharedImportValue: selected import is missing from the cache"
 
 -- | The value of each child import, found by walking the twin and the inlined
 --   expression together, since they have the same shape.
@@ -217,7 +222,7 @@ replaceImportBody ref body = do
 retwin :: Expr s a -> Expr s ImportRef
 retwin = unsafeCoerce
 
--- | 'True' when retained bodies can be evaluated with 'normalizeLoaded'.
+-- | 'True' when this load kept import bodies.
 --
 --   This does not consult '_sharedEvaluation'.  That flag only says whether
 --   the current traversal is building a twin.  After 'loadWithShared'
@@ -227,9 +232,36 @@ sharedBodiesAvailable Status { _keepImportBodies } =
     _keepImportBodies
 
 -- | Whether a retained twin can be evaluated for this 'Status'.
+--
+--   Bodies must have been kept, and every 'ImportRef' in the twin must
+--   still have a body.  An import-free twin needs no bodies.  A missing
+--   body falls back to normalizing the inlined tree.
 retainedTwinAvailable :: Status -> Maybe (Expr Src ImportRef) -> Bool
 retainedTwinAvailable status maybeTwin =
-    sharedBodiesAvailable status && isJust maybeTwin
+    sharedBodiesAvailable status
+        && case maybeTwin of
+            Just twin ->
+                twinRefsHaveBodies status twin
+            Nothing ->
+                False
+
+twinRefsHaveBodies :: Status -> Expr Src ImportRef -> Bool
+twinRefsHaveBodies Status { _importBodies } twin =
+    all (`Dhall.Map.member` _importBodies) (importRefsOf twin)
+
+importRefsOf :: Expr s ImportRef -> [ImportRef]
+importRefsOf (Embed ref) =
+    [ref]
+importRefsOf expression =
+    concatMap importRefsOf (toListOf Syntax.subExpressions expression)
+
+hasImportAlt :: Expr s a -> Bool
+hasImportAlt expression =
+    case Core.shallowDenote expression of
+        ImportAlt _ _ ->
+            True
+        other ->
+            any hasImportAlt (toListOf Syntax.subExpressions other)
 
 -- | Normalize an import for an integrity hash or a matching @?@ fill.
 --
@@ -310,19 +342,29 @@ logHashNF _ _ =
 
 -- | Produce the αβ-normal form required for 'Dhall.Import.hashExpression'.
 --
---   An already-normalized import is only α-normalized.  Otherwise the
---   explicit normalizer argument is the one used: a custom normalizer sees
---   the inlined semantics, and 'Nothing' selects the builtin normalizer.
---   The builtin normalizer evaluates a retained twin when bodies were kept,
---   even after the load has restored '_sharedEvaluation'.  A load that did
---   not keep the twin normalizes the inlined semantics.
+--   The explicit normalizer argument is the one used.  A custom normalizer
+--   sees the inlined semantics, even when the import is already marked
+--   normalized: that mark means the stored tree is a normal form for the
+--   normalizer that produced it, which may not be the one requested now.
+--   'Nothing' selects the builtin normalizer.  An already-normalized import
+--   then only needs α-normalization.  Otherwise the builtin normalizer
+--   evaluates a retained twin when bodies were kept, even after the load
+--   has restored '_sharedEvaluation'.  A load that did not keep the twin
+--   normalizes the inlined semantics.
 alphaBetaNormalForIntegrityHash
     :: Status
     -> Maybe (Core.ReifiedNormalizer Void)
     -> Import
     -> ImportSemantics
     -> IO (Expr Void Void)
-alphaBetaNormalForIntegrityHash _ _ _ ImportSemantics
+alphaBetaNormalForIntegrityHash _ (Just customNormalizer) _ ImportSemantics
+    { importSemantics
+    , importNormalizationStatus = AlreadyNormalized
+    } = do
+        normalized <-
+            Exception.evaluate (Core.normalizeWith (Just customNormalizer) importSemantics)
+        Exception.evaluate (Core.alphaNormalize normalized)
+alphaBetaNormalForIntegrityHash _ Nothing _ ImportSemantics
     { importSemantics
     , importNormalizationStatus = AlreadyNormalized
     } =
