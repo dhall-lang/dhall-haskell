@@ -306,6 +306,12 @@ loadImportWithSemisemanticCache
         Left err   -> throwMissingImport (Imported _stack err)
         Right expr -> return expr
 
+    -- Substitute this file's own syntax before resolving imports.  Children
+    -- are substituted in their own loads.  Resolving first and substituting
+    -- the inlined tree afterwards would rewrite names that survived the
+    -- first substitution pass.
+    parsedResolved <- applyStatusSubstitutions parsedImport
+
     Status { _collectedImportErrors = errorsBefore, _embeddedHoleCount = holesBefore } <-
         State.get
     Status
@@ -324,7 +330,7 @@ loadImportWithSemisemanticCache
                 { _resolvingAltSrc = Nothing
                 , _resolvingAltExpr = Nothing
                 , _altPath = []
-                , _trackAltPath = exprHasImportAlt parsedImport
+                , _trackAltPath = exprHasImportAlt parsedResolved
                 , _keptNormalizedFill = False
                 }
         )
@@ -334,7 +340,7 @@ loadImportWithSemisemanticCache
     -- loads restore it afterward so a parent fill is not lost.
     (do
         (resolvedExpr, twinExpr, _) <-
-            _resolveImports parsedImport
+            _resolveImports parsedResolved
                 `finally`
                     State.modify'
                         ( \s ->
@@ -447,9 +453,10 @@ loadImportWithSemisemanticCache
   where
     typecheckFromSource parsedImport maybeChosen resolvedExpr twinExpr maybeHash = do
         Status {..} <- State.get
-        substitutedExpr <-
-            applyStatusSubstitutions
-                (unsafeCoerce resolvedExpr :: Expr Src Void)
+        -- The resolved tree already has this file's substitutions applied.
+        -- Substituting it again would rewrite names that survived the first
+        -- pass, including names that came from already-substituted children.
+        let substitutedExpr = unsafeCoerce resolvedExpr :: Expr Src Void
 
         case Core.shallowDenote parsedImport of
             Embed imp -> do

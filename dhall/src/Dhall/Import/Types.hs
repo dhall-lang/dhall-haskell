@@ -381,8 +381,10 @@ data Status = Status
     --   only for callers that would not read it.
 
     , _sharedEvaluation :: Bool
-    -- ^ 'True' when the caller will evaluate through 'normalizeLoaded'.
-    --   'loadWith' leaves this 'False' and does not build a second syntax tree.
+    -- ^ 'True' when the current traversal is building a twin.
+    --   'loadWith' leaves this 'False' and does not build a second syntax
+    --   tree.  After 'loadWithShared' returns, this flag is restored, but
+    --   retained bodies can still be evaluated with 'normalizeLoaded'.
 
     , _verifySemanticHash :: Bool
     -- ^ When 'True', a hashed import is normalized and rejected if its

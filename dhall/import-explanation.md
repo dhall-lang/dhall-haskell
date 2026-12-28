@@ -154,10 +154,10 @@ type-checking.
 - `_substitutions` is a map of names the Haskell API asked to replace.
 `_resolvedSubstitutions` is that map prepared for use, computed at most
 once per run. Public load entry points apply this map once to the root
-expression. Each imported file applies it again when that file is
-type-checked and when its value is built. The fully inlined tree is not
-substituted a second time: chaining is forward-only, so a second walk
-is not idempotent.
+expression. Each imported file applies it to the parsed syntax before
+resolving imports, and the compositional checker applies it to the raw
+parsed file. The fully inlined tree is not substituted a second time:
+chaining is forward-only, so a second walk is not idempotent.
 - `_normalizeHeadersIn` and `_resolveImports` are installed by
 `emptyStatus` and `remoteStatus`. `emptyStatusWith` leaves them as
 errors so chaining and loading can live in separate modules.
@@ -337,12 +337,16 @@ evaluation.
 `sharedImportValue` builds the value stored in `_cache`. Both paths avoid
 copying every child at every level.
 
+Each imported file has its substitutions applied to the parsed syntax
+before imports are resolved. Children were already substituted in their
+own loads. Substituting the inlined tree afterwards would rewrite names
+that survived that first pass.
+
 **When the shared tree is being built**
 
-1. Drop source notes from this file's shared tree first, then apply
+1. Resolve the already-substituted file, producing a twin whose children
 
-   substitutions. Dropping notes first matters: doing it afterwards would
-    copy every substitution into the copy.
+   are import numbers.
 2. Save that tree as this import's body.
 3. Walk the shared tree and the inlined expression together. They have the
 
@@ -360,14 +364,14 @@ children by pointer.
 
 **When only the inlined expression is being built**
 
-1. Apply substitutions to the parsed file.
-2. Replace each import in that file with the child's finished value from
+1. Keep the arm of each `?` that resolution selected.
+2. Replace each import in that selected syntax with the child's finished
 
-   `_cache`.
-3. If any child is missing from `_cache`, that replacement fails. The unused
+   value from `_cache`.
+3. A leftover `?`, or a child missing from `_cache`, is an invariant
 
-   side of `?` is a common reason. The fallback is to drop notes from the
-    inlined expression, which does copy the children that were already inlined.
+   failure after a successful load. The inlined tree is not substituted
+    again.
 
 A hashed import that then passes its integrity check overwrites the shared
 body with the fully simplified value (`replaceImportBody`).
@@ -476,11 +480,20 @@ this pretty-printer, so they never run CSE.
 hash is the integrity hash:
 
 - An already simplified import is only renamed to canonical bound names.
-- With no custom simplifier, the shared body is simplified with
-`normalizeLoaded` when one was kept. Otherwise the inlined value is
-simplified.
+- The normalizer argument is the one used. `Nothing` selects the builtin
+simplifier, even if `Status` carries a custom one.
+- With no custom simplifier, a retained shared body is simplified with
+`normalizeLoaded` when bodies were kept. That choice does not depend on
+`_sharedEvaluation`, which is restored after `loadWithShared` returns.
+Otherwise the inlined value is simplified.
 - With a custom simplifier, the inlined value is simplified with that
 simplifier.
+
+Each call to `normalizeLoaded` builds a fresh shared environment from the
+retained bodies. Type-checking builds a separate environment from cached
+expression semantics. Sharing therefore lasts for one evaluation, not
+across type-checking, hashing, and a later root normalization. A diamond
+that crosses those phases can repeat work; the results still agree.
 
 The bytes that are hashed are that simplified expression, encoded, after
 bound names are rewritten to a canonical form.
@@ -544,7 +557,8 @@ rule. `dhall type` infers a type and does not need the simplified value.
 - Library `input`, `inputExpr`, `interpretExpr`, and `fromExpr`, through
 `typecheckLoaded` and, when a value is needed, `normalizeLoaded`. The
 public load applies the substitution map to the root expression. Each
-imported file applies that same map when its value is built. A custom
+imported file applies that same map to its parsed syntax before resolving
+imports. A custom
 simplifier switches the final simplification back to the inlined
 expression.
 - `dhall freeze`, when no custom simplifier is set. The import is loaded with

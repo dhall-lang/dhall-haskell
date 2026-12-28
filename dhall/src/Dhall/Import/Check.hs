@@ -645,17 +645,22 @@ finishTypecheckedImport maybeChosen resolvedExpr twinExpr = do
     -- tree on every file copies both trees, including on a cache hit.
     semantics <-
         if _keptNormalizedFill
-            then denoteResolved resolvedExpr
+            then return (denoteResolved resolvedExpr)
             else
                 case maybeChosen of
-                    Just chosen ->
+                    Just chosen -> do
+                        -- Substitute the selected syntax, then insert child
+                        -- values.  The inlined tree already contains those
+                        -- substituted children, so substituting it would
+                        -- apply the map a second time.
+                        substitutedChosen <- applyStatusSubstitutions chosen
                         sharedImportValue
                             parent
-                            chosen
+                            substitutedChosen
                             (holeFree resolvedExpr)
                             twinExpr
                     Nothing ->
-                        denoteResolved resolvedExpr
+                        return (denoteResolved resolvedExpr)
 
     return
         ( LoadOk ImportSemantics
@@ -665,10 +670,10 @@ finishTypecheckedImport maybeChosen resolvedExpr twinExpr = do
             }
         )
   where
-    denoteResolved expr = do
-        substitutedResolved <-
-            applyStatusSubstitutions (holeFree expr)
-        return (Core.denote substitutedResolved)
+    -- Resolution walked the substituted file, so the inlined tree is
+    -- already substituted.  Denote it without applying the map again.
+    denoteResolved expr =
+        Core.denote (holeFree expr)
 
 -- | Rebuild a denoted type error with annotated substitution values.
 --

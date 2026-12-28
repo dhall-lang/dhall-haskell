@@ -549,6 +549,7 @@ In any expression `p ? q` the opportunistic caching rule says:
                                 liftIO
                                     ( normalizeImportForHash
                                         status
+                                        (_normalizer status)
                                         (Just shared)
                                         (Core.denote (unsafeCoerce inlined :: Expr Src Void))
                                     )
