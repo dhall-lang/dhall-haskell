@@ -20,9 +20,7 @@ import qualified Prettyprinter.Render.Text as Pretty
 
 import Control.Exception           (Exception, SomeException)
 import Data.Text                   (Text)
--- GHC.JS.Foreign.Callback is only in base from GHC 9.8. On 9.6 use Callback.
-import Callback                    (Callback)
-import qualified Callback
+import GHC.JS.Foreign.Callback     (Callback, asyncCallback)
 import GHC.JS.Prim                 (JSVal, fromJSString, toJSString)
 
 foreign import javascript unsafe "(() => input.getValue())"
@@ -171,7 +169,7 @@ main = do
 
     interpret
 
-    interpretAsync <- Callback.asyncCallback interpret
+    interpretAsync <- asyncCallback interpret
 
     registerInterpret interpretAsync
 
@@ -185,7 +183,7 @@ main = do
 
                     interpret
 
-            callbackAsync <- Callback.asyncCallback callback
+            callbackAsync <- asyncCallback callback
 
             registerCallback callbackAsync
 

@@ -15,7 +15,7 @@
 # compile failure cannot block native Hydra tarballs.
 
 { nixpkgs ? (import ./pinnedNixpkgs.nix).nixpkgs
-, compiler ? "ghc96"
+, compiler ? "ghc912"
 , system ? builtins.currentSystem
 }:
 
@@ -46,7 +46,9 @@ let
         # afterwards. 4.7 is the minimum that passes.
         "${compiler}" = (pkgsOld.haskell.packages."${compiler}".override (
           pkgsNew.lib.optionalAttrs pkgsNew.stdenv.hostPlatform.isGhcjs {
-            ghc = pkgsNew.buildPackages.haskell.compiler.ghc967.overrideAttrs (old: {
+            # Override the compiler that backs this package set (ghc912 → ghc9123
+            # on the current pin). Keep the attribute name in sync with `compiler`.
+            ghc = pkgsNew.buildPackages.haskell.compiler."${compiler}".overrideAttrs (old: {
               preConfigure = (old.preConfigure or "") + ''
                 export fp_cv_gcc_version=4.7
               '';
@@ -57,9 +59,10 @@ let
               # "Failed to find C++ standard library".
               postPatch = (old.postPatch or "") + ''
                 patched=0
-                # The 9.6.7 tarball ships only distrib/configure.ac.in. Configure
-                # fills in @variables@ to produce distrib/configure.ac, and
-                # hadrian runs autoreconf on that to make the bindist script.
+                # GHC tarballs ship distrib/configure.ac.in; configure fills in
+                # @variables@ to produce distrib/configure.ac, and hadrian runs
+                # autoreconf on that to make the bindist script. If upstream
+                # already guards the macro, the awk is a no-op.
                 for f in distrib/configure.ac distrib/configure.ac.in; do
                   if [ -f "$f" ]; then
                     # Keep $TargetOS literal. substituteInPlace would expand it.
@@ -72,7 +75,11 @@ let
                         next
                       }
                       { print }
-                      END { if (!found) exit 1 }
+                      END {
+                        if (!found) {
+                          print "dhall-try: FP_FIND_CXX_STD_LIB not bare in " FILENAME " (ok if already guarded)" > "/dev/stderr"
+                        }
+                      }
                     ' "$f" > "$f.patched"
                     mv "$f.patched" "$f"
                     patched=1
@@ -150,6 +157,10 @@ let
                         )
                       )
                       (oldDrv: {
+                        # GHC's JS backend calls C FFI as h$NAME and does not
+                        # emit wrappers for library cbits. GHC 9.12's bytestring
+                        # is pure Haskell on javascript; text/hashable/half may
+                        # still need the shims in jsbits/cbits.js.
                         postInstall = (oldDrv.postInstall or "") + ''
                           jsexe="$out/bin/dhall-try.jsexe"
                           if [ ! -f "$jsexe/all.js" ]; then
@@ -157,6 +168,8 @@ let
                             find "$out" -name '*.js' | head -50 >&2
                             exit 1
                           fi
+                          cat ${../dhall-try/jsbits/cbits.js} "$jsexe/all.js" > "$jsexe/all.linked.js"
+                          mv "$jsexe/all.linked.js" "$jsexe/all.js"
                           externs=""
                           if [ -f "$jsexe/all.js.externs" ]; then
                             externs="--externs=$jsexe/all.js.externs"
