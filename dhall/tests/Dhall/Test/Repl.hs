@@ -264,7 +264,7 @@ runRepl characterSet explain input =
     Temp.withSystemTempDirectory "dhall-repl-test" $ \dir -> do
         self <- getExecutablePath
         env0 <- getEnvironment
-        let env =
+        let processEnv =
                 [ ("DHALL_REPL_TEST", "1")
                 , ("DHALL_REPL_TEST_CHARSET", charsetName characterSet)
                 , ("DHALL_REPL_TEST_EXPLAIN", if explain then "1" else "0")
@@ -277,7 +277,7 @@ runRepl characterSet explain input =
                     , std_out = CreatePipe
                     , std_err = CreatePipe
                     , cwd = Just dir
-                    , env = Just env
+                    , env = Just processEnv
                     }
         (inWrite, outRead, errRead, processHandle) <- case pipes of
             (Just inH, Just outH, Just errH, processH) ->
