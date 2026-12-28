@@ -2,15 +2,7 @@ resolver: lts-21.25
 packages:
   - dhall-test-server
   - dhall
-  - dhall-bash
-  - dhall-csv
-  - dhall-docs
   - dhall-json
-  - dhall-lsp-server
-  - dhall-nix
-  - dhall-openapi
-  - dhall-toml
-  - dhall-yaml
 extra-deps:
   - algebraic-graphs-0.6.1@sha256:b0b0a916a74f9cba3e678cde25e27f045d7b026a8d0f1a55a05e86f2877fdfd2,8807
   - hnix-0.17.0@sha256:57e172f915d70be2dd88c6377caebe8bd63337123ffef42df49b05dc0b1f168b,19224
