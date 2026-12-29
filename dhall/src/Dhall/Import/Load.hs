@@ -406,7 +406,7 @@ loadImportWithSemisemanticCache
                         return loaded
 
                 importSemantics0 <- case (maybeChosen, maybeKey) of
-                    (Just _, Just keyImport) -> do
+                    (Just chosen, Just keyImport) -> do
                         semisemanticHash <-
                             computeMerkleSemisemanticHash import_ keyImport
 
@@ -433,9 +433,8 @@ loadImportWithSemisemanticCache
                                     Nothing ->
                                         recomputeWellTypedHit
                                             semisemanticHash
-                                            parsedResolved
-                                            keyImport
-                                            maybeChosen
+                                            parsedImport
+                                            chosen
                                             resolvedExpr
                                             twinExpr
                                             mCached
@@ -446,9 +445,8 @@ loadImportWithSemisemanticCache
                                 logWhen _logImport LogImport ("Semisemantic cache hit: " <> prettyChained import_)
                                 recomputeWellTypedHit
                                     semisemanticHash
-                                    parsedResolved
-                                    keyImport
-                                    maybeChosen
+                                    parsedImport
+                                    chosen
                                     resolvedExpr
                                     twinExpr
                                     mCached

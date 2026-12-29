@@ -237,8 +237,8 @@ data Status = Status
 
     , _importBodies :: Map ImportRef (Expr Src ImportRef)
     -- ^ Body of each cached import with child imports replaced by their
-    --   references.  Source spans are stripped when evaluation forces the
-    --   body.  An already-closed import stores that closed expression.
+    --   references.  Source spans are stripped when the body is stored.
+    --   An already-closed import stores that closed expression.
 
     , _importRefCount :: !Int
     -- ^ Next 'ImportRef' to allocate.

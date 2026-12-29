@@ -20,7 +20,6 @@ module Dhall.Import.Shared
     , retwin
     , ensureNormalized
     , rebuildShared
-    , sharedBodiesAvailable
     , retainedTwinAvailable
     , normalizeImportForHash
     , lookupSharedBody
@@ -36,8 +35,7 @@ import qualified Data.List.NonEmpty as NonEmpty
 import Data.Void                  (Void)
 import Dhall.Import.Chain         (chainImportQuietly)
 import Dhall.Import.Subst
-    ( exprHasImportAlt
-    , graftDenotedImports
+    ( graftDenotedImports
     , startingTypingContext
     )
 import Dhall.Import.Types
@@ -145,14 +143,19 @@ sharedImportValue chained parsedImport resolvedExpr twinExpr = do
         then do
             ref <- ensureImportRef chained
 
-            rememberImportBody ref twinExpr
+            -- Denote once: the retained body and the filled-in value share
+            -- that note-free tree.  Source spans stay on the twin used to
+            -- pair children with the inlined expression.
+            let denotedTwin = Core.denote twinExpr
+
+            rememberImportBody ref (Core.renote denotedTwin)
 
             children <-
                 liftIO
                     (Exception.evaluate
                         (LazyIntMap.fromList (childValues twinExpr resolvedExpr)))
 
-            liftIO (bindChildren children (Core.denote twinExpr))
+            liftIO (bindChildren children denotedTwin)
         else do
             let selected = Core.denote parsedImport
 
@@ -163,13 +166,11 @@ sharedImportValue chained parsedImport resolvedExpr twinExpr = do
             case grafted of
                 Just expr ->
                     return expr
-                Nothing
-                    | exprHasImportAlt selected ->
-                        Core.internalError
-                            "Dhall.Import.Shared.sharedImportValue: selected syntax still contains ?"
-                    | otherwise ->
-                        Core.internalError
-                            "Dhall.Import.Shared.sharedImportValue: selected import is missing from the cache"
+                -- Collecting errors can leave a child as a hole, so that
+                -- child is missing from '_cache'.  The inlined tree already
+                -- holds the hole.  Do not substitute it again.
+                Nothing ->
+                    return (Core.denote resolvedExpr)
 
 -- | The value of each child import, found by walking the twin and the inlined
 --   expression together, since they have the same shape.
@@ -223,23 +224,17 @@ replaceImportBody ref body = do
 retwin :: Expr s a -> Expr s ImportRef
 retwin = unsafeCoerce
 
--- | 'True' when this load kept import bodies.
---
---   This does not consult '_sharedEvaluation'.  That flag only says whether
---   the current traversal is building a twin.  After 'loadWithShared'
---   returns, the flag is restored, but the bodies remain available.
-sharedBodiesAvailable :: Status -> Bool
-sharedBodiesAvailable Status { _keepImportBodies } =
-    _keepImportBodies
-
 -- | Whether a retained twin can be evaluated for this 'Status'.
 --
---   Bodies must have been kept, and every 'ImportRef' in the twin must
---   still have a body.  An import-free twin needs no bodies.  A missing
---   body falls back to normalizing the inlined tree.
+--   Bodies must have been kept, and every 'ImportRef' reachable from the
+--   twin, including through nested bodies, must still have a body.  An
+--   import-free twin needs no bodies.  A missing body falls back to
+--   normalizing the inlined tree.  This does not consult
+--   '_sharedEvaluation': that flag only says whether the current
+--   traversal is building a twin.
 retainedTwinAvailable :: Status -> Maybe (Expr Src ImportRef) -> Bool
-retainedTwinAvailable status maybeTwin =
-    sharedBodiesAvailable status
+retainedTwinAvailable status@Status { _keepImportBodies } maybeTwin =
+    _keepImportBodies
         && case maybeTwin of
             Just twin ->
                 twinRefsHaveBodies status twin
@@ -248,7 +243,19 @@ retainedTwinAvailable status maybeTwin =
 
 twinRefsHaveBodies :: Status -> Expr Src ImportRef -> Bool
 twinRefsHaveBodies Status { _importBodies } twin =
-    all (`Dhall.Map.member` _importBodies) (importRefsOf twin)
+    go [] (importRefsOf twin)
+  where
+    go _ [] =
+        True
+    go visited (ref : rest)
+        | ref `elem` visited =
+            go visited rest
+        | otherwise =
+            case Dhall.Map.lookup ref _importBodies of
+                Nothing ->
+                    False
+                Just body ->
+                    go (ref : visited) (importRefsOf body ++ rest)
 
 importRefsOf :: Expr s ImportRef -> [ImportRef]
 importRefsOf (Embed ref) =

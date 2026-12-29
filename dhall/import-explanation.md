@@ -350,7 +350,7 @@ that survived that first pass.
 1. Resolve the already-substituted file, producing a twin whose children
 
    are import numbers.
-2. Save that tree as this import's body.
+2. Save that tree as this import's body, without source notes.
 3. Walk the shared tree and the inlined expression together. They have the
 
    same shape. At each import number, record the inlined child's value.
@@ -373,10 +373,10 @@ children by pointer.
 2. Replace each import in that selected syntax with the child's finished
 
    value from `_cache`.
-3. A leftover `?`, or a child missing from `_cache`, is an invariant
+3. Grafting rejects a leftover `?`. If a child is missing from `_cache`,
 
-   failure after a successful load. The inlined tree is not substituted
-    again.
+   including a collected import hole, the already inlined tree is used.
+    That tree is not substituted again.
 
 A hashed import that then passes its integrity check overwrites the shared
 body with the fully simplified value (`replaceImportBody`).
@@ -492,9 +492,10 @@ when the requested normalizer is the builtin one. A custom normalizer
 still sees the inlined value, because the stored tree may have been
 simplified by a different normalizer.
 - With no custom simplifier, a retained shared body is simplified with
-`normalizeLoaded` when bodies were kept and every import reference in
-that twin still has a body. That choice does not depend on
-`_sharedEvaluation`, which is restored after `loadWithShared` returns.
+`normalizeLoaded` when bodies were kept and every import reference
+reachable from that twin, including through nested bodies, still has a
+body. That choice does not depend on `_sharedEvaluation`, which is
+restored after `loadWithShared` returns.
 Otherwise the inlined value is simplified.
 - With a custom simplifier, the inlined value is simplified with that
 simplifier.
