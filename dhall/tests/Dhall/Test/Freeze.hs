@@ -11,6 +11,7 @@ import Test.Tasty   (TestTree)
 
 import qualified Data.Text        as Text
 import qualified Data.Text.IO     as Text.IO
+import qualified Control.Monad.Trans.State.Strict as State
 import qualified Dhall.Core       as Core
 import qualified Dhall.Freeze     as Freeze
 import qualified Dhall.Import     as Import
@@ -44,6 +45,9 @@ getTests = do
             , Tasty.HUnit.testCase
                 "freeze --cache preserves as Location results"
                 freezeCachePreservesLocationTest
+            , Tasty.HUnit.testCase
+                "freeze after a shared diamond load keeps both uses"
+                freezeSharedDiamondTest
             ]
 
     return testTree
@@ -103,3 +107,72 @@ freezeCachePreservesLocationTest =
                         (not ("missing" `Text.isInfixOf` Core.pretty frozen))
 
                     Directory.removeFile (dir </> "here.dhall")
+
+-- | Freeze hashes a diamond after 'loadWithShared'.  The written hash must
+--   match the integrity hash of the retained twin.
+freezeSharedDiamondTest :: IO ()
+freezeSharedDiamondTest =
+    Temp.withSystemTempDirectory "dhall-freeze-shared-cache" $ \cacheDir ->
+        Temp.withSystemTempDirectory "dhall-freeze-shared-src" $ \dir -> do
+            originalCache <- Environment.lookupEnv "XDG_CACHE_HOME"
+            let restore =
+                    maybe
+                        (Environment.unsetEnv "XDG_CACHE_HOME")
+                        (Environment.setEnv "XDG_CACHE_HOME")
+                        originalCache
+            bracket
+                (Environment.setEnv "XDG_CACHE_HOME" cacheDir)
+                (const restore)
+                $ \_ -> do
+                    Text.IO.writeFile (dir </> "leaf.dhall") "1\n"
+                    Text.IO.writeFile (dir </> "mid.dhall") "./leaf.dhall\n"
+                    Text.IO.writeFile
+                        (dir </> "root.dhall")
+                        "{ a = ./mid.dhall, b = ./mid.dhall }\n"
+                    parsed <-
+                        Core.throws
+                            (Parser.exprFromText "(test)" "./root.dhall\n")
+                    let status0 =
+                            (Import.emptyStatus dir)
+                                { Import._semanticCacheMode =
+                                    Import.IgnoreSemanticCache
+                                }
+                    (_, status1) <-
+                        State.runStateT (Import.loadWithShared parsed) status0
+                    root <-
+                        case Import.singleCodeImport parsed of
+                            Just import_ ->
+                                pure import_
+                            Nothing ->
+                                Tasty.HUnit.assertFailure
+                                    "root expression is not a single import"
+                    maybeSemantics <-
+                        Import.lookupCachedImportSemantics status1 root
+                    importSemantics <-
+                        case maybeSemantics of
+                            Just sem ->
+                                pure sem
+                            Nothing ->
+                                Tasty.HUnit.assertFailure
+                                    "root import was not cached"
+                    expectedNF <-
+                        Import.alphaBetaNormalForIntegrityHash
+                            status1
+                            Nothing
+                            root
+                            importSemantics
+                    frozen <- Freeze.freezeExpression dir AllImports Secure parsed
+                    frozenImport <-
+                        case Import.singleCodeImport frozen of
+                            Just import_ ->
+                                pure import_
+                            Nothing ->
+                                Tasty.HUnit.assertFailure
+                                    "frozen expression is not a single import"
+                    case Core.hash (Core.importHashed frozenImport) of
+                        Just actual ->
+                            actual
+                                Tasty.HUnit.@?= Import.hashExpression expectedNF
+                        Nothing ->
+                            Tasty.HUnit.assertFailure
+                                "freeze should write an integrity hash"

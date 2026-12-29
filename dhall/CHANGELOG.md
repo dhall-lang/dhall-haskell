@@ -1,5 +1,21 @@
 1.42.4
 
+* An imported file applies substitutions to its own syntax before resolving
+  imports. Unused `?` arms are then dropped on that substituted tree, so a
+  substitution value that introduces `?` still selects one arm. The inlined
+  fallback no longer substitutes that tree a second time, so a name that
+  survived an ordered substitution stays unsubstituted. Grafting uses the
+  selected `?` arm and rejects a leftover alternative. If a child is missing
+  from the cache, including a collected import hole, grafting falls back to
+  the already inlined tree. A compositional type error after such a
+  substitution still drops the unused arm, so the checker can keep the
+  substitution parse source. Shared import bodies are stored without source
+  notes.
+* After `loadWithShared`, hashing and freezing still evaluate a retained
+  twin. `_sharedEvaluation` only records whether the current traversal is
+  building that twin. `alphaBetaNormalForIntegrityHash` uses the normalizer
+  it was given, rather than the one stored on `Status`, including when the
+  import is already marked normalized.
 * Semisemantic cache keys now include import mode, the `?` arm that loaded,
   the ordered starting context, and substitution insertion order. Parent
   keys use the product that actually loaded, including an editor load that

@@ -9,6 +9,7 @@
 module Dhall.Import.Subst
     ( applyStatusSubstitutions
     , applyAnnotatedSubstitutions
+    , exprHasImportAlt
     , graftDenotedImports
     , startingTypingContext
     ) where
@@ -37,6 +38,7 @@ import qualified Dhall.Map
 import qualified Dhall.Substitution
 import qualified Dhall.Syntax                     as Syntax
 import qualified Dhall.TypeCheck
+import Lens.Micro                                 (toListOf)
 
 -- | Apply 'Status' substitutions, resolving the map at most once per run.
 --
@@ -89,6 +91,15 @@ applySubstitutions denote expression = do
                 (unsafeCoerce expression :: Expr Src Void)
     return (unsafeCoerce substituted)
 
+-- | 'True' when the expression still contains a @?@.
+exprHasImportAlt :: Expr s a -> Bool
+exprHasImportAlt expression =
+    case Core.shallowDenote expression of
+        ImportAlt _ _ ->
+            True
+        other ->
+            any exprHasImportAlt (toListOf Syntax.subExpressions other)
+
 startingTypingContext
     :: Dhall.Context.Context (Expr Src Void)
     -> Either (TypeError Src Void) (Dhall.TypeCheck.TypingContext Src)
@@ -100,7 +111,10 @@ startingTypingContext context =
 
 -- | Replace each import with that import's denoted semantics.
 --
---   Fails when a child was not loaded.  A type error that still mentions
+--   Fails when a child was not loaded, or when a @?@ is still present.
+--   Unused alternatives must already have been dropped: grafting both arms
+--   would succeed whenever those imports happened to be cached, and the
+--   result would still look unresolved.  A type error that still mentions
 --   such an import is discarded, and the caller type-checks the inlined
 --   tree instead.  Child identities come from resolution aliases, so
 --   grafting does not chain imports or evaluate headers.
@@ -108,8 +122,12 @@ graftDenotedImports
     :: Chained
     -> Expr s Import
     -> Maybe.MaybeT (StateT Status IO) (Expr s Void)
-graftDenotedImports parent =
-    Syntax.subExpressionsWith replace (graftDenotedImports parent)
+graftDenotedImports parent expression =
+    case Core.shallowDenote expression of
+        ImportAlt _ _ ->
+            empty
+        _ ->
+            Syntax.subExpressionsWith replace (graftDenotedImports parent) expression
   where
     replace imp = do
         child <- lift (chainImportQuietly parent imp)

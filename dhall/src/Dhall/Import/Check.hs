@@ -15,7 +15,7 @@ module Dhall.Import.Check
     , typecheckLoadedBounded
     , chooseResolvedArm
     , exprHasImportAlt
-    , typecheckChosenImports
+    , typecheckSubstitutedImports
     , recordResolvedAlt
     , storeChildImportType
     , recomputeWellTypedHit
@@ -44,6 +44,7 @@ import Dhall.Import.Shared
 import Dhall.Import.Subst
     ( applyAnnotatedSubstitutions
     , applyStatusSubstitutions
+    , exprHasImportAlt
     , graftDenotedImports
     , startingTypingContext
     )
@@ -97,10 +98,13 @@ import qualified Dhall.TypeCheck
 --   Haskell-API substitutions are applied to this file before the check.
 --   Those names live in 'Status', not in the starting context, so a parent
 --   such as @./child.dhall : UserType@ would otherwise report @UserType@
---   unbound.  Successful checks use denoted substitution values.  A type
---   error is rebuilt with the annotated map so the substitution parse source
---   is kept.  Substitution values are import-free, so that second check
---   mentions the same imports.
+--   unbound.  The checker substitutes first, then drops unused @?@ arms,
+--   because resolution recorded those arms on the substituted tree.
+--   Successful checks use denoted substitution values.  A type error is
+--   rebuilt with the annotated map so the substitution parse source is kept.
+--   Unused @?@ arms are dropped again after that annotated walk, because a
+--   substitution value can introduce a @?@.  Substitution values are
+--   import-free, so that second check mentions the same imports.
 typecheckWithAlreadyCheckedImports
     :: Dhall.Context.Context (Expr Src Void)
     -> Expr Src Import
@@ -119,42 +123,51 @@ typecheckWithAlreadyCheckedImportsBounded
     -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void, Bool)))
 typecheckWithAlreadyCheckedImportsBounded budget starting parsed = do
     Status { _stack } <- State.get
-    maybeChosen <- chooseResolvedArm (NonEmpty.head _stack) parsed
+    let parent = NonEmpty.head _stack
+    substituted <- applyStatusSubstitutions parsed
+    maybeChosen <- chooseResolvedArm parent substituted
     case maybeChosen of
         Nothing ->
             return Nothing
         Just chosen ->
-            typecheckChosenImportsBounded budget starting chosen
+            -- Annotate errors from the unsubstituted parsed tree.  After
+            -- annotated substitution, unused arms are dropped again: a
+            -- substitution value can introduce a @?@ that the raw file
+            -- does not contain.
+            typecheckSubstitutedImportsBounded budget starting chosen parsed
 
--- | Type-check a file whose unused @?@ arms have already been dropped.
+-- | Type-check a file whose substitutions are already applied and whose
+--   unused @?@ arms have already been dropped.
 --
---   The loader chooses those arms once, then reuses that tree for the cache
---   key, this check, and grafting.  Public checkers still choose from the
---   parsed expression.
-typecheckChosenImports
+--   @rawParsed@ is the unsubstituted parsed file used to rebuild a type
+--   error.  After annotated substitution, unused @?@ arms are dropped
+--   again, so this tree may still contain the arms of the original file.
+typecheckSubstitutedImports
     :: Dhall.Context.Context (Expr Src Void)
     -> Expr Src Import
+    -> Expr Src Import
     -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void)))
-typecheckChosenImports starting chosen = do
-    checked <- typecheckChosenImportsBounded Nothing starting chosen
+typecheckSubstitutedImports starting substituted rawParsed = do
+    checked <-
+        typecheckSubstitutedImportsBounded Nothing starting substituted rawParsed
     return (fmap (fmap fst) checked)
 
-typecheckChosenImportsBounded
+typecheckSubstitutedImportsBounded
     :: Maybe Int
     -> Dhall.Context.Context (Expr Src Void)
     -> Expr Src Import
+    -> Expr Src Import
     -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void, Bool)))
-typecheckChosenImportsBounded budget starting chosen = do
+typecheckSubstitutedImportsBounded budget starting substituted rawParsed = do
     Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
-    available <- childrenCached parent chosen
+    available <- childrenCached parent substituted
     if not available
         then return Nothing
         else case startingTypingContext starting of
             Left err ->
                 return (Just (Left err))
             Right _ -> do
-                substituted <- applyStatusSubstitutions chosen
                 prepared <- importCheckEnvironment parent substituted
                 case prepared of
                     Nothing ->
@@ -200,7 +213,7 @@ typecheckChosenImportsBounded budget starting chosen = do
                             case checked of
                                 Left err -> do
                                     annotatedErr <-
-                                        annotatedTypeError chosen recheck err
+                                        annotatedTypeError rawParsed recheck err
                                     fmap Left <$> graftTypeError parent annotatedErr
                                 Right quoted ->
                                     return (importFreeTypeBounded quoted)
@@ -210,32 +223,35 @@ typecheckChosenImportsBounded budget starting chosen = do
 --   not been loaded, or when a type error still mentions an import that
 --   cannot be grafted.  A graftable type error is returned as 'Just' ('Left').
 --   When substitutions are present, that error is rebuilt with annotated
---   substitution values so the parse source is kept.
+--   substitution values so the parse source is kept.  Unused @?@ arms are
+--   dropped again after that annotated walk.
 typecheckParsedInContext
     :: Dhall.TypeCheck.TypingContext Src
     -> Expr Src Import
     -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void)))
 typecheckParsedInContext ctx parsed = do
     Status { _stack } <- State.get
-    maybeChosen <- chooseResolvedArm (NonEmpty.head _stack) parsed
+    let parent = NonEmpty.head _stack
+    substituted <- applyStatusSubstitutions parsed
+    maybeChosen <- chooseResolvedArm parent substituted
     case maybeChosen of
         Nothing ->
             return Nothing
         Just chosen ->
-            typecheckChosenInContext ctx chosen
+            typecheckSubstitutedInContext ctx chosen parsed
 
-typecheckChosenInContext
+typecheckSubstitutedInContext
     :: Dhall.TypeCheck.TypingContext Src
     -> Expr Src Import
+    -> Expr Src Import
     -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void)))
-typecheckChosenInContext ctx chosen = do
+typecheckSubstitutedInContext ctx substituted rawParsed = do
     Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
-    available <- childrenCached parent chosen
+    available <- childrenCached parent substituted
     if not available
         then return Nothing
         else do
-            substituted <- applyStatusSubstitutions chosen
             prepared <- importCheckEnvironment parent substituted
             case prepared of
                 Nothing ->
@@ -252,7 +268,7 @@ typecheckChosenInContext ctx chosen = do
                             Left err -> do
                                 annotatedErr <-
                                     annotatedTypeError
-                                        chosen
+                                        rawParsed
                                         ( fmap
                                             (const ())
                                             . Dhall.TypeCheck.typeWithImportsContext
@@ -391,7 +407,9 @@ embedTyper types imp =
 --
 --   A file with no @?@ is already the syntax resolution kept, so this
 --   returns that tree without rebuilding it.  Recorded arms are looked up
---   only at an actual @?@.
+--   only at an actual @?@.  Call this on the same tree resolution walked.
+--   After substitutions, that is the substituted syntax: a substitution
+--   value can introduce a @?@ that the raw file does not contain.
 chooseResolvedArm
     :: Chained -> Expr Src Import -> StateT Status IO (Maybe (Expr Src Import))
 chooseResolvedArm parent expr
@@ -399,18 +417,6 @@ chooseResolvedArm parent expr
         return (Just expr)
     | otherwise =
         fmap (fmap snd) (chooseResolvedArmAt parent [] expr)
-
--- | 'True' when the expression still contains a @?@.
-exprHasImportAlt :: Expr Src Import -> Bool
-exprHasImportAlt expression =
-    case Core.shallowDenote expression of
-        ImportAlt _ _ ->
-            True
-        other ->
-            foldr
-                (\child found -> found || exprHasImportAlt child)
-                False
-                (toListOf Syntax.subExpressions other)
 
 -- | Choose recorded arms under @path@.
 --
@@ -599,29 +605,25 @@ storeChildImportType imp = do
 recomputeWellTypedHit
     :: Dhall.Crypto.SHA256Digest
     -> Expr Src Import
-    -> Maybe (Expr Src Import)
+    -> Expr Src Import
     -> Expr Src ImportHole
     -> Expr Src ImportRef
     -> Maybe SemisemanticPayload
     -> StateT Status IO LoadResult
 recomputeWellTypedHit
     semisemanticHash
-    parsedImport
-    maybeChosen
+    rawParsed
+    chosen
     resolvedExpr
     twinExpr
     previous = do
-    case Core.shallowDenote parsedImport of
+    case Core.shallowDenote chosen of
         Embed imp ->
             storeChildImportType imp
         _ ->
-            case maybeChosen of
-                Just chosen ->
-                    storeCompositionalImportType chosen
-                Nothing ->
-                    return ()
+            storeCompositionalImportType chosen rawParsed
     upgradeSemisemanticEntry semisemanticHash previous
-    finishTypecheckedImport maybeChosen resolvedExpr twinExpr
+    finishTypecheckedImport (Just chosen) resolvedExpr twinExpr
 
 -- | Semantics of a type-checked file, sharing each child that is already
 --   denoted.  Denoting the inlined tree instead would copy those children.
@@ -645,17 +647,21 @@ finishTypecheckedImport maybeChosen resolvedExpr twinExpr = do
     -- tree on every file copies both trees, including on a cache hit.
     semantics <-
         if _keptNormalizedFill
-            then denoteResolved resolvedExpr
+            then return (denoteResolved resolvedExpr)
             else
                 case maybeChosen of
                     Just chosen ->
+                        -- The loader already substituted this file and
+                        -- dropped unused arms on that substituted tree.
+                        -- Substituting again would rewrite names that
+                        -- survived the first pass.
                         sharedImportValue
                             parent
                             chosen
                             (holeFree resolvedExpr)
                             twinExpr
                     Nothing ->
-                        denoteResolved resolvedExpr
+                        return (denoteResolved resolvedExpr)
 
     return
         ( LoadOk ImportSemantics
@@ -665,32 +671,39 @@ finishTypecheckedImport maybeChosen resolvedExpr twinExpr = do
             }
         )
   where
-    denoteResolved expr = do
-        substitutedResolved <-
-            applyStatusSubstitutions (holeFree expr)
-        return (Core.denote substitutedResolved)
+    -- Resolution walked the substituted file, so the inlined tree is
+    -- already substituted.  Denote it without applying the map again.
+    denoteResolved expr =
+        Core.denote (holeFree expr)
 
 -- | Rebuild a denoted type error with annotated substitution values.
 --
 --   The successful check uses denoted values.  Re-running the same check
---   with the annotated map keeps the parse source of a substitution.  If
---   that second check unexpectedly succeeds, the denoted error is kept.
+--   with the annotated map keeps the parse source of a substitution.  A
+--   substitution value can introduce a @?@, so unused arms are dropped
+--   again after that annotated walk.  If the kept arm is unknown, or the
+--   second check unexpectedly succeeds, the denoted error is kept.
 annotatedTypeError
     :: Expr Src Import
     -> (Expr Src Import -> Either (TypeError Src Import) ())
     -> TypeError Src Import
     -> StateT Status IO (TypeError Src Import)
-annotatedTypeError chosen recheck denotedErr = do
-    Status { _substitutions } <- State.get
+annotatedTypeError raw recheck denotedErr = do
+    Status { _substitutions, _stack } <- State.get
     if Dhall.Map.size _substitutions == 0
         then return denotedErr
         else do
-            annotated <- applyAnnotatedSubstitutions chosen
-            case recheck annotated of
-                Left err ->
-                    return err
-                Right () ->
+            annotated <- applyAnnotatedSubstitutions raw
+            maybeChosen <- chooseResolvedArm (NonEmpty.head _stack) annotated
+            case maybeChosen of
+                Nothing ->
                     return denotedErr
+                Just chosen ->
+                    case recheck chosen of
+                        Left err ->
+                            return err
+                        Right () ->
+                            return denotedErr
 
 -- | Replace every import in a type error with that import's cached value.
 --
@@ -769,14 +782,20 @@ upgradeSemisemanticEntry semisemanticHash previous = do
 
 -- | Type-check this file from the types of its children and store the result.
 --
---   @chosenImport@ must already be the syntax resolution kept.  A failure
---   leaves the map unchanged.  On a cache hit the file is already known to
---   type-check.
-storeCompositionalImportType :: Expr Src Import -> StateT Status IO ()
-storeCompositionalImportType chosenImport = do
+--   @chosenImport@ must already be the substituted syntax resolution kept.
+--   @rawParsed@ is the unsubstituted parsed file used to rebuild a type
+--   error.  A failure leaves the map unchanged.  On a cache hit the file is
+--   already known to type-check.
+storeCompositionalImportType
+    :: Expr Src Import -> Expr Src Import -> StateT Status IO ()
+storeCompositionalImportType chosenImport rawParsed = do
     Status { _startingContext, _stack } <- State.get
     logWhen _logTypecheck LogTypecheck ("Typechecking " <> prettyChained (NonEmpty.head _stack))
-    checked <- typecheckChosenImports _startingContext chosenImport
+    checked <-
+        typecheckSubstitutedImports
+            _startingContext
+            chosenImport
+            rawParsed
     case checked of
         Just (Right inferred) ->
             zoom importTypes

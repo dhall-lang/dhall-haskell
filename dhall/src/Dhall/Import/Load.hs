@@ -37,7 +37,7 @@ import Dhall.Import.Check
     , finishTypecheckedImport
     , recomputeWellTypedHit
     , storeChildImportType
-    , typecheckChosenImports
+    , typecheckSubstitutedImports
     , writeCurrentImportType
     )
 import Dhall.Import.Errors
@@ -306,6 +306,12 @@ loadImportWithSemisemanticCache
         Left err   -> throwMissingImport (Imported _stack err)
         Right expr -> return expr
 
+    -- Substitute this file's own syntax before resolving imports.  Children
+    -- are substituted in their own loads.  Resolving first and substituting
+    -- the inlined tree afterwards would rewrite names that survived the
+    -- first substitution pass.
+    parsedResolved <- applyStatusSubstitutions parsedImport
+
     Status { _collectedImportErrors = errorsBefore, _embeddedHoleCount = holesBefore } <-
         State.get
     Status
@@ -324,7 +330,7 @@ loadImportWithSemisemanticCache
                 { _resolvingAltSrc = Nothing
                 , _resolvingAltExpr = Nothing
                 , _altPath = []
-                , _trackAltPath = exprHasImportAlt parsedImport
+                , _trackAltPath = exprHasImportAlt parsedResolved
                 , _keptNormalizedFill = False
                 }
         )
@@ -334,7 +340,7 @@ loadImportWithSemisemanticCache
     -- loads restore it afterward so a parent fill is not lost.
     (do
         (resolvedExpr, twinExpr, _) <-
-            _resolveImports parsedImport
+            _resolveImports parsedResolved
                 `finally`
                     State.modify'
                         ( \s ->
@@ -367,30 +373,42 @@ loadImportWithSemisemanticCache
             else do
                 Status {..} <- State.get
 
-                -- Cache key: the syntax resolution kept, hashes of the products
-                -- that loaded, and ordered fingerprints of the starting context
-                -- and substitutions. Unused `?` arms are dropped first so key
-                -- construction does not chain or fetch them. That chosen tree
-                -- is reused for type-checking and grafting. If the kept arm is
+                -- Cache key: the unsubstituted syntax resolution kept, hashes
+                -- of the products that loaded, and ordered fingerprints of the
+                -- starting context and substitutions. Unused `?` arms are
+                -- dropped first so key construction does not chain or fetch
+                -- them. Type-checking and grafting use the same choice on the
+                -- substituted tree, because a substitution value can introduce
+                -- a `?` that the raw file does not contain. If the kept arm is
                 -- unknown, skip the disk cache rather than key unused syntax,
                 -- and name this file by the product that loaded so a parent key
                 -- still changes when that product changes.
-                maybeChosen <- chooseResolvedArm import_ parsedImport
+                maybeChosen <- chooseResolvedArm import_ parsedResolved
+                -- An empty map leaves the parsed tree unchanged, so the
+                -- unsubstituted key is the same choice.  A non-empty map
+                -- can introduce `?`, and the disk key still names the raw
+                -- selected syntax.
+                maybeKey <-
+                    if Dhall.Map.size _substitutions == 0
+                        then return maybeChosen
+                        else chooseResolvedArm import_ parsedImport
 
-                importSemantics0 <- case maybeChosen of
-                    Nothing -> do
+                let skipCache = do
                         loaded <-
                             typecheckFromSource
                                 parsedImport
-                                Nothing
+                                parsedResolved
+                                maybeChosen
                                 resolvedExpr
                                 twinExpr
                                 Nothing
                         rememberLoadedProductEdge import_ loaded
                         return loaded
-                    Just chosenImport -> do
+
+                importSemantics0 <- case (maybeChosen, maybeKey) of
+                    (Just chosen, Just keyImport) -> do
                         semisemanticHash <-
-                            computeMerkleSemisemanticHash import_ chosenImport
+                            computeMerkleSemisemanticHash import_ keyImport
 
                         zoom merkleHashCache
                             (State.modify' (Dhall.Map.insert import_ semisemanticHash))
@@ -416,7 +434,7 @@ loadImportWithSemisemanticCache
                                         recomputeWellTypedHit
                                             semisemanticHash
                                             parsedImport
-                                            maybeChosen
+                                            chosen
                                             resolvedExpr
                                             twinExpr
                                             mCached
@@ -428,7 +446,7 @@ loadImportWithSemisemanticCache
                                 recomputeWellTypedHit
                                     semisemanticHash
                                     parsedImport
-                                    maybeChosen
+                                    chosen
                                     resolvedExpr
                                     twinExpr
                                     mCached
@@ -437,21 +455,25 @@ loadImportWithSemisemanticCache
                             _ ->
                                 typecheckFromSource
                                     parsedImport
+                                    parsedResolved
                                     maybeChosen
                                     resolvedExpr
                                     twinExpr
                                     (Just semisemanticHash)
+                    _ ->
+                        skipCache
 
                 return importSemantics0
         ) `finally` restoreFill
   where
-    typecheckFromSource parsedImport maybeChosen resolvedExpr twinExpr maybeHash = do
+    typecheckFromSource parsedImport parsedResolved maybeChosen resolvedExpr twinExpr maybeHash = do
         Status {..} <- State.get
-        substitutedExpr <-
-            applyStatusSubstitutions
-                (unsafeCoerce resolvedExpr :: Expr Src Void)
+        -- The resolved tree already has this file's substitutions applied.
+        -- Substituting it again would rewrite names that survived the first
+        -- pass, including names that came from already-substituted children.
+        let substitutedExpr = unsafeCoerce resolvedExpr :: Expr Src Void
 
-        case Core.shallowDenote parsedImport of
+        case Core.shallowDenote parsedResolved of
             Embed imp -> do
                 storeChildImportType imp
                 case maybeHash of
@@ -465,7 +487,10 @@ loadImportWithSemisemanticCache
                 logWhen _logTypecheck LogTypecheck ("Typechecking " <> prettyChained import_)
                 checked <- case maybeChosen of
                     Just chosen ->
-                        typecheckChosenImports _startingContext chosen
+                        typecheckSubstitutedImports
+                            _startingContext
+                            chosen
+                            parsedImport
                     Nothing ->
                         return Nothing
                 typ <- case checked of

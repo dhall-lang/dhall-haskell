@@ -237,8 +237,8 @@ data Status = Status
 
     , _importBodies :: Map ImportRef (Expr Src ImportRef)
     -- ^ Body of each cached import with child imports replaced by their
-    --   references.  Source spans are stripped when evaluation forces the
-    --   body.  An already-closed import stores that closed expression.
+    --   references.  Source spans are stripped when the body is stored.
+    --   An already-closed import stores that closed expression.
 
     , _importRefCount :: !Int
     -- ^ Next 'ImportRef' to allocate.
@@ -381,8 +381,10 @@ data Status = Status
     --   only for callers that would not read it.
 
     , _sharedEvaluation :: Bool
-    -- ^ 'True' when the caller will evaluate through 'normalizeLoaded'.
-    --   'loadWith' leaves this 'False' and does not build a second syntax tree.
+    -- ^ 'True' when the current traversal is building a twin.
+    --   'loadWith' leaves this 'False' and does not build a second syntax
+    --   tree.  After 'loadWithShared' returns, this flag is restored, but
+    --   retained bodies can still be evaluated with 'normalizeLoaded'.
 
     , _verifySemanticHash :: Bool
     -- ^ When 'True', a hashed import is normalized and rejected if its

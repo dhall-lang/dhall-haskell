@@ -154,10 +154,11 @@ type-checking.
 - `_substitutions` is a map of names the Haskell API asked to replace.
 `_resolvedSubstitutions` is that map prepared for use, computed at most
 once per run. Public load entry points apply this map once to the root
-expression. Each imported file applies it again when that file is
-type-checked and when its value is built. The fully inlined tree is not
-substituted a second time: chaining is forward-only, so a second walk
-is not idempotent.
+expression. Each imported file applies it to the parsed syntax before
+resolving imports. The compositional checker substitutes the parsed file
+first, then drops unused `?` arms, because those arms were recorded on
+the substituted tree. The fully inlined tree is not substituted a second
+time: chaining is forward-only, so a second walk is not idempotent.
 - `_normalizeHeadersIn` and `_resolveImports` are installed by
 `emptyStatus` and `remoteStatus`. `emptyStatusWith` leaves them as
 errors so chaining and loading can live in separate modules.
@@ -321,8 +322,10 @@ product that loaded.
    - Otherwise type-check this file from its children's types (section 8).
    A compositional type error is grafted so the printed expressions are
    import-free. When substitutions are present, the error is rebuilt with
-   annotated substitution values so the parse source is kept. If that
-   check cannot run, type-check the inlined expression.
+   annotated substitution values so the parse source is kept. Unused
+   `?` arms are dropped again after that annotated walk, because a
+   substitution value can introduce a `?`. If that check cannot run,
+   type-check the inlined expression.
    - Store the type and write the disk entry.
    - Build the value and return it marked type-checked, not yet simplified.
 
@@ -337,13 +340,17 @@ evaluation.
 `sharedImportValue` builds the value stored in `_cache`. Both paths avoid
 copying every child at every level.
 
+Each imported file has its substitutions applied to the parsed syntax
+before imports are resolved. Children were already substituted in their
+own loads. Substituting the inlined tree afterwards would rewrite names
+that survived that first pass.
+
 **When the shared tree is being built**
 
-1. Drop source notes from this file's shared tree first, then apply
+1. Resolve the already-substituted file, producing a twin whose children
 
-   substitutions. Dropping notes first matters: doing it afterwards would
-    copy every substitution into the copy.
-2. Save that tree as this import's body.
+   are import numbers.
+2. Save that tree as this import's body, without source notes.
 3. Walk the shared tree and the inlined expression together. They have the
 
    same shape. At each import number, record the inlined child's value.
@@ -360,14 +367,16 @@ children by pointer.
 
 **When only the inlined expression is being built**
 
-1. Apply substitutions to the parsed file.
-2. Replace each import in that file with the child's finished value from
+1. Keep the arm of each `?` that resolution selected on the substituted
+   file. A substitution value can introduce a `?` that the raw file did
+   not contain, so the choice is made on that substituted tree.
+2. Replace each import in that selected syntax with the child's finished
 
-   `_cache`.
-3. If any child is missing from `_cache`, that replacement fails. The unused
+   value from `_cache`.
+3. Grafting rejects a leftover `?`. If a child is missing from `_cache`,
 
-   side of `?` is a common reason. The fallback is to drop notes from the
-    inlined expression, which does copy the children that were already inlined.
+   including a collected import hole, the already inlined tree is used.
+    That tree is not substituted again.
 
 A hashed import that then passes its integrity check overwrites the shared
 body with the fully simplified value (`replaceImportBody`).
@@ -402,13 +411,14 @@ It needs the `Status` from the same load, including `_resolvedAlts`. A later
 `?` and type-checks the inlined tree. The language server restores
 `_resolvedAlts` with the other cache maps, so a later load of a cached
 file still follows the arm that loaded. The parsed root is still
-unsubstituted: the checker applies the substitution map itself. The
-inlined tree from a public load already has those substitutions, so the
-fallback type-checks that tree as it is. A compositional type error is
+unsubstituted: the checker substitutes that tree, then drops unused
+`?` arms. The inlined tree from a public load already has those
+substitutions, so the fallback type-checks that tree as it is. A compositional type error is
 returned after every import in the error has been replaced by the cached
 value of that import. When substitutions are present, the error is
-rebuilt with annotated substitution values. If an import cannot be
-grafted, the inlined checker runs instead.
+rebuilt with annotated substitution values, then unused `?` arms are
+dropped again. If an import cannot be grafted, the inlined checker
+runs instead.
 
 A file whose whole text is one import does not need a fresh check. Its type
 is the child's type (`storeChildImportType`).
@@ -475,12 +485,26 @@ this pretty-printer, so they never run CSE.
 `alphaBetaNormalForIntegrityHash` produces the fully simplified form whose
 hash is the integrity hash:
 
-- An already simplified import is only renamed to canonical bound names.
-- With no custom simplifier, the shared body is simplified with
-`normalizeLoaded` when one was kept. Otherwise the inlined value is
-simplified.
+- The normalizer argument is the one used. `Nothing` selects the builtin
+simplifier, even if `Status` carries a custom one.
+- An already simplified import is only renamed to canonical bound names
+when the requested normalizer is the builtin one. A custom normalizer
+still sees the inlined value, because the stored tree may have been
+simplified by a different normalizer.
+- With no custom simplifier, a retained shared body is simplified with
+`normalizeLoaded` when bodies were kept and every import reference
+reachable from that twin, including through nested bodies, still has a
+body. That choice does not depend on `_sharedEvaluation`, which is
+restored after `loadWithShared` returns.
+Otherwise the inlined value is simplified.
 - With a custom simplifier, the inlined value is simplified with that
 simplifier.
+
+Each call to `normalizeLoaded` builds a fresh shared environment from the
+retained bodies. Type-checking builds a separate environment from cached
+expression semantics. Sharing therefore lasts for one evaluation, not
+across type-checking, hashing, and a later root normalization. A diamond
+that crosses those phases can repeat work; the results still agree.
 
 The bytes that are hashed are that simplified expression, encoded, after
 bound names are rewritten to a canonical form.
@@ -544,7 +568,8 @@ rule. `dhall type` infers a type and does not need the simplified value.
 - Library `input`, `inputExpr`, `interpretExpr`, and `fromExpr`, through
 `typecheckLoaded` and, when a value is needed, `normalizeLoaded`. The
 public load applies the substitution map to the root expression. Each
-imported file applies that same map when its value is built. A custom
+imported file applies that same map to its parsed syntax before resolving
+imports. A custom
 simplifier switches the final simplification back to the inlined
 expression.
 - `dhall freeze`, when no custom simplifier is set. The import is loaded with
