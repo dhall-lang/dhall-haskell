@@ -69,7 +69,6 @@ import Dhall.Pretty                      (Ann, UnescapedLabel (..))
 import Dhall.Src                         (Src)
 import Lens.Micro                        (anyOf, over)
 import Prettyprinter                     (Doc, Pretty (..), vsep)
-import Unsafe.Coerce                     (unsafeCoerce)
 
 import Dhall.Syntax
     ( Binding (..)
@@ -176,7 +175,7 @@ typeWithImports
     -> Expr s a
     -> Either (TypeError s a) (Expr s a)
 typeWithImports typer semantics context expression =
-    quoteType ctx <$> inferWithImports typer semantics context expression
+    quoteType ctx <$> infer typer ctx expression
   where
     ctx = installImports semantics (contextToCtx context)
 
@@ -197,27 +196,15 @@ typeWithImportsBounded budget typer semantics context expression = do
   where
     ctx = installImports semantics (contextToCtx context)
 
-inferWithImports
-    :: (Eq a, Ord a, Pretty a)
-    => Typer a
-    -> Data.Map.Map a (Expr Void a)
-    -> Context (Expr s a)
-    -> Expr s a
-    -> Either (TypeError s a) (Val a)
-inferWithImports typer semantics context expression =
-    infer typer (installImports semantics (contextToCtx context)) expression
-
 -- | 'typeWithImports' in a 'TypingContext', so a let fragment can reuse
 --   bindings that were already checked.
 --
 --   Every 'TypingContext' is built from expressions whose embed type is
---   'X'. Those expressions contain no 'Embed', so the stored values,
---   including function closures, contain no embedded keys. The embed
---   parameter of a stored value is used only by an embedded key and by the
---   import resolver in the environment. Reinterpreting the context at the
---   fragment's embed type is therefore safe: conversion looks up an
---   'Embed' only in the expression being checked, and @semantics@ supplies
---   that value.
+--   'X'. Those expressions contain no 'Embed'. The stored types and values
+--   are quoted and evaluated again at the fragment's embed type, so a
+--   function closure does not keep dictionaries specialized to 'X'.
+--   @semantics@ supplies values for any 'Embed' in the fragment being
+--   checked.
 typeWithImportsContext
     :: (Eq a, Ord a, Pretty a)
     => Typer a
@@ -499,12 +486,46 @@ quoteTypeBounded budget ctx typeVal =
     let (quoted, cut) = Eval.quoteBounded budget (Eval.envNames (values ctx)) typeVal
     in  (Dhall.Core.renote quoted, cut)
 
--- | Reinterpret a typing context at another embed type.
+-- | Rebuild an import-free typing context at another embed type.
 --
---   Safe because a 'TypingContext' is built only from expressions of embed
---   type 'X'. See 'typeWithImportsContext'.
-importFreeContext :: TypingContext s -> Ctx a
-importFreeContext (TypingContext ctx) = unsafeCoerce ctx
+--   Each stored type and value is quoted in the names of the environment
+--   that produced it, then evaluated again. Closures therefore capture the
+--   rebuilt environment rather than a coerced 'X' environment. See
+--   'typeWithImportsContext'.
+importFreeContext :: Eq a => TypingContext s -> Ctx a
+importFreeContext (TypingContext (Ctx env0 types0)) =
+    rebuild types0 env0
+  where
+    rebuild TypesEmpty _ =
+        Ctx Empty TypesEmpty
+
+    rebuild (TypesBind ts x t) env =
+        let outerEnv =
+                dropBinding env
+
+            Ctx vs ts' =
+                rebuild ts outerEnv
+
+            names =
+                Eval.envNames outerEnv
+
+            t' =
+                Eval.eval vs (fmap absurd (Eval.quote names t))
+
+            ts'' =
+                TypesBind ts' x t'
+        in  case env of
+                Extend _ _ v ->
+                    let v' =
+                            Eval.eval vs (fmap absurd (Eval.quote names v))
+                    in  Ctx (Extend vs x v') ts''
+
+                _ ->
+                    Ctx (Skip vs x) ts''
+
+    dropBinding (Extend rest _ _) = rest
+    dropBinding (Skip rest _) = rest
+    dropBinding env = env
 
 data Types a = TypesEmpty | TypesBind !(Types a) {-# UNPACK #-} !Text (Val a)
 

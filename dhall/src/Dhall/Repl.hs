@@ -446,8 +446,9 @@ addBinding string = do
         -- Evaluate in the context that includes implicit `it`, then store
         -- that value among named bindings only. `:let x = it` captures the
         -- current `it`, and later implicit results do not accumulate in the
-        -- named context. The quoted form is lazy: `:save` and completion
-        -- force it, and later uses of the name reuse the stored value.
+        -- named context. `quoteCheckedValue` builds the syntax when
+        -- `bindingExpr` is demanded: `:save` and completion force it, and
+        -- later uses of the name reuse the stored value.
         let context =
                 contextWithIt e
 

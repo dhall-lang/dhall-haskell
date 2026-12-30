@@ -334,10 +334,10 @@ typeWithImportsContextDependentQuote = do
             )
     inferred @?= var "A" 0
 
--- | The coerce path reinterprets stored closures at the fragment's embed
--- type. A let-bound function in the context must still apply, and a live
--- import beside that application must type-check. Quoting still uses the
--- context names.
+-- | Rebuilding the context re-evaluates stored closures at the fragment's
+-- embed type. A let-bound function in the context must still apply, and a
+-- live import beside that application must type-check. Quoting still uses
+-- the context names.
 typeWithImportsContextLiveClosure :: Tasty.HUnit.Assertion
 typeWithImportsContextLiveClosure = do
     ctx <-
