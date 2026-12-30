@@ -180,6 +180,17 @@ exprHasHole expr =
 
 -- If the URL contains headers typecheck them and replace them with their normal
 -- forms.
+--
+-- If an import inside the headers failed, they are returned unchanged.  The
+-- error is already recorded, and 'resolveImports' sees the hole count grow.
+--
+-- 'loadInlinedKeepingShared' coerces the resolved headers to
+-- @'Expr' 'Src' 'Void'@.  That coercion is valid only when every import in
+-- the headers succeeded.  A hole left by 'CollectErrors' is not a 'Void',
+-- and walking the coerced tree in 'normalizeHeaders' or @fmap absurd@ is
+-- undefined.  The hole count is the signal that the coerced value must be
+-- discarded: when it grew, this function returns the original URL and does
+-- not inspect the loaded headers.
 normalizeHeadersIn :: URL -> StateT Status IO URL
 normalizeHeadersIn url@URL { headers = Just headersExpression } = do
     Status
@@ -189,6 +200,7 @@ normalizeHeadersIn url@URL { headers = Just headersExpression } = do
         , _altPath = savedAltPath
         , _trackAltPath = savedTrackAltPath
         , _keptNormalizedFill = savedFill
+        , _embeddedHoleCount = holesBefore
         } <- State.get
     -- Keep the outer load's shared-evaluation flag.  `loadWith` would turn it
     -- off, cache the header file with no body, and a later code import of
@@ -218,9 +230,16 @@ normalizeHeadersIn url@URL { headers = Just headersExpression } = do
                             , _keptNormalizedFill = savedFill
                             }
                     )
-    let handler (e :: SomeException) = throwMissingImport (Imported _stack e)
-    normalized <- liftIO $ handle handler (normalizeHeaders loadedExpr)
-    return url { headers = Just (fmap absurd normalized) }
+    Status { _embeddedHoleCount = holesAfter } <- State.get
+    if holesAfter /= holesBefore
+        -- The coerced headers still contain holes, so they are not
+        -- type-checked or replaced with a normal form.  'resolveImports'
+        -- will skip the fetch.
+        then return url
+        else do
+            let handler (e :: SomeException) = throwMissingImport (Imported _stack e)
+            normalized <- liftIO $ handle handler (normalizeHeaders loadedExpr)
+            return url { headers = Just (fmap absurd normalized) }
 
 normalizeHeadersIn url = return url
 
@@ -286,6 +305,11 @@ loadWith expression = do
 --
 --   Unlike 'loadWith', this leaves '_sharedEvaluation' unchanged.  Nested
 --   header loads use it so a shared outer load still records import bodies.
+--
+--   The result is coerced to @'Expr' 'Src' 'Void'@.  In 'CollectErrors' that
+--   coercion is valid only when every child import succeeded: a failed
+--   import is still an 'ImportHole' in the tree.  'normalizeHeadersIn'
+--   therefore compares the hole count before using the result.
 loadInlinedKeepingShared :: Expr Src Import -> StateT Status IO (Expr Src Void)
 loadInlinedKeepingShared expression = do
     Status { _altPath = savedPath, _trackAltPath = savedTrack } <- State.get
@@ -412,6 +436,14 @@ resolveImports expr₀ = case expr₀ of
 
     child <- chainImport parent import₀
 
+    -- 'Status {..}' above is the state before chaining.  For a URL import,
+    -- 'chainImport' resolves the headers and may embed holes.  Read the
+    -- count again afterwards.  '_embeddedHoleCount' is still the pre-chain
+    -- value, so the comparison below sees holes that header resolution
+    -- added.  Re-binding 'Status {..}' here would make both sides the new
+    -- count.
+    Status { _embeddedHoleCount = holesAfter } <- State.get
+
     let local (Chained (Import (ImportHashed _ (Remote  {})) _)) = False
         local (Chained (Import (ImportHashed _ (Local   {})) _)) = True
         local (Chained (Import (ImportHashed _ (Env     {})) _)) = True
@@ -434,7 +466,14 @@ resolveImports expr₀ = case expr₀ of
     let stackWithChild = NonEmpty.cons child _stack
 
     zoom stack (State.put stackWithChild)
-    loaded <- loadImport child
+    loaded <-
+        if holesAfter /= _embeddedHoleCount
+            -- An import inside the headers of this URL failed.  Its error is
+            -- already recorded, so the URL is not fetched and becomes a hole.
+            -- '_embeddedHoleCount' is the count from before 'chainImport';
+            -- 'holesAfter' is the count after it.
+            then fmap LoadHole nextPlaceholder
+            else loadImport child
     zoom stack (State.put _stack)
     case loaded of
         LoadHole hole -> do
