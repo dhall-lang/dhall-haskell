@@ -3,7 +3,8 @@
 * `Natural/fold` forces selected record fields at each step. The previous
   unit-monoid walk could skip those fields, so a mixed accumulator such as
   `{ n : Natural, xs : List Natural }` could leave a chain of deferred
-  increments. List-typed fields stay lazy.
+  increments. List-typed fields stay lazy. The field walk does not allocate
+  an intermediate list of fields.
 * REPL evaluation keeps one implicit `it` binding. A later expression
   replaces that result instead of leaving `it@1` in scope. Implicit `it`
   still shadows `:let it`, and `:clear` drops named bindings while leaving

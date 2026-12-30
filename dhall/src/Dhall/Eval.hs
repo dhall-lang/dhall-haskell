@@ -47,6 +47,7 @@ module Dhall.Eval (
   , eval
   , quote
   , quoteBounded
+  , forceAccWHNF
   , envNames
   , countNames
   , conv
@@ -64,7 +65,7 @@ module Dhall.Eval (
 
 import Data.Bifunctor     (first)
 import Data.ByteString    (ByteString)
-import Data.Foldable      (foldl', foldr', toList)
+import Data.Foldable      (foldr', toList)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Sequence      (Seq, ViewL (..), ViewR (..))
 import Data.Text          (Text)
@@ -91,6 +92,7 @@ import Dhall.Syntax
     )
 
 import qualified Data.Char
+import qualified Data.Map.Strict as Map.Strict
 import qualified Data.Sequence as Sequence
 import qualified Data.Set
 import qualified Data.Text     as Text
@@ -663,7 +665,10 @@ forceAccWHNF accTy !v =
             -- Sequence every selected field. 'foldMapWithKey' at '()' does
             -- not: the unit monoid can produce '()' without running a field
             -- action, so a Natural field could stay a thunk tower.
-            let !_ = foldl' (\acc (k, x) -> seqField tm k x `seq` acc) () (Map.toList vm)
+            -- Walk the inner 'Data.Map' directly. 'Map.toList' rebuilds an
+            -- insertion-ordered list, and that allocation showed up on
+            -- IterateAlt.
+            let !_ = Map.Strict.foldlWithKey' (\_ k x -> seqField tm k x) () (Map.toMap vm)
             in  v
         (VOptional t, VSome x) ->
             let !x' = forceAccWHNF t x

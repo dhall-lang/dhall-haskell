@@ -2,9 +2,12 @@
 
 module Dhall.Test.Normalization where
 
+import Control.Exception (SomeException, evaluate, try)
+import Data.List       (isInfixOf)
 import Data.Text       (Text)
 import Data.Void       (Void)
 import Dhall.Core      (Expr (..), Var (..), throws)
+import Dhall.Eval      (Val (..), forceAccWHNF)
 import System.FilePath ((</>))
 import Test.Tasty      (TestTree)
 
@@ -13,6 +16,7 @@ import qualified Data.Text.IO     as Text.IO
 import qualified Dhall.Context    as Context
 import qualified Dhall.Core       as Core
 import qualified Dhall.Import     as Import
+import qualified Dhall.Map        as Map
 import qualified Dhall.Parser     as Parser
 import qualified Dhall.Test.Util  as Test.Util
 import qualified Dhall.TypeCheck  as TypeCheck
@@ -55,6 +59,8 @@ getTests = do
                     ]
                 , Tasty.testGroup "unit tests"
                     [ unitTests
+                    , boolEqNeMatrix
+                    , naturalFoldForcing
                     ]
                 , Tasty.testGroup "alpha-normalization"
                     [ alphaNormalizationTests
@@ -69,7 +75,6 @@ customization =
     Tasty.testGroup "customization"
         [ simpleCustomization
         , nestedReduction
-        , boolEqNeMatrix
         ]
 
 simpleCustomization :: TestTree
@@ -260,3 +265,79 @@ boolEqNeMatrix =
             Tasty.HUnit.assertBool
                 "normal form is recognized as normalized"
                 (Core.isNormalized evalNF)
+
+-- | 'forceAccWHNF' must sequence a Natural record field and must leave a
+-- List field as a thunk. The fields are built with 'fmap', so they stay
+-- unevaluated until the walk forces them. A timeout on a Dhall fold does
+-- not distinguish those two outcomes.
+naturalFoldForcing :: TestTree
+naturalFoldForcing =
+    Tasty.testGroup "Natural/fold accumulator forcing"
+        [ Tasty.HUnit.testCase "forces a Natural record field" $ do
+            let value = mixedRecord (error "Natural field stayed lazy") (VListLit Nothing mempty)
+            forced <- try (evaluate (forceAccWHNF mixedType value))
+            case forced of
+                Left err ->
+                    Tasty.HUnit.assertBool
+                        (show (err :: SomeException))
+                        ("Natural field stayed lazy" `isInfixOf` show err)
+                Right _ ->
+                    Tasty.HUnit.assertFailure "Natural record field was not forced"
+        , Tasty.HUnit.testCase "leaves a List record field lazy" $ do
+            let value = mixedRecord (VNaturalLit 1) (error "List field was forced")
+            _ <- evaluate (forceAccWHNF mixedType value)
+            return ()
+        , Tasty.HUnit.testCase "mixed-record fold still projects the counter" $ do
+            parsed <-
+                throws
+                    ( Parser.exprFromText
+                        "mixed-record-fold"
+                        ( Text.unlines
+                            [ "let Acc = { n : Natural, xs : List Natural }"
+                            , "let step = λ(acc : Acc) → { n = acc.n + 1, xs = acc.xs }"
+                            , "let start = { n = 0, xs = [] : List Natural }"
+                            , "in  (Natural/fold 5 Acc step start).n"
+                            ]
+                        )
+                    )
+            let resolved = fmap (\_ -> error "unexpected import") parsed
+            (Core.normalize (Core.denote resolved) :: Core.Expr Void Void)
+                Tasty.HUnit.@?= Core.NaturalLit 5
+        , Tasty.HUnit.testCase "list append fold length under default evaluation" $
+            assertFoldLength Core.normalize
+        , Tasty.HUnit.testCase "list append fold length under normalizeWith" $
+            assertFoldLength
+                (\expression -> Core.normalizeWith (Just custom) expression)
+        ]
+  where
+    custom = Core.ReifiedNormalizer (\_ -> pure Nothing)
+
+    assertFoldLength
+        :: (Core.Expr Void Void -> Core.Expr Void Void)
+        -> IO ()
+    assertFoldLength normalizeIt = do
+        parsed <-
+            throws
+                ( Parser.exprFromText
+                    "list-append-fold"
+                    ( Text.unlines
+                        [ "List/length Natural"
+                        , "  ( Natural/fold 5 (List Natural)"
+                        , "      (λ(xs : List Natural) → xs # [ 0 ])"
+                        , "      ([] : List Natural)"
+                        , "  )"
+                        ]
+                    )
+                )
+        let resolved = fmap (\_ -> error "unexpected import") parsed
+        normalizeIt (Core.denote resolved) Tasty.HUnit.@?= Core.NaturalLit 5
+
+    mixedType =
+        VRecord
+            (Map.fromList [ ("n", VNatural), ("xs", VList VNatural) ])
+
+    mixedRecord n xs =
+        VRecordLit (fmap choose (Map.fromList [ ("n", False), ("xs", True) ]))
+      where
+        choose True = xs
+        choose False = n
