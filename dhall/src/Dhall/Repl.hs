@@ -175,7 +175,7 @@ replWithLogFlags characterSet explain limits remoteImportMode logFlags parserImp
 data Env = Env
   { envBindings          :: Dhall.Context.Context Binding
   , envContext           :: Dhall.TypingContext Src
-  , envIt                :: Maybe Binding
+  , envIt                :: Maybe Dhall.CheckedBinding
   , explain              :: Bool
   , characterSet         :: CharacterSet
   , outputHandle         :: Maybe System.IO.Handle
@@ -190,19 +190,18 @@ data Env = Env
 --
 --   Implicit @it@ is kept in its own slot and inserted in front of named
 --   bindings, so it shadows an explicit @:let it@ and does not accumulate
---   as @it@, @it@1@, … across successful expressions.
+--   as a stack of earlier results across successful expressions.
+--
+--   The stored value is the evaluated result. Inserting it does not
+--   evaluate the printed normal form again.
 contextWithIt :: Env -> Dhall.TypingContext Src
 contextWithIt Env { envContext, envIt } =
   case envIt of
     Nothing ->
       envContext
 
-    Just Binding { bindingExpr, bindingType } ->
-      Dhall.extendAlreadyChecked
-        "it"
-        (Dhall.Core.denote bindingType)
-        (Dhall.Core.denote bindingExpr)
-        envContext
+    Just checked ->
+      Dhall.extendCheckedBinding "it" checked envContext
 
 
 emptyEnv :: Env
@@ -297,13 +296,29 @@ evalUnlimited src = do
   exprType <-
     typeCheck loaded
 
-  -- Quote the evaluated value once for display. The previous implicit `it`
-  -- is already in the typing context used by `normalizeForOutput`.
-  (normalized, quoteCut) <-
-    normalizeForOutput loaded
+  env <- get
 
-  modify ( \e ->
-    e { envIt = Just ( Binding normalized exprType ) } )
+  when (Dhall._logNF (envLogFlags env)) $
+      Util.printLog Util.LogNF "Normalizing REPL input"
+
+  -- Evaluate once and keep that value as `it`. The quote below is only for
+  -- display: a truncated or CSE-rewritten print must not replace the value
+  -- that later commands see.
+  let context = contextWithIt env
+
+      checked = Dhall.evaluateAlreadyChecked context exprType loaded
+
+      limits = replLimits env
+
+      (normalized, quoteCut) =
+        case (replMaxOutputSize limits, replCSE limits) of
+          (Just nbytes, Nothing) ->
+            Dhall.quoteCheckedValueBounded nbytes context checked
+
+          _ ->
+            (Dhall.quoteCheckedValue context checked, False)
+
+  modify ( \e -> e { envIt = Just checked } )
 
   output quoteCut normalized
 
@@ -428,19 +443,22 @@ addBinding string = do
 
   modify
     ( \e ->
-        -- Normalize in the context that includes implicit `it`, then store
-        -- the result among named bindings only.  That matches the earlier
-        -- REPL: `:let x = it` captures the current `it`, and later implicit
-        -- results do not accumulate in the named context.
-        let bindingExpr =
-                Dhall.normalizeWithContext (contextWithIt e) resolved
+        -- Evaluate in the context that includes implicit `it`, then store
+        -- that value among named bindings only. `:let x = it` captures the
+        -- current `it`, and later implicit results do not accumulate in the
+        -- named context. The quoted form is lazy: `:save` and completion
+        -- force it, and later uses of the name reuse the stored value.
+        let context =
+                contextWithIt e
+
+            checked =
+                Dhall.evaluateAlreadyChecked context bindingType resolved
+
+            bindingExpr =
+                Dhall.quoteCheckedValue context checked
 
             ctx' =
-                Dhall.extendAlreadyChecked
-                  variable
-                  (Dhall.Core.denote bindingType)
-                  (Dhall.Core.denote bindingExpr)
-                  (envContext e)
+                Dhall.extendCheckedBinding variable checked (envContext e)
         in
         e { envBindings =
               Dhall.Context.insert
@@ -456,8 +474,8 @@ addBinding string = do
 clearBindings :: (MonadFail m, MonadState Env m) => String -> m ()
 clearBindings _ = modify adapt
   where
-    -- Named bindings are cleared.  Implicit `it` stays in `envIt`, matching
-    -- the earlier REPL contract.
+    -- Named bindings are cleared. Implicit `it` stays in `envIt`, matching
+    -- the REPL before #2855.
     adapt (Env {..}) =
       Env
         { envBindings = Dhall.Context.empty

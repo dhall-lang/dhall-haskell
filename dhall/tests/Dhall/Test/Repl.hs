@@ -36,6 +36,7 @@ import Control.Exception
 import Data.List (findIndex, isInfixOf, isPrefixOf, tails)
 import Dhall.Pretty (CharacterSet (..))
 import System.Environment (getEnvironment, getExecutablePath, lookupEnv)
+import Text.Read (readMaybe)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO
@@ -64,6 +65,7 @@ import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
+import qualified Dhall.Core
 import qualified Dhall.Import
 import qualified Dhall.Repl
 import qualified System.Directory as Directory
@@ -192,7 +194,8 @@ tests =
                     (".history" `elem` map fst (sessionFiles session))
         , sessionCase "keeps only the latest implicit it" Unicode
             "1\n2\nit\n:type it\n:type it@1\n:quit\n" $ \session -> do
-                assertHas session "latest value" "\n2\n"
+                countOcc "\n1\n" (sessionOutput session) @?= 1
+                countOcc "\n2\n" (sessionOutput session) @?= 2
                 assertHas session "type of it" "Natural"
                 assertHas session "no accumulated it" "Unbound variable"
                 assertBefore session "it@1 is checked after it" "Natural" "Unbound variable"
@@ -210,11 +213,32 @@ tests =
                 assertHas session "cleared named binding" "Unbound variable: x"
                 countOcc "\n42\n" (sessionOutput session) @?= 2
         , sessionCase ":let captures the current implicit it" Unicode
-            "1\n:let x = it\n2\nx\nit\n:quit\n" $ \session -> do
+            "1\n:let x = it\n2\nit\nx\n:quit\n" $ \session -> do
                 assertHas session "captured it" "x : Natural"
-                assertHas session "captured value" "\n1\n"
-                assertHas session "later it" "\n2\n"
+                -- 1 is printed once, then x reprints the captured value.
+                -- 2 is printed once, then it reprints the later result.
+                -- Asking for x first would replace it, so it is checked first.
+                countOcc "\n1\n" (sessionOutput session) @?= 2
+                countOcc "\n2\n" (sessionOutput session) @?= 2
+        , sessionCaseWithLimits "max output size truncates display and keeps the full it" Unicode
+            limits { Dhall.Repl.replMaxOutputSize = Just 20 }
+            "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n:type it\n:let x = it\nList/length Natural x\n:quit\n" $ \session -> do
+                assertHas session "truncated display" "…"
+                assertHas session "size error" "Error: output exceeded --max-output-size"
+                assertHas session "full type" "List Natural"
+                assertHas session "captured list type" "x : List Natural"
+                assertHas session "captured length" "\n10\n"
+                assertBool
+                    ("truncated value leaked into it:\n" <> sessionOutput session)
+                    (not ("Compiler bug" `isInfixOf` sessionOutput session))
+        , sessionCaseWithLimits "CSE rewrites display and keeps the full it" Unicode
+            limits { Dhall.Repl.replCSE = Just Dhall.Core.defaultCSEOptions }
+            "let x = 1 in [ { a = x, b = x, c = x, d = x, e = x }, { a = x, b = x, c = x, d = x, e = x } ]\nList/length { a : Natural, b : Natural, c : Natural, d : Natural, e : Natural } it\n:quit\n" $ \session -> do
+                assertHas session "CSE let" "let _1"
+                assertHas session "length of the stored list" "\n2\n"
         ]
+  where
+    limits = Dhall.Repl.noReplLimits
 
 sessionCase :: String -> CharacterSet -> String -> (Session -> IO ()) -> TestTree
 sessionCase name characterSet input assert =
@@ -223,7 +247,19 @@ sessionCase name characterSet input assert =
 sessionCaseWith :: String -> CharacterSet -> Bool -> String -> (Session -> IO ()) -> TestTree
 sessionCaseWith name characterSet explain input assert =
     testCase name $ do
-        session <- runRepl characterSet explain input
+        session <- runRepl characterSet explain Dhall.Repl.noReplLimits input
+        assert session
+
+sessionCaseWithLimits
+    :: String
+    -> CharacterSet
+    -> Dhall.Repl.ReplLimits
+    -> String
+    -> (Session -> IO ())
+    -> TestTree
+sessionCaseWithLimits name characterSet limits input assert =
+    testCase name $ do
+        session <- runRepl characterSet False limits input
         assert session
 
 -- | When this process was spawned by 'runRepl', run one REPL session and
@@ -235,6 +271,8 @@ runAsReplWorker = do
         Just "1" -> do
             requestedCharset <- lookupEnv "DHALL_REPL_TEST_CHARSET"
             explainName <- lookupEnv "DHALL_REPL_TEST_EXPLAIN"
+            maxOutput <- lookupEnv "DHALL_REPL_TEST_MAX_OUTPUT_SIZE"
+            cseFlag <- lookupEnv "DHALL_REPL_TEST_CSE"
             charset <- case requestedCharset of
                 Just "Unicode" -> pure Unicode
                 Just "ASCII" -> pure ASCII
@@ -243,12 +281,22 @@ runAsReplWorker = do
                 Just "1" -> pure True
                 Just "0" -> pure False
                 other -> fail ("bad DHALL_REPL_TEST_EXPLAIN: " <> show other)
+            let limits =
+                    Dhall.Repl.noReplLimits
+                        { Dhall.Repl.replMaxOutputSize = maxOutput >>= readMaybe
+                        , Dhall.Repl.replCSE =
+                            case cseFlag of
+                                Just "1" -> Just Dhall.Core.defaultCSEOptions
+                                Nothing -> Nothing
+                                Just other ->
+                                    error ("bad DHALL_REPL_TEST_CSE: " <> other)
+                        }
             mapM_ prepareHandle [stdin, stdout, stderr]
             withUtf8ConsoleCodePage
                 (Dhall.Repl.repl
                     charset
                     explain
-                    Dhall.Repl.noReplLimits
+                    limits
                     Dhall.Import.AllowRemoteImports
                 )
             pure True
@@ -283,16 +331,27 @@ withUtf8ConsoleCodePage :: IO a -> IO a
 withUtf8ConsoleCodePage = id
 #endif
 
-runRepl :: CharacterSet -> Bool -> String -> IO Session
-runRepl characterSet explain input =
+runRepl :: CharacterSet -> Bool -> Dhall.Repl.ReplLimits -> String -> IO Session
+runRepl characterSet explain limits input =
     Temp.withSystemTempDirectory "dhall-repl-test" $ \dir -> do
         self <- getExecutablePath
         env0 <- getEnvironment
-        let processEnv =
+        let maxOutputEnv =
+                case Dhall.Repl.replMaxOutputSize limits of
+                    Nothing -> []
+                    Just nbytes ->
+                        [("DHALL_REPL_TEST_MAX_OUTPUT_SIZE", show nbytes)]
+            cseEnv =
+                case Dhall.Repl.replCSE limits of
+                    Nothing -> []
+                    Just _ -> [("DHALL_REPL_TEST_CSE", "1")]
+            processEnv =
                 [ ("DHALL_REPL_TEST", "1")
                 , ("DHALL_REPL_TEST_CHARSET", charsetName characterSet)
                 , ("DHALL_REPL_TEST_EXPLAIN", if explain then "1" else "0")
                 ]
+                ++ maxOutputEnv
+                ++ cseEnv
                 ++ filter (not . isReplTestVar . fst) env0
         pipes <-
             createProcess
@@ -364,6 +423,8 @@ isReplTestVar name =
         `elem` [ "DHALL_REPL_TEST"
                , "DHALL_REPL_TEST_CHARSET"
                , "DHALL_REPL_TEST_EXPLAIN"
+               , "DHALL_REPL_TEST_MAX_OUTPUT_SIZE"
+               , "DHALL_REPL_TEST_CSE"
                ]
 
 readSessionFile :: FilePath -> FilePath -> IO (FilePath, String)

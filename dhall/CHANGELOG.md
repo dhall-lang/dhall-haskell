@@ -8,7 +8,9 @@
 * REPL evaluation keeps one implicit `it` binding. A later expression
   replaces that result instead of leaving `it@1` in scope. Implicit `it`
   still shadows `:let it`, and `:clear` drops named bindings while leaving
-  `it` available. Display quotes the evaluated value once.
+  `it` available, as the REPL did before #2855. The stored value stays
+  evaluated, so a later use does not normalize the printed form again.
+  `--max-output-size` truncates only the display.
 * Type-checking in a context quotes inferred types with the context names,
   so a binder such as `A` in `A : Type, x : A` is `A` rather than a
   negative index. This applies to `typeWith`, `typeWithA`,
