@@ -231,8 +231,9 @@ local denoted AST with child edge hashes (plus starting-context /
 substitution fingerprints), not by CBOR of the fully substituted tree. The
 payload is the inferred type (skip typecheck on hit, then rebuild the value
 from the children) or a well-typed marker (infer the type from the children
-and rewrite the entry). Normalization is not stored. Legacy `dhall-haskell/`
-entries are ignored.
+and rewrite the entry when that type is recovered). A marker that still has
+no type is left unchanged. Normalization is not stored. Legacy
+`dhall-haskell/` entries are ignored.
 
 `dhall --no-cache` disables only the semantic cache, not semisemantic. That is
 why Mode A `resolve` can be much faster than a true cold CLI run (e.g. large3

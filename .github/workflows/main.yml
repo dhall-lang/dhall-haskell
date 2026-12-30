@@ -100,78 +100,67 @@ jobs:
       - name: "Use Command Line Tools linker"
         if: runner.os == 'macOS'
         run: sudo xcode-select -s /Library/Developer/CommandLineTools
+      # stack.yaml (GHC 9.6) builds the full package set on all OSes and is what
+      # we package and what Mergify requires. The other stack.ghc-*.yaml jobs are
+      # library-compat checks only: build and test dhall + dhall-json.
       - name: "Build"
         shell: bash
         run: |
-          packages=(
-            dhall
-            dhall-bash
-            dhall-csv
-            dhall-docs
-            dhall-json
-            dhall-lsp-server
-            dhall-nix
-            dhall-openapi
-            dhall-toml
-            dhall-yaml
-          )
+          if [ '${{matrix.stack-yaml}}' == 'stack.yaml' ]; then
+            packages=(
+              dhall
+              dhall-bash
+              dhall-csv
+              dhall-docs
+              dhall-json
+              dhall-lsp-server
+              dhall-nix
+              dhall-openapi
+              dhall-toml
+              dhall-yaml
+            )
+            copy_bins=(--copy-bins --local-bin-path ./bin)
+          else
+            packages=(
+              dhall
+              dhall-json
+            )
+            copy_bins=()
+          fi
           for package in "${packages[@]}"; do
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-9.8.yaml' ] && [ "${package}" == 'dhall-nix' ]; then
-              continue
-            fi
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-9.10.yaml' ] && [ "${package}" == 'dhall-nix' ]; then
-              continue
-            fi
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-9.12.yaml' ] && [ "${package}" == 'dhall-nix' ]; then
-              continue
-            fi
             if [ '${{matrix.os.runner}}' == 'windows-latest' ] && [ "${package}" == 'dhall-nix' ]; then
-              continue
-            fi
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-8.10.yaml' ] && [ "${package}" == 'dhall-yaml' ]; then
-              continue
-            fi
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-9.2.yaml' ] && [ "${package}" == 'dhall-yaml' ]; then
               continue
             fi
 
             # We use --test --no-run-tests to avoid re-building all the local packages in the
             # subsequent test step.
             # See https://github.com/commercialhaskell/stack/issues/4977.
-            stack --stack-yaml "${{matrix.stack-yaml}}" build --test --no-run-tests --copy-bins --local-bin-path ./bin "${package}"
+            stack --stack-yaml "${{matrix.stack-yaml}}" build --test --no-run-tests "${copy_bins[@]}" "${package}"
           done
       - name: "Run tests"
         shell: bash
         run: |
-          packages=(
-            dhall
-            dhall-bash
-            dhall-csv
-            dhall-docs
-            dhall-json
-            dhall-lsp-server
-            dhall-nix
-            dhall-openapi
-            dhall-toml
-            dhall-yaml
-          )
+          if [ '${{matrix.stack-yaml}}' == 'stack.yaml' ]; then
+            packages=(
+              dhall
+              dhall-bash
+              dhall-csv
+              dhall-docs
+              dhall-json
+              dhall-lsp-server
+              dhall-nix
+              dhall-openapi
+              dhall-toml
+              dhall-yaml
+            )
+          else
+            packages=(
+              dhall
+              dhall-json
+            )
+          fi
           for package in "${packages[@]}"; do
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-9.8.yaml' ] && [ "${package}" == 'dhall-nix' ]; then
-              continue
-            fi
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-9.10.yaml' ] && [ "${package}" == 'dhall-nix' ]; then
-              continue
-            fi
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-9.12.yaml' ] && [ "${package}" == 'dhall-nix' ]; then
-              continue
-            fi
             if [ '${{matrix.os.runner}}' == 'windows-latest' ] && [ "${package}" == 'dhall-nix' ]; then
-              continue
-            fi
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-8.10.yaml' ] && [ "${package}" == 'dhall-yaml' ]; then
-              continue
-            fi
-            if [ '${{matrix.stack-yaml}}' == 'stack.ghc-9.2.yaml' ] && [ "${package}" == 'dhall-yaml' ]; then
               continue
             fi
 

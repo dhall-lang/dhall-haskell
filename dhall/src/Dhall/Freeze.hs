@@ -42,6 +42,7 @@ import Dhall.Syntax
     ( Expr (..)
     , Import (..)
     , ImportHashed (..)
+    , ImportMode (..)
     , ImportType (..)
     )
 import Dhall.Util
@@ -452,7 +453,7 @@ freezeExpressionWithSettings settings directory scope intent expression = do
                    `freezeFunction` only freezes remote imports by default
                 -}
                 if frozenImport /= import_
-                    then return (ImportAlt (Embed frozenMissing) (Embed import_))
+                    then return (cachedImport frozenImport frozenMissing import_)
                     else return (Embed import_)
         cache
             (Embed import_@(Import { importHashed = ImportHashed { hash = Just _ } })) = do
@@ -470,7 +471,7 @@ freezeExpressionWithSettings settings directory scope intent expression = do
                             }
                         }
 
-                return (ImportAlt (Embed frozenMissing) (Embed thawedImport))
+                return (cachedImport frozenImport frozenMissing thawedImport)
         cache expression_ =
             return expression_
 
@@ -500,6 +501,18 @@ freezeExpressionWithSettings settings directory scope intent expression = do
             traverse freezeFunction (transformOf Core.subExpressions uncache expression)
         Cache  ->
             transformMOf Core.subExpressions cache expression
+
+-- | Rewrite a frozen import as @missing sha256:… ? original@.
+--
+-- @as Location@ cannot use that pattern: @missing as Location@ succeeds as
+-- @.Missing@ and never consults the fallback, so the frozen form would
+-- change the evaluated result. Location imports keep the hashed import.
+cachedImport :: Import -> Import -> Import -> Expr s Import
+cachedImport frozenImport frozenMissing fallback
+    | importMode frozenImport == Location =
+        Embed frozenImport
+    | otherwise =
+        ImportAlt (Embed frozenMissing) (Embed fallback)
 
 -- https://github.com/dhall-lang/dhall-haskell/issues/2347
 toMissing :: Import -> Import
