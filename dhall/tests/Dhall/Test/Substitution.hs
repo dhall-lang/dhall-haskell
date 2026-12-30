@@ -68,6 +68,8 @@ tests =
         , unusedSubstitutionsUnderManyLetsAreCheapToShift
         , importedExpressionIsSubstituted
         , substitutionAnnotatesImportedChild
+        , differentialSequentialSubstitution
+        , substitutionIsStableWhenAppliedTwice
         ]
 
 noSubstitutionsIsIdentity :: Tasty.TestTree
@@ -280,3 +282,61 @@ substitutionAnnotatesImportedChild =
                         Dhall.defaultEvaluateSettings
             n <- Dhall.inputFileWithSettings settings Dhall.natural (dir </> "parent.dhall")
             n @?= (1 :: Natural)
+
+-- | Apply each substitution to the current expression, in insertion order.
+-- This is the sequential walker the ordered map is checked against.
+sequentialSubstitute :: Expr Void Void -> Dhall.Substitution.Substitutions Void Void -> Expr Void Void
+sequentialSubstitute expression substitutions =
+    foldl applyOne expression (Dhall.Map.toList substitutions)
+  where
+    applyOne current (name, replacement) =
+        Core.subst (V name 0) replacement current
+
+differentialCase
+    :: String
+    -> Expr Void Void
+    -> Dhall.Substitution.Substitutions Void Void
+    -> Tasty.TestTree
+differentialCase name expression substitutions =
+    Tasty.HUnit.testCase name $
+        Dhall.Substitution.substitute expression substitutions
+            @?= sequentialSubstitute expression substitutions
+
+differentialSequentialSubstitution :: Tasty.TestTree
+differentialSequentialSubstitution =
+    Tasty.testGroup "Differential sequential substitution"
+        [ differentialCase
+            "named index past a binder"
+            (Lam mempty (Core.makeFunctionBinding "x" Natural) (Var (V "x" 1)))
+            (Dhall.Map.fromList [ ("x", NaturalLit 1) ])
+        , differentialCase
+            "binder captures only the replacement value"
+            (Lam mempty (Core.makeFunctionBinding "y" Natural) (Var "x"))
+            (Dhall.Map.fromList [ ("x", Var "y") ])
+        , differentialCase
+            "disjoint binder names leave the substitution reusable"
+            (Lam mempty (Core.makeFunctionBinding "z" Natural) (Var "x"))
+            (Dhall.Map.fromList [ ("x", NaturalLit 7) ])
+        , differentialCase
+            "forward chaining follows insertion order"
+            (Var "Foo")
+            (Dhall.Map.fromList [ ("Foo", Var "Bar"), ("Bar", BoolLit True) ])
+        , differentialCase
+            "later keys do not rewrite earlier replacements already applied"
+            (Var "A")
+            (Dhall.Map.fromList [ ("C", BoolLit True), ("B", Var "C"), ("A", Var "B") ])
+        ]
+
+-- | Ordered substitution resolves the map first, so applying it twice is
+-- stable. Duplicate application at the import boundary is a loader concern:
+-- a second pass would rewrite a name that the first pass deliberately left
+-- free.
+substitutionIsStableWhenAppliedTwice :: Tasty.TestTree
+substitutionIsStableWhenAppliedTwice =
+    Tasty.HUnit.testCase "Ordered substitution is stable when applied twice" $ do
+        let expression = Var "Foo" :: Expr Void Void
+        let substitutions =
+                Dhall.Map.fromList [ ("Foo", Var "Bar"), ("Bar", BoolLit True) ]
+        let once = Dhall.Substitution.substitute expression substitutions
+        once @?= BoolLit True
+        Dhall.Substitution.substitute once substitutions @?= once

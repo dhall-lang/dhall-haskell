@@ -69,6 +69,7 @@ customization =
     Tasty.testGroup "customization"
         [ simpleCustomization
         , nestedReduction
+        , boolEqNeMatrix
         ]
 
 simpleCustomization :: TestTree
@@ -212,3 +213,50 @@ betaNormalizationTest prefix = do
                 "The beta-normalized expression did not match the expected output"
 
         Tasty.HUnit.assertEqual message expectedNormalized actualNormalized
+
+-- | Literal and neutral cases for 'BoolEQ' and 'BoolNE' across default
+-- evaluation, the custom-normalizer path, and 'isNormalized'.
+boolEqNeMatrix :: TestTree
+boolEqNeMatrix =
+    Tasty.testGroup "BoolEQ/BoolNE literal and neutral matrix"
+        [ boolCase "True == x reduces to x" (BoolEQ true x) x False
+        , boolCase "x == True reduces to x" (BoolEQ x true) x False
+        , boolCase "True == False is False" (BoolEQ true false) false False
+        , boolCase "True == True is True" (BoolEQ true true) true False
+        , boolCase "x == x is True" (BoolEQ x x) true False
+        , boolCase "x == y stays BoolEQ" (BoolEQ x y) (BoolEQ x y) True
+        , boolCase "False /= x reduces to x" (BoolNE false x) x False
+        , boolCase "x /= False reduces to x" (BoolNE x false) x False
+        , boolCase "True /= False is True" (BoolNE true false) true False
+        , boolCase "True /= True is False" (BoolNE true true) false False
+        , boolCase "x /= x is False" (BoolNE x x) false False
+        , boolCase "x /= y stays BoolNE" (BoolNE x y) (BoolNE x y) True
+        ]
+  where
+    true = BoolLit True
+    false = BoolLit False
+    x = Var (V "x" 0)
+    y = Var (V "y" 0)
+
+    custom = Core.ReifiedNormalizer (\_ -> pure Nothing)
+
+    boolCase
+        :: String
+        -> Expr Void Void
+        -> Expr Void Void
+        -> Bool
+        -> TestTree
+    boolCase name expression expected alreadyNormal =
+        Tasty.HUnit.testCase name $ do
+            let denoted = Core.denote expression
+            let evalNF = Core.normalize denoted
+            let customNF = Core.normalizeWith (Just custom) denoted
+            Tasty.HUnit.assertEqual "default evaluator" expected evalNF
+            Tasty.HUnit.assertEqual "normalizeWith" expected customNF
+            Tasty.HUnit.assertEqual
+                "isNormalized of the input"
+                alreadyNormal
+                (Core.isNormalized expression)
+            Tasty.HUnit.assertBool
+                "normal form is recognized as normalized"
+                (Core.isNormalized evalNF)

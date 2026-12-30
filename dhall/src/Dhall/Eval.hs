@@ -64,7 +64,7 @@ module Dhall.Eval (
 
 import Data.Bifunctor     (first)
 import Data.ByteString    (ByteString)
-import Data.Foldable      (foldr', toList)
+import Data.Foldable      (foldl', foldr', toList)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Sequence      (Seq, ViewL (..), ViewR (..))
 import Data.Text          (Text)
@@ -186,8 +186,10 @@ pattern VPrim f = VHLam Prim f
 
 -- | View a function type as a Haskell function on values. Dependent 'VPi'
 -- closures go through 'instantiate', which is lazy in the argument: the
--- argument is forced only if the type body mentions it. Non-dependent types
--- are 'VHPi' and ignore the argument entirely (see 'boundVarOccurs').
+-- argument is forced only if the type body mentions it. Evaluated
+-- non-dependent 'Pi's become 'VHPi' and ignore the argument (see
+-- 'boundVarOccurs'). Other 'VHPi' values, including dependent builtins and
+-- inferred lambda types, may still use the argument.
 toVHPi :: Eq a => Val a -> Maybe (Text, Val a, Val a -> Val a)
 toVHPi (VPi a b@(Closure x _ _)) = Just (x, a, instantiate b)
 toVHPi (VHPi x a b             ) = Just (x, a, b)
@@ -198,7 +200,10 @@ toVHPi  _                        = Nothing
 -- `Dhall.Normalize.freeIn`, which would create an import cycle).
 --
 -- Used when evaluating @Pi@ to choose @VHPi@ for non-dependent function types
--- so type-checking need not evaluate unused arguments.
+-- so type-checking need not evaluate unused arguments. The scan walks the
+-- remaining codomain, so a long chain of arrows pays a quadratic cost at
+-- evaluation time. Do not add further uses of this classifier without
+-- measuring both deeply chained and dependency-heavy types.
 boundVarOccurs :: Eq a => Text -> Int -> Expr Void a -> Bool
 boundVarOccurs x i = go i
   where
@@ -229,6 +234,12 @@ data Val a
     | VHLam !(HLamInfo a) !(Val a -> Val a)
 
     | VPi (Val a) {-# UNPACK #-} !(Closure a)
+    -- | Function type represented as a Haskell function.
+    --
+    -- Evaluated non-dependent 'Pi's become 'VHPi' so applying the type does
+    -- not force an unused argument. Built-in types and inferred lambda types
+    -- also use 'VHPi', including dependent ones such as @∀(a : Type) → List a@.
+    -- The constructor does not mean the function ignores its argument.
     | VHPi !Text (Val a) !(Val a -> Val a)
 
     | VBool
@@ -566,8 +577,14 @@ vWith e₀ ks v₀ = VWith e₀ ks v₀
 
 -- | Val-level counterpart of @Dhall.Normalize.boundedType@.
 --
--- Decides the 'Natural/fold' *shortcut* (see the @NaturalFold@ case of
--- 'eval'): conversion @succ acc ≡ acc@ is only cheap on small types.
+-- Heuristic for the 'Natural/fold' *shortcut* (see the @NaturalFold@ case of
+-- 'eval'): conversion @succ acc ≡ acc@ is only attempted on types whose
+-- normal forms are expected to stay small. This is not a cost bound. A fold
+-- over a neutral 'Natural' accumulator can still build a chain of symbolic
+-- arithmetic, and consecutive 'conv' checks may compare growing prefixes.
+--
+-- Keep this equality-cost test separate from call-site forcing
+-- ('whnfCheapType') and from accumulator WHNF ('forceAccWHNF').
 --
 -- * 'True' — Natural/Integer/Text/Bool/Double, Optional of those,
 --   records/unions of those. The fold may stop early via @succ acc ≡ acc@.
@@ -588,6 +605,8 @@ boundedType = \case
 
 -- | Types whose WHNF is a lambda or a small primitive. Used to decide
 -- whether 'vApp' bangs a 'VLam' argument (not used by 'Natural/fold').
+-- This is a call-site forcing policy, not the equality-cost test in
+-- 'boundedType'.
 --
 -- Functions are included: WHNF is 'VLam'/'VHLam'. Lists are not: a user
 -- Church @cons@ @λ(x : List a) → [x] # xs@ must park @x@ without forcing
@@ -641,7 +660,10 @@ forceAccWHNF :: Val a -> Val a -> Val a
 forceAccWHNF accTy !v =
     case (accTy, v) of
         (VRecord tm, VRecordLit vm) ->
-            let !_ = Map.foldMapWithKey (seqField tm) vm
+            -- Sequence every selected field. 'foldMapWithKey' at '()' does
+            -- not: the unit monoid can produce '()' without running a field
+            -- action, so a Natural field could stay a thunk tower.
+            let !_ = foldl' (\acc (k, x) -> seqField tm k x `seq` acc) () (Map.toList vm)
             in  v
         (VOptional t, VSome x) ->
             let !x' = forceAccWHNF t x
@@ -680,6 +702,8 @@ eval !env t0 =
             -- Classify once: non-dependent Pis become lazy VHPi so applying
             -- the type during type-checking does not force an unused argument
             -- (e.g. @List a → List b@).  Dependent Pis stay as VPi closures.
+            -- 'boundVarOccurs' walks the remaining codomain; see its comment
+            -- before using this classifier in more places.
             let !a' = eval env a
             in  if boundVarOccurs x 0 b
                 then VPi a' (Closure x env b)

@@ -190,6 +190,30 @@ tests =
                 assertBool
                     ("history file missing from " <> show (map fst (sessionFiles session)))
                     (".history" `elem` map fst (sessionFiles session))
+        , sessionCase "keeps only the latest implicit it" Unicode
+            "1\n2\nit\n:type it\n:type it@1\n:quit\n" $ \session -> do
+                assertHas session "latest value" "\n2\n"
+                assertHas session "type of it" "Natural"
+                assertHas session "no accumulated it" "Unbound variable"
+                assertBefore session "it@1 is checked after it" "Natural" "Unbound variable"
+        , sessionCase "implicit it shadows an explicit :let it" Unicode
+            ":let it = 1\n2\nit\nit@1\n:quit\n" $ \session -> do
+                assertHas session "explicit it" "it : Natural"
+                assertHas session "implicit result" "\n2\n"
+                assertHas session "shadowed explicit it" "\n1\n"
+        , sessionCase "explicit x@1 still reaches a shadowed let" Unicode
+            ":let x = 1\n:let x = True\nx\nx@1\n:quit\n" $ \session -> do
+                assertHas session "inner x" "True"
+                assertHas session "outer x" "\n1\n"
+        , sessionCase ":clear drops named bindings and keeps implicit it" Unicode
+            ":let x = 1\n42\n:clear\nx\nit\n:quit\n" $ \session -> do
+                assertHas session "cleared named binding" "Unbound variable: x"
+                countOcc "\n42\n" (sessionOutput session) @?= 2
+        , sessionCase ":let captures the current implicit it" Unicode
+            "1\n:let x = it\n2\nx\nit\n:quit\n" $ \session -> do
+                assertHas session "captured it" "x : Natural"
+                assertHas session "captured value" "\n1\n"
+                assertHas session "later it" "\n2\n"
         ]
 
 sessionCase :: String -> CharacterSet -> String -> (Session -> IO ()) -> TestTree

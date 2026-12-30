@@ -1,5 +1,17 @@
 1.42.4
 
+* `Natural/fold` forces selected record fields at each step. The previous
+  unit-monoid walk could skip those fields, so a mixed accumulator such as
+  `{ n : Natural, xs : List Natural }` could leave a chain of deferred
+  increments. List-typed fields stay lazy.
+* REPL evaluation keeps one implicit `it` binding. A later expression
+  replaces that result instead of leaving `it@1` in scope. Implicit `it`
+  still shadows `:let it`, and `:clear` drops named bindings while leaving
+  `it` available. Display quotes the evaluated value once.
+* Type-checking in a context quotes inferred types with the context names,
+  so a binder such as `A` in `A : Type, x : A` is `A` rather than a
+  negative index. This applies to `typeWith`, `typeWithA`,
+  `typeWithContext`, and the import-aware context checkers.
 * An imported file applies substitutions to its own syntax before resolving
   imports. Unused `?` arms are then dropped on that substituted tree, so a
   substitution value that introduces `?` still selects one arm. The inlined

@@ -4,13 +4,15 @@ module Dhall.Test.TypingContext where
 
 import Data.Text (Text)
 import Dhall.Core
-    ( Const (..)
+    ( Chunks (..)
+    , Const (..)
     , Expr (..)
     , Var (..)
     , judgmentallyEqual
     , makeBinding
     , wrapInLets
     )
+import Test.Tasty.HUnit ((@?=))
 import Data.Void (Void)
 import Dhall.TypeCheck
     ( TypeError
@@ -23,6 +25,7 @@ import Dhall.TypeCheck
     , normalizeWithContext
     , typeWith
     , typeWithContext
+    , typeWithContextBounded
     )
 
 import qualified Dhall.Context
@@ -39,6 +42,12 @@ tests =
         , Tasty.HUnit.testCase "extendAlreadyChecked agrees with extendLet" alreadyCheckedAgreement
         , Tasty.HUnit.testCase "bindAlreadyChecked agrees with normalizeWithContext" alreadyCheckedQuote
         , Tasty.HUnit.testCase "extendLet rejects an ill-typed value" illTypedLet
+        , Tasty.HUnit.testCase "open dependent binder types quote in context names" openDependentQuote
+        , Tasty.HUnit.testCase "shadowed neutral binders keep the inner index" shadowedNeutralQuote
+        , Tasty.HUnit.testCase "typeWith quotes dependent context binders" typeWithDependentQuote
+        , Tasty.HUnit.testCase "bounded context quoting uses context names" boundedDependentQuote
+        , Tasty.HUnit.testCase "infer App checks an unused argument" unusedArgumentStillChecked
+        , Tasty.HUnit.testCase "dependent and non-dependent applications under repeated names" repeatedBinderApplications
         ]
 
 letAgreement :: Tasty.HUnit.Assertion
@@ -94,6 +103,135 @@ illTypedLet =
     case extendLet "x" (NaturalPlus one (BoolLit True)) emptyTypingContext of
         Left _ -> return ()
         Right _ -> Tasty.HUnit.assertFailure "ill-typed let was accepted"
+
+-- | @A : Type@, then @x : A@. The inferred type of @x@ must mention @A@
+-- with a non-negative index.
+openDependentQuote :: Tasty.HUnit.Assertion
+openDependentQuote = do
+    let ctx =
+            must
+                ( do
+                    ctxA <- extendBinder "A" (Const Type) emptyTypingContext
+                    extendBinder "x" (var "A" 0) ctxA
+                )
+    inferred <- mustIO (typeWithContext ctx (var "x" 0))
+    inferred @?= var "A" 0
+    Tasty.HUnit.assertBool
+        "quoted type must not contain a negative index"
+        (nonNegativeIndices inferred)
+
+shadowedNeutralQuote :: Tasty.HUnit.Assertion
+shadowedNeutralQuote = do
+    let ctx =
+            must
+                ( do
+                    ctx1 <- extendBinder "A" (Const Type) emptyTypingContext
+                    ctx2 <- extendBinder "A" (Const Type) ctx1
+                    extendBinder "x" (var "A" 0) ctx2
+                )
+    inferred <- mustIO (typeWithContext ctx (var "x" 0))
+    inferred @?= var "A" 0
+    outer <- mustIO (typeWithContext ctx (var "A" 1))
+    outer @?= Const Type
+
+typeWithDependentQuote :: Tasty.HUnit.Assertion
+typeWithDependentQuote = do
+    let context =
+            Dhall.Context.insert
+                "x"
+                (var "A" 0)
+                (Dhall.Context.insert "A" (Const Type) Dhall.Context.empty)
+    inferred <- mustIO (typeWith context (var "x" 0))
+    inferred @?= var "A" 0
+
+boundedDependentQuote :: Tasty.HUnit.Assertion
+boundedDependentQuote = do
+    let ctx =
+            must
+                ( do
+                    ctxA <- extendBinder "A" (Const Type) emptyTypingContext
+                    extendBinder "x" (var "A" 0) ctxA
+                )
+    (inferred, cut) <- mustIO (typeWithContextBounded 1000 ctx (var "x" 0))
+    Tasty.HUnit.assertBool "small type should not be cut" (not cut)
+    inferred @?= var "A" 0
+
+unusedArgumentStillChecked :: Tasty.HUnit.Assertion
+unusedArgumentStillChecked =
+    case typeWith Dhall.Context.empty unusedArg of
+        Left _ -> return ()
+        Right inferred ->
+            Tasty.HUnit.assertFailure
+                ("ill-typed unused argument was accepted: " <> show (Core.pretty inferred))
+  where
+    unusedArg =
+        App
+            (Lam mempty (Core.makeFunctionBinding "_" Natural) (BoolLit True))
+            (TextLit (Chunks [] "oops"))
+
+repeatedBinderApplications :: Tasty.HUnit.Assertion
+repeatedBinderApplications = do
+    nonDependent <-
+        mustIO
+            ( typeWith
+                Dhall.Context.empty
+                ( App
+                    ( App
+                        ( Lam mempty (Core.makeFunctionBinding "x" Natural)
+                            ( Lam mempty (Core.makeFunctionBinding "x" Natural)
+                                (var "x" 0)
+                            )
+                        )
+                        one
+                    )
+                    (NaturalLit 2)
+                )
+            )
+    nonDependent @?= Natural
+    dependent <-
+        mustIO
+            ( typeWith
+                Dhall.Context.empty
+                ( App
+                    ( App
+                        ( Lam mempty (Core.makeFunctionBinding "A" (Const Type))
+                            ( Lam mempty (Core.makeFunctionBinding "x" (var "A" 0))
+                                (var "x" 0)
+                            )
+                        )
+                        Natural
+                    )
+                    one
+                )
+            )
+    dependent @?= Natural
+    let normalized =
+            Core.normalize
+                ( App
+                    ( App
+                        ( Lam mempty (Core.makeFunctionBinding "A" (Const Type))
+                            ( Lam mempty (Core.makeFunctionBinding "x" (var "A" 0))
+                                (var "x" 0)
+                            )
+                        )
+                        Natural
+                    )
+                    one
+                ) :: Expr () Void
+    normalized @?= one
+
+nonNegativeIndices :: Expr s a -> Bool
+nonNegativeIndices (Var (V _ n)) =
+    n >= 0
+nonNegativeIndices (Lam _ binding body) =
+    nonNegativeIndices (Core.functionBindingAnnotation binding)
+        && nonNegativeIndices body
+nonNegativeIndices (Pi _ _ domain codomain) =
+    nonNegativeIndices domain && nonNegativeIndices codomain
+nonNegativeIndices (App function argument) =
+    nonNegativeIndices function && nonNegativeIndices argument
+nonNegativeIndices _ =
+    True
 
 assertSameType
     :: TypingContext ()
