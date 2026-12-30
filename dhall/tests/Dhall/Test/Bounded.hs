@@ -44,9 +44,11 @@ tests =
         , truncatedMarkerFitsInBudget
         , exactFitNewlineIsComplete
         , quoteCutoffIsNotPrintedSyntax
+        , quoteCutoffHonorsBudget
         , cancelledLimitCleansUp
         , cliOutputFileUnchangedOnRefusal
         , cliAllocationAndTimeLimits
+        , cliUncappedRenderHonorsAllocation
         ]
 
 limitsAreIndependentFlags :: TestTree
@@ -311,6 +313,14 @@ exactFitNewlineIsComplete = testCase "an exact-fit newline is not truncated" $ d
         Truncated text ->
             assertFailure ("exact-fit document was truncated: " <> show text)
 
+quoteCutoffHonorsBudget :: TestTree
+quoteCutoffHonorsBudget = testCase "a quote cutoff marker fits in the UTF-8 cap" $ do
+    Bounded.cutoffDisplay (Just 1) @?= ""
+    Bounded.cutoffDisplay (Just 2) @?= ""
+    Bounded.cutoffDisplay (Just 3) @?= "…"
+    Bounded.utf8Bytes (Bounded.cutoffDisplay (Just 3)) @?= 3
+    Bounded.cutoffDisplay Nothing @?= "…"
+
 quoteCutoffIsNotPrintedSyntax :: TestTree
 quoteCutoffIsNotPrintedSyntax = testCase "a quote cutoff is not Dhall syntax" $ do
     expr <- parseExpr "{ a = 1 }"
@@ -391,6 +401,40 @@ cliAllocationAndTimeLimits = testCase "CLI allocation and time limits apply alon
         expectLimitFailure ["--max-evaluation-time=0", "--file", slow]
         expectLimitFailure ["--max-allocation=0", "--max-output-size=100", "type", "--file", input]
         expectLimitFailure ["--max-allocation=0", "normalize", "--file", input]
+        expectLimitFailure ["--max-allocation=0", "--cse", "normalize", "--file", input]
+        expectLimitFailure ["--max-allocation=0", "--cse", "type", "--file", input]
+  where
+    expectLimitFailure args = do
+        outcome <- runCli args
+        case outcome of
+            Left (ExitFailure _) ->
+                return ()
+            other ->
+                assertFailure (show args <> " should hit a work limit, got " <> show other)
+
+cliUncappedRenderHonorsAllocation :: TestTree
+cliUncappedRenderHonorsAllocation =
+    testCase "allocation covers CSE and layout even without an output cap" $
+        withSystemTempDirectory "dhall-bounded-cli-render" $ \dir -> do
+            let input = dir <> "/wide.dhall"
+                rows =
+                    Text.intercalate ", "
+                        [ "\"" <> Text.replicate 45 "x" <> Text.pack (show i) <> "\""
+                        | i <- [0 .. 499 :: Int]
+                        , _ <- [1, 2 :: Int]
+                        ]
+            Text.IO.writeFile input ("[ " <> rows <> " ]\n")
+            -- This budget is large enough to normalize, but not large enough
+            -- to finish CSE and layout of the duplicated literals.
+            expectLimitFailure ["--max-allocation=4000000", "--cse", "normalize", "--file", input]
+            expectLimitFailure
+                [ "--max-allocation=4000000"
+                , "--max-output-size=200000"
+                , "--cse"
+                , "normalize"
+                , "--file"
+                , input
+                ]
   where
     expectLimitFailure args = do
         outcome <- runCli args

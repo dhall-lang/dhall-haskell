@@ -1158,6 +1158,60 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
               ("normalized argument did not parse:\n" <> T.unpack normalized <> "\n" <> show err)
           Right _ ->
             T.isInfixOf "List/length Text" normalized `shouldBe` True
+  it "does not let a CSE binding capture a name after the selection" $
+    runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
+      docId <- openDoc "Capture.dhall" "dhall"
+      original <- documentContents docId
+      let TextDocumentIdentifier uri_ = docId
+          selected = "[ \"abcdefghijklmnopqrstuvwxyz\", \"abcdefghijklmnopqrstuvwxyz\" ]"
+          start = T.length "let _1 = \"tail\" in "
+          end = start + T.length selected
+          normalize = Command
+            { _title = "Normalize selection"
+            , _command = "dhall.server.normalize"
+            , _arguments =
+                Just
+                    [ Aeson.toJSON uri_
+                    , Aeson.toJSON (Range (Position 0 (fromIntegral start)) (Position 0 (fromIntegral end)))
+                    ]
+            }
+      normalized <- applyCommand docId normalize
+      liftIO $ do
+        before <- Dhall.inputExpr original
+        after <- Dhall.inputExpr normalized
+        after `shouldBe` before
+        T.isInfixOf "(let " normalized `shouldBe` True
+  it "counts parentheses added around a CSE let against the output cap" $
+    runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
+      docId <- openDoc "Argument.dhall" "dhall"
+      original <- documentContents docId
+      let TextDocumentIdentifier uri_ = docId
+          start = T.length "List/length Text "
+          end = T.length (T.dropWhileEnd (== '\n') original)
+          expected = "(let _1 = \"ababababababababababababababab\" in [ _1, _1 ])"
+          rangeJson =
+            Aeson.toJSON (Range (Position 0 (fromIntegral start)) (Position 0 (fromIntegral end)))
+          normalize budget = Command
+            { _title = "Normalize selection"
+            , _command = "dhall.server.normalize"
+            , _arguments =
+                Just
+                    [ Aeson.toJSON uri_
+                    , rangeJson
+                    , Aeson.toJSON (budget :: Int)
+                    ]
+            }
+      -- The command response arrives after the refusal message, so waiting
+      -- for that response is enough to see whether the document changed.
+      _ <- sendRequest LSP.SMethod_WorkspaceExecuteCommand
+            (ExecuteCommandParams
+                Nothing
+                "dhall.server.normalize"
+                (Just [Aeson.toJSON uri_, rangeJson, Aeson.toJSON (T.length expected - 1)]))
+      refused <- documentContents docId
+      liftIO $ refused `shouldBe` original
+      normalized <- applyCommand docId (normalize (T.length expected))
+      liftIO $ T.strip normalized `shouldBe` ("List/length Text " <> expected)
   it "normalizes a second file after the first file's import is invalidated" $
     runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
       firstId <- openDoc "FirstImport.dhall" "dhall"

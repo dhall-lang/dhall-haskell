@@ -19,9 +19,14 @@
   and `dhall repl` honor the resource flags that apply to the text they
   print. Publication happens after the work limits have finished.
 * The language server parenthesizes a Normalize Selection replacement when
-  CSE introduces a `let` that would otherwise fail to parse in context, and
-  it is linked with the threaded runtime so the selection timeout can
-  interrupt pure work.
+  CSE introduces a `let`, including when the unparenthesized splice would
+  still parse but capture a later name. Parentheses count against
+  `maxOutputSize`. The server is linked with the threaded runtime so the
+  selection timeout can interrupt pure work.
+* A quote-cutoff marker honors `--max-output-size`, including caps smaller
+  than `…`. REPL `:save` forces serialization before replacing a file, and
+  `:load` reports a work-limit failure without keeping a partial context.
+  CLI allocation limits cover CSE and layout even when no output cap is set.
 * `Natural/fold` forces selected record fields at each step. The previous
   unit-monoid walk could skip those fields, so a mixed accumulator such as
   `{ n : Natural, xs : List Natural }` could leave a chain of deferred

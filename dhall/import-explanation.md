@@ -467,7 +467,10 @@ unchanged: the pass runs only in the pretty-printer. The printed result
 stays a well-typed equivalent of the original term.
 
 `--max-output-size` counts UTF-8 bytes of the unstyled layout. A truncated
-rendering ends with `…`, and that marker is included in the cap.
+rendering ends with `…`, and that marker is included in the cap. A quote
+cutoff uses the same marker, or no marker when the cap is smaller than
+three bytes. The CLI still writes a trailing newline after that text; the
+newline is outside the cap.
 `--max-output-size` with `--cse` quotes the full type or normal form. CSE
 rewrites the printed document, so the byte budget still applies after CSE,
 matching the normalize path.

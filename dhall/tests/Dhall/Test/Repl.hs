@@ -268,6 +268,40 @@ tests =
                     (not ("…" `isInfixOf` saved))
                 assertBool ("saved file should not contain the size diagnostic\n" <> saved)
                     (not ("max-output-size" `isInfixOf` saved))
+        , sessionCaseWithLimits "quote cutoff marker fits a 3-byte cap" Unicode
+            limits { Dhall.Repl.replMaxOutputSize = Just 3 }
+            "1\n:quit\n" $ \session -> do
+                assertHas session "cutoff marker" "…"
+                assertHas session "size error" "Error: output exceeded --max-output-size"
+        , sessionCaseWithLimits "quote cutoff omits the marker below 3 bytes" Unicode
+            limits { Dhall.Repl.replMaxOutputSize = Just 1 }
+            "1\n:quit\n" $ \session -> do
+                assertHas session "size error" "Error: output exceeded --max-output-size"
+                assertBool
+                    ("a 1-byte cap printed the marker:\n" <> sessionOutput session)
+                    (not ("…" `isInfixOf` sessionOutput session))
+        , sessionCaseWithLimits "interrupted :save leaves an existing file unchanged" Unicode
+            limits { Dhall.Repl.replMaxAllocation = Just 1000000 }
+            ":save keep.dhall = \"keep-me\"\n:save keep.dhall = Natural/fold 1000000 Natural (\\(n : Natural) -> n + 1) 0\n:quit\n" $ \session -> do
+                saved <- fileText session "keep.dhall"
+                assertBool ("existing save was replaced:\n" <> saved) ("keep-me" `isInfixOf` saved)
+                assertHas session "allocation error" "Error: evaluation exceeded --max-allocation"
+        , testCase ":load reports a work-limit failure and keeps the previous context" $ do
+            session <-
+                runReplStartingWith
+                    Unicode
+                    False
+                    limits { Dhall.Repl.replMaxAllocation = Just 200000 }
+                    [ ("bindings", ":let x = Natural/fold 100000 Natural (\\(n : Natural) -> n + 1) 0\n") ]
+                    ":let y = 2\n:load bindings\ny\n:save after\n:quit\n"
+            assertHas session "allocation error" "Error: evaluation exceeded --max-allocation"
+            assertHas session "previous binding survives" "\n2\n"
+            assertBool
+                ("load reported success after a refused binding:\n" <> sessionOutput session)
+                (not ("Loaded" `isInfixOf` sessionOutput session))
+            saved <- fileText session "after"
+            assertBool ("failed load left a partial context:\n" <> saved)
+                (not ("x =" `isInfixOf` saved || ":let x" `isInfixOf` saved))
         ]
   where
     limits = Dhall.Repl.noReplLimits
@@ -369,7 +403,18 @@ withUtf8ConsoleCodePage = id
 
 runRepl :: CharacterSet -> Bool -> Dhall.Repl.ReplLimits -> String -> IO Session
 runRepl characterSet explain limits input =
+    runReplStartingWith characterSet explain limits [] input
+
+runReplStartingWith
+    :: CharacterSet
+    -> Bool
+    -> Dhall.Repl.ReplLimits
+    -> [(FilePath, String)]
+    -> String
+    -> IO Session
+runReplStartingWith characterSet explain limits seedFiles input =
     Temp.withSystemTempDirectory "dhall-repl-test" $ \dir -> do
+        mapM_ (\(name, contents) -> writeFile (dir </> name) contents) seedFiles
         self <- getExecutablePath
         env0 <- getEnvironment
         let maxOutputEnv =

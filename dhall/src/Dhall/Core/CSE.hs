@@ -26,9 +26,9 @@ import Data.Foldable                    (foldl', toList)
 import Data.HashMap.Strict              (HashMap)
 import Data.Hashable                    (Hashable (hashWithSalt))
 import Data.IntMap.Strict               (IntMap)
-import Data.List                        (find, maximumBy, sortBy)
+import Data.List                        (find, sortBy)
 import Data.List.NonEmpty               (NonEmpty)
-import Data.Ord                         (comparing)
+import Data.Ord                         (Down (..))
 import Data.Text                        (Text)
 import Data.Void                        (Void)
 import Data.Word                        (Word64, Word8)
@@ -38,6 +38,7 @@ import Dhall.Map                        (Map)
 import Dhall.Pretty.Internal
     ( ChooseCharacterSet (..)
     , docToStrictText
+    , layout
     , prettyCharacterSet
     )
 import Dhall.Syntax
@@ -50,10 +51,12 @@ import qualified Data.HashSet        as HashSet
 import qualified Data.IntMap.Strict  as IntMap
 import qualified Data.IntSet         as IntSet
 import qualified Data.Sequence       as Seq
+import qualified Data.Set            as Set
 import qualified Data.Text           as Text
 import qualified Data.Text.Encoding  as Encoding
 import qualified Dhall.Map           as Map
 import qualified Lens.Micro          as Lens
+import qualified Prettyprinter       as Pretty
 
 -- | How large a duplicate must be before it can become a @let@.
 newtype CSEOptions = CSEOptions
@@ -87,13 +90,22 @@ cse :: (Eq a, Pretty a) => CSEOptions -> Expr Void a -> Expr Void a
 cse opts expression =
     let rewritten =
             evalState go (collectNames expression `HashSet.union` reservedIdentifiers)
-    in if rewritten == expression || printedBytes rewritten < printedBytes expression
+    in if rewritten == expression
         then rewritten
-        else expression
+        else keepIfSmaller expression rewritten
   where
     go = do
         (table, root) <- index opts emptyTable expression
         eliminate opts table root
+
+-- | Keep the rewrite only when its Unicode layout is strictly smaller.
+-- Measuring the original stops once it is already larger than the rewrite.
+keepIfSmaller :: Pretty a => Expr Void a -> Expr Void a -> Expr Void a
+keepIfSmaller original rewritten =
+    let rewrittenBytes = printedBytes rewritten
+    in if layoutExceeds rewrittenBytes original
+        then rewritten
+        else original
 
 -- | CSE a denoted term and restore the annotations the printer expects.
 --
@@ -112,6 +124,36 @@ printedBytes :: Pretty a => Expr Void a -> Int
 printedBytes expr =
     ByteString.length
         (Encoding.encodeUtf8 (docToStrictText (prettyCharacterSet Unicode (renote expr))))
+
+-- | Whether the Unicode layout is larger than @budget@ UTF-8 bytes.
+-- Walking stops as soon as the budget is exceeded.
+layoutExceeds :: Pretty a => Int -> Expr Void a -> Bool
+layoutExceeds budget expr =
+    go 0 (layout (prettyCharacterSet Unicode (renote expr)))
+  where
+    go n _
+        | n > budget =
+            True
+    go _ Pretty.SEmpty =
+        False
+    go _ Pretty.SFail =
+        False
+    go n (Pretty.SChar c rest) =
+        go (n + utf8CharBytes c) rest
+    go n (Pretty.SText _ txt rest) =
+        go (n + ByteString.length (Encoding.encodeUtf8 txt)) rest
+    go n (Pretty.SLine indent rest) =
+        go (n + 1 + indent) rest
+    go n (Pretty.SAnnPush _ rest) =
+        go n rest
+    go n (Pretty.SAnnPop rest) =
+        go n rest
+
+    utf8CharBytes c
+        | c <= '\x7F' = 1
+        | c <= '\x7FF' = 2
+        | c <= '\xFFFF' = 3
+        | otherwise = 4
 
 data Atom
     = AText !Text
@@ -771,11 +813,11 @@ choose opts nodes descendants =
 -- A binding may mention another chosen binding only when that other node
 -- is a descendant.  Ready nodes are those whose chosen descendants have
 -- already been emitted.  Size breaks ties among ready nodes, largest
--- first.  Mixing a dependency comparison with a size comparison for
--- unrelated nodes is not a valid 'sortBy' order.
+-- first.  The ready set is updated from reverse edges, so ordering stays
+-- linear in the chosen nodes rather than rescanning every remaining node.
 orderBindings :: IntMap (Node a) -> IntMap (IntMap Int) -> [Int] -> [Int]
 orderBindings nodes descendants chosen =
-    reverse (go (IntSet.fromList chosen) [])
+    go remaining0 ready0 []
   where
     chosenSet = IntSet.fromList chosen
 
@@ -784,28 +826,57 @@ orderBindings nodes descendants chosen =
             (`IntSet.member` chosenSet)
             (IntMap.keysSet (IntMap.findWithDefault IntMap.empty identifier descendants))
 
-    go unemitted emitted
-        | IntSet.null unemitted =
-            emitted
+    remaining0 =
+        IntMap.fromList
+            [ (identifier, IntSet.size (chosenDescendants identifier))
+            | identifier <- chosen
+            ]
+
+    users =
+        IntMap.fromListWith (++)
+            [ (descendant, [identifier])
+            | identifier <- chosen
+            , descendant <- IntSet.toList (chosenDescendants identifier)
+            ]
+
+    -- 'Set.deleteFindMax' needs the larger size to compare greater, so the
+    -- size is not wrapped in 'Down'.  'Down' on the identifier prefers the
+    -- smaller id when sizes match, matching the previous largest-first order.
+    readyKey identifier =
+        (nodeBytes (nodes IntMap.! identifier), Down identifier)
+
+    ready0 =
+        Set.fromList
+            [ (readyKey identifier, identifier)
+            | identifier <- chosen
+            , IntMap.findWithDefault 0 identifier remaining0 == 0
+            ]
+
+    go remaining ready emitted
+        | Set.null ready =
+            if IntMap.null remaining
+                then reverse emitted
+                else error "Dhall.Core.CSE.orderBindings: chosen bindings are cyclic"
         | otherwise =
-            let ready =
-                    [ identifier
-                    | identifier <- IntSet.toList unemitted
-                    , IntSet.null
-                        (IntSet.filter
-                            (`IntSet.member` unemitted)
-                            (chosenDescendants identifier))
-                    ]
-            in case ready of
-                [] ->
-                    error "Dhall.Core.CSE.orderBindings: chosen bindings are cyclic"
-                _ ->
-                    let next =
-                            maximumBy
-                                (comparing (\identifier -> nodeBytes (nodes IntMap.! identifier))
-                                    <> comparing negate)
-                                ready
-                    in go (IntSet.delete next unemitted) (next : emitted)
+            let ((_, next), ready') = Set.deleteFindMax ready
+                remaining' = IntMap.delete next remaining
+                dependents = IntMap.findWithDefault [] next users
+                (remaining'', ready'') =
+                    foldl' release (remaining', ready') dependents
+            in go remaining'' ready'' (next : emitted)
+
+    release (remaining, ready) identifier =
+        case IntMap.lookup identifier remaining of
+            Nothing ->
+                (remaining, ready)
+            Just count ->
+                let count' = count - 1
+                    remaining' = IntMap.insert identifier count' remaining
+                    ready' =
+                        if count' == 0
+                            then Set.insert (readyKey identifier, identifier) ready
+                            else ready
+                in (remaining', ready')
 
 -- Child ids are allocated before their parent, so folding keys in order
 -- computes each node's descendants from children that are already done.

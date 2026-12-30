@@ -16,6 +16,9 @@
     only when it fits.  A truncated rendering ends with @…@ and, including
     that marker, does not exceed the cap.  If the cap is smaller than @…@
     (three bytes) and the document does not fit, the truncated text is empty.
+    A quote cutoff uses the same marker through 'cutoffDisplay'.  The CLI
+    still writes a trailing newline after that text; the newline is outside
+    the cap, matching a complete rendering.
 
     @--max-allocation@ and @--max-evaluation-time@ abort the work with no
     partial normal form.  Publication of a finished document happens after
@@ -36,6 +39,7 @@ module Dhall.Bounded
     , normalizeCapped
     , normalizeLimited
     , prettyBounded
+    , cutoffDisplay
     , utf8Bytes
     , runLimited
     , withAllocationLimit
@@ -97,6 +101,19 @@ ellipsis = "…"
 
 ellipsisBytes :: Int
 ellipsisBytes = 3
+
+-- | Text shown when quoting stopped before a complete result.
+--
+--   The marker is omitted when it does not fit in the cap.  'Nothing' means
+--   there is no cap, so the marker is returned in full.
+cutoffDisplay :: Maybe Int -> Text
+cutoffDisplay Nothing =
+    ellipsis
+cutoffDisplay (Just maxBytes)
+    | maxBytes < ellipsisBytes =
+        Text.empty
+    | otherwise =
+        ellipsis
 
 -- | Normalize @expression@ on the current thread.
 --

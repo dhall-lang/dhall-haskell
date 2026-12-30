@@ -422,7 +422,7 @@ typeToHover maxOutputSize cseOpts quoteCut mSrc typ = Hover{ _contents, _range }
         Core.prettyWithCSE cseOpts typ
     rendered
         | quoteCut =
-            "…"
+            Bounded.cutoffDisplay (Just maxOutputSize)
         | otherwise =
             case Bounded.prettyBounded
                     maxOutputSize
@@ -1949,7 +1949,7 @@ executeNormalize settings request respond = do
             -- CSE can introduce a top-level @let@, which is not valid in
             -- every splice context.  Parenthesize when needed and reparse
             -- the surrounding document before applying the edit.
-            _newText <- adaptNormalizedEdit txt range_ renderedText
+            _newText <- adaptNormalizedEdit txt range_ bytes renderedText
             let _range = range_
                 _edit = WorkspaceEdit
                     { _changes = Just (Map.singleton uri_ [TextEdit { _range, _newText }])
@@ -1971,36 +1971,58 @@ executeNormalize settings request respond = do
 adaptNormalizedEdit
     :: Text
     -> LSP.Types.Range
+    -> Int
     -> Text
     -> HandlerM Text
-adaptNormalizedEdit original range_ renderedText = do
+adaptNormalizedEdit original range_ maxBytes renderedText = do
     originalParsed <- parseDoc original
-    let tryCandidate candidate = do
+    let wrapLet text
+            | startsWithLet text =
+                "(" <> text <> ")"
+            | otherwise =
+                text
+        -- A CSE @let@ is parenthesized even when the unparenthesized splice
+        -- still parses: otherwise the generated binding can capture a name
+        -- to the right of the selection.
+        preferred = wrapLet renderedText
+        tryCandidate candidate = do
             let spliced = replaceRange original range_ candidate
             parsed <- parseDoc spliced
             return (candidate, parsed)
-    (plain, plainParsed) <- tryCandidate renderedText
-    case (originalParsed, plainParsed) of
+        fits candidate =
+            Bounded.utf8Bytes candidate <= maxBytes
+        refuseTooLarge =
+            throwE (Warning, "Normal form exceeded maxOutputSize; the edit was refused.")
+        refuseParse =
+            throwE
+                ( Warning
+                , "The normalized selection would not parse in context; the edit was refused."
+                )
+    (candidate, candidateParsed) <- tryCandidate preferred
+    chosen <- case (originalParsed, candidateParsed) of
         (Right _, Right _) ->
-            return plain
-        (Right _, Left _) -> do
-            let wrapped = "(" <> renderedText <> ")"
-            (_, wrappedParsed) <- tryCandidate wrapped
-            case wrappedParsed of
-                Right _ ->
-                    return wrapped
-                Left _ ->
-                    throwE
-                        ( Warning
-                        , "The normalized selection would not parse in context; the edit was refused."
-                        )
+            return candidate
+        (Right _, Left _)
+            | preferred /= renderedText -> do
+                (_, plainParsed) <- tryCandidate renderedText
+                case plainParsed of
+                    Right _ ->
+                        return renderedText
+                    Left _ ->
+                        refuseParse
+            | otherwise -> do
+                let wrapped = "(" <> renderedText <> ")"
+                (_, wrappedParsed) <- tryCandidate wrapped
+                case wrappedParsed of
+                    Right _ ->
+                        return wrapped
+                    Left _ ->
+                        refuseParse
         (Left _, _) ->
-            -- The surrounding file does not parse, so the splice cannot be
-            -- checked as a whole.  Parenthesize a leading @let@ so an
-            -- argument position still has a chance to parse later.
-            if startsWithLet renderedText
-                then return ("(" <> renderedText <> ")")
-                else return renderedText
+            return preferred
+    if fits chosen
+        then return chosen
+        else refuseTooLarge
 
 startsWithLet :: Text -> Bool
 startsWithLet text =

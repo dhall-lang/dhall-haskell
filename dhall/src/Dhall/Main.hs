@@ -37,6 +37,7 @@ import Data.Void           (Void)
 import Dhall.Bounded
     ( Bound (..)
     , WorkLimit (..)
+    , cutoffDisplay
     , prettyBounded
     , runLimited
     , withAllocationLimit
@@ -288,7 +289,7 @@ parseOptions =
     parseMaxOutputSize =
         parseByteLimit
             "max-output-size"
-            "Truncate rendered output after this many UTF-8 bytes (dhall, type, normalize, resolve, decode, and repl)"
+            "Truncate rendered output after this many UTF-8 bytes (dhall, type, normalize, resolve, decode, and repl). A trailing newline is written after that text and is not counted"
 
     parseMaxAllocation =
         parseByteLimit
@@ -971,7 +972,7 @@ command (Options {..}) = do
                         writeDocToFile path doc
 
             if quoteCut
-                then refuse (Just "…")
+                then refuse (Just (cutoffDisplay maxBytes))
                 else case maxBytes of
                     Nothing ->
                         emitComplete
@@ -981,6 +982,21 @@ command (Options {..}) = do
                                 refuse (Just text)
                             Complete _ ->
                                 emitComplete
+
+    let forceDoc :: Maybe Int -> Doc Ann -> IO ()
+        forceDoc maxBytes doc =
+            case maxBytes of
+                Just nbytes ->
+                    case prettyBounded nbytes doc of
+                        Truncated text ->
+                            Control.Exception.evaluate (Data.Text.length text) >> return ()
+                        Complete text ->
+                            Control.Exception.evaluate (Data.Text.length text) >> return ()
+                Nothing ->
+                    Control.Exception.evaluate
+                        (Data.Text.length
+                            (Pretty.Text.renderStrict (Dhall.Pretty.layout doc)))
+                        >> return ()
 
     handle $ case mode of
         Version ->
@@ -1030,20 +1046,10 @@ command (Options {..}) = do
                                 characterSet
                                 displayed
 
-                    -- Force layout under the work limit.  The later publish
-                    -- step writes a document that has already been measured.
-                    case maxOutputSize of
-                        Just nbytes ->
-                            case prettyBounded nbytes doc of
-                                Truncated text ->
-                                    Control.Exception.evaluate (Data.Text.length text) >> return ()
-                                Complete text ->
-                                    Control.Exception.evaluate (Data.Text.length text) >> return ()
-                        Nothing ->
-                            Control.Exception.evaluate
-                                (Data.Text.length
-                                    (Pretty.Text.renderStrict (Dhall.Pretty.layout doc)))
-                                >> return ()
+                    -- Force layout under the work limit, including when no
+                    -- output cap is set.  Publication writes a document that
+                    -- has already been measured.
+                    forceDoc maxOutputSize doc
                     return (doc, quoteCut)
 
                 publishPrepared (doc, quoteCut) =
@@ -1084,22 +1090,23 @@ command (Options {..}) = do
                     when (Dhall.Import.Types._logNF logFlags) $
                         Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
                     outcome <- case (maxAllocation, maxOutputSize) of
-                        (Nothing, Nothing) ->
-                            return
-                                ( Right
+                        (Nothing, Nothing) -> do
+                            (evaluated, quoteCut) <-
+                                return
                                     ( Dhall.Import.normalizeLoaded
                                         status
                                         sharedExpression
                                     , False
                                     )
-                                )
+                            Right <$> prepare inferredType evaluated quoteCut
                         _ ->
-                            runLimited maxAllocation Nothing evalShared
+                            runLimited maxAllocation Nothing $ do
+                                (evaluated, quoteCut) <- evalShared
+                                prepare inferredType evaluated quoteCut
                     case outcome of
                         Left AllocationExceeded -> reportAllocation
                         Left TimeExceeded -> reportTime
-                        Right (evaluated, quoteCut) -> do
-                            prepared <- prepare inferredType evaluated quoteCut
+                        Right prepared ->
                             publishPrepared prepared
                 Just seconds -> do
                     outcome <-
@@ -1297,15 +1304,7 @@ command (Options {..}) = do
                                 characterSet
                                 displayed
 
-                    case maxOutputSize of
-                        Just nbytes ->
-                            case prettyBounded nbytes doc of
-                                Truncated text ->
-                                    Control.Exception.evaluate (Data.Text.length text) >> return ()
-                                Complete text ->
-                                    Control.Exception.evaluate (Data.Text.length text) >> return ()
-                        Nothing ->
-                            return ()
+                    forceDoc maxOutputSize doc
                     return (doc, quoteCut)
 
             outcome <-
@@ -1379,15 +1378,7 @@ command (Options {..}) = do
                             Dhall.Pretty.prettyCharacterSet
                                 characterSet
                                 displayed
-                    case maxOutputSize of
-                        Just nbytes ->
-                            case prettyBounded nbytes doc of
-                                Truncated text ->
-                                    Control.Exception.evaluate (Data.Text.length text) >> return ()
-                                Complete text ->
-                                    Control.Exception.evaluate (Data.Text.length text) >> return ()
-                        Nothing ->
-                            return ()
+                    forceDoc maxOutputSize doc
                     return (doc, quoteCut)
 
                 produce = do
