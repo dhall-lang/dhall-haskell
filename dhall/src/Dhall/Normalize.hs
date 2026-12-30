@@ -105,6 +105,11 @@ subst x e expression = Lens.over Syntax.subExpressions (subst x e) expression
     with @forceAccWHNF@ (list spines; non-list record fields). @vApp@
     forces a user-lambda argument at the call site iff @whnfCheapType@
     (primitives, function types, and one field-level of those).
+
+    These classifiers are heuristics, not cost bounds.  Default evaluation
+    of a list append can stay near-linear; @normalizeWithM@ still builds
+    nested applications for unbounded types and then normalizes growing
+    syntax, so the same fold is not guaranteed to have that cost.
 -}
 boundedType :: Expr s a -> Bool
 boundedType Bool             = True

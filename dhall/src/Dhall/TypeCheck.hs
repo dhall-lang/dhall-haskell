@@ -23,6 +23,11 @@ module Dhall.TypeCheck (
     , extendBinder
     , extendAlreadyChecked
     , bindAlreadyChecked
+    , CheckedBinding
+    , evaluateAlreadyChecked
+    , extendCheckedBinding
+    , quoteCheckedValue
+    , quoteCheckedValueBounded
     , typeWithContext
     , typeWithContextBounded
     , normalizeWithContext
@@ -64,7 +69,6 @@ import Dhall.Pretty                      (Ann, UnescapedLabel (..))
 import Dhall.Src                         (Src)
 import Lens.Micro                        (anyOf, over)
 import Prettyprinter                     (Doc, Pretty (..), vsep)
-import Unsafe.Coerce                     (unsafeCoerce)
 
 import Dhall.Syntax
     ( Binding (..)
@@ -153,7 +157,7 @@ typeWithA
     -> Expr s a
     -> Either (TypeError s a) (Expr s a)
 typeWithA tpa context expression =
-    fmap (Dhall.Core.renote . Eval.quote EmptyNames) (infer tpa ctx expression)
+    fmap (quoteType ctx) (infer tpa ctx expression)
   where
     ctx = contextToCtx context
 
@@ -162,7 +166,7 @@ typeWithA tpa context expression =
 --   @semantics@ is import-free.  The values are evaluated lazily in the
 --   typing environment, once per embedded key, and only if conversion or a
 --   @let@ forces them.  Quoting matches 'typeWith': free variables that come
---   from the context stay references.
+--   from the context stay references, quoted in the context names.
 typeWithImports
     :: (Eq a, Ord a, Pretty a)
     => Typer a
@@ -171,8 +175,9 @@ typeWithImports
     -> Expr s a
     -> Either (TypeError s a) (Expr s a)
 typeWithImports typer semantics context expression =
-    fmap (Dhall.Core.renote . Eval.quote EmptyNames)
-        (inferWithImports typer semantics context expression)
+    quoteType ctx <$> infer typer ctx expression
+  where
+    ctx = installImports semantics (contextToCtx context)
 
 -- | Like 'typeWithImports', but stop quoting the inferred type once the
 --   estimated rendered size reaches @budget@ bytes.  The 'Bool' is 'True'
@@ -186,12 +191,20 @@ typeWithImportsBounded
     -> Expr s a
     -> Either (TypeError s a) (Expr s a, Bool)
 typeWithImportsBounded budget typer semantics context expression = do
-    typeVal <- inferWithImports typer semantics context expression
-    let (quoted, cut) = Eval.quoteBounded budget Eval.EmptyNames typeVal
-    return (Dhall.Core.renote quoted, cut)
+    typeVal <- infer typer ctx expression
+    return (quoteTypeBounded budget ctx typeVal)
+  where
+    ctx = installImports semantics (contextToCtx context)
 
 -- | 'typeWithImports' in a 'TypingContext', so a let fragment can reuse
 --   bindings that were already checked.
+--
+--   Every 'TypingContext' is built from expressions whose embed type is
+--   'X'. Those expressions contain no 'Embed'. The stored types and values
+--   are quoted and evaluated again at the fragment's embed type, so a
+--   function closure does not keep dictionaries specialized to 'X'.
+--   @semantics@ supplies values for any 'Embed' in the fragment being
+--   checked.
 typeWithImportsContext
     :: (Eq a, Ord a, Pretty a)
     => Typer a
@@ -199,25 +212,9 @@ typeWithImportsContext
     -> TypingContext s
     -> Expr s a
     -> Either (TypeError s a) (Expr s a)
-typeWithImportsContext typer semantics (TypingContext ctx0) expression =
-    fmap (Dhall.Core.renote . Eval.quote EmptyNames)
-        (infer typer ctx expression)
-  where
-    -- 'TypingContext' stores import-free values.  The import parameter of
-    -- those stored expressions is phantom, so coercing 'Ctx X' to 'Ctx a'
-    -- is the same pointer with a different type.  That lets those values
-    -- sit beside 'Embed's in the fragment being checked.
-    ctx = installImports semantics (unsafeCoerce ctx0 :: Ctx a)
-
-inferWithImports
-    :: (Eq a, Ord a, Pretty a)
-    => Typer a
-    -> Data.Map.Map a (Expr Void a)
-    -> Context (Expr s a)
-    -> Expr s a
-    -> Either (TypeError s a) (Val a)
-inferWithImports typer semantics context expression =
-    infer typer (installImports semantics (contextToCtx context)) expression
+typeWithImportsContext typer semantics context expression = do
+    let ctx = installImports semantics (importFreeContext context)
+    quoteType ctx <$> infer typer ctx expression
 
 installImports
     :: (Eq a, Ord a)
@@ -335,6 +332,68 @@ bindAlreadyChecked name typeExpr valueExpr (TypingContext ctx) = (context, norma
     normalForm =
         Dhall.Core.renote (Eval.quote (Eval.envNames env) valueVal)
 
+-- | A type and value that have already been checked and evaluated.
+--
+--   The values stay evaluated. Inserting the binding later does not
+--   evaluate the original syntax again, and quoting for display does not
+--   replace the stored value.
+data CheckedBinding = CheckedBinding !(Val X) !(Val X)
+
+-- | Evaluate an already type-checked type and value in @context@.
+--
+--   @typeExpr@ and @valueExpr@ are import-free. Source spans are removed
+--   when a value is forced. The result can be inserted with
+--   'extendCheckedBinding' and quoted with 'quoteCheckedValue'.
+evaluateAlreadyChecked
+    :: TypingContext s
+    -> Expr s X
+    -> Expr t X
+    -> CheckedBinding
+evaluateAlreadyChecked (TypingContext ctx) typeExpr valueExpr =
+    CheckedBinding typeVal valueVal
+  where
+    env = values ctx
+
+    typeVal = Eval.eval env (Dhall.Core.denote typeExpr)
+
+    valueVal = Eval.eval env (Dhall.Core.denote valueExpr)
+
+-- | Bind @name@ to a value that 'evaluateAlreadyChecked' already produced.
+--
+--   The stored values are reused. This does not evaluate any syntax.
+extendCheckedBinding
+    :: Text
+    -> CheckedBinding
+    -> TypingContext s
+    -> TypingContext s
+extendCheckedBinding name (CheckedBinding typeVal valueVal) (TypingContext ctx) =
+    TypingContext (addTypeValue name typeVal valueVal ctx)
+
+-- | Quote the value stored in a 'CheckedBinding'.
+--
+--   Quoting does not evaluate the original expression again. @context@
+--   supplies the names used for any free variable that is still neutral.
+quoteCheckedValue
+    :: TypingContext s
+    -> CheckedBinding
+    -> Expr u X
+quoteCheckedValue (TypingContext ctx) (CheckedBinding _ valueVal) =
+    Dhall.Core.renote (Eval.quote (Eval.envNames (values ctx)) valueVal)
+
+-- | Like 'quoteCheckedValue', but stop once the estimated rendered size
+--   reaches @budget@ bytes. The 'Bool' is 'True' when quoting was cut
+--   short. The stored value is unchanged.
+quoteCheckedValueBounded
+    :: Int
+    -> TypingContext s
+    -> CheckedBinding
+    -> (Expr u X, Bool)
+quoteCheckedValueBounded budget (TypingContext ctx) (CheckedBinding _ valueVal) =
+    (Dhall.Core.renote quoted, cut)
+  where
+    (quoted, cut) =
+        Eval.quoteBounded budget (Eval.envNames (values ctx)) valueVal
+
 -- | Type-check an expression in a 'TypingContext'.
 --
 --   The result uses the same quoting as 'typeWith': free variables that come
@@ -345,7 +404,7 @@ typeWithContext
     -> Expr s X
     -> Either (TypeError s X) (Expr s X)
 typeWithContext (TypingContext ctx) expression =
-    fmap (Dhall.Core.renote . Eval.quote EmptyNames) (infer absurd ctx expression)
+    quoteType ctx <$> infer absurd ctx expression
 
 -- | Like 'typeWithContext', but stop quoting the inferred type once the
 --   estimated rendered size reaches @budget@ bytes.  The 'Bool' is 'True'
@@ -357,8 +416,7 @@ typeWithContextBounded
     -> Either (TypeError s X) (Expr s X, Bool)
 typeWithContextBounded budget (TypingContext ctx) expression = do
     typeVal <- infer absurd ctx expression
-    let (quoted, cut) = Eval.quoteBounded budget Eval.EmptyNames typeVal
-    return (Dhall.Core.renote quoted, cut)
+    return (quoteTypeBounded budget ctx typeVal)
 
 -- | Normalize an expression using values already stored in the context.
 --
@@ -416,6 +474,58 @@ typesToNames (TypesBind ts x _) = Bind ns x
   where
     ns = typesToNames ts
 typesToNames TypesEmpty = EmptyNames
+
+-- | Quote an inferred type in the names of the typing context, so a neutral
+--   binder such as @A@ in @A : Type, x : A@ is @A@ rather than @A@ with a
+--   negative index.
+quoteType :: Eq a => Ctx a -> Val a -> Expr s a
+quoteType ctx = Dhall.Core.renote . Eval.quote (Eval.envNames (values ctx))
+
+quoteTypeBounded :: Eq a => Int -> Ctx a -> Val a -> (Expr s a, Bool)
+quoteTypeBounded budget ctx typeVal =
+    let (quoted, cut) = Eval.quoteBounded budget (Eval.envNames (values ctx)) typeVal
+    in  (Dhall.Core.renote quoted, cut)
+
+-- | Rebuild an import-free typing context at another embed type.
+--
+--   Each stored type and value is quoted in the names of the environment
+--   that produced it, then evaluated again. Closures therefore capture the
+--   rebuilt environment rather than a coerced 'X' environment. See
+--   'typeWithImportsContext'.
+importFreeContext :: Eq a => TypingContext s -> Ctx a
+importFreeContext (TypingContext (Ctx env0 types0)) =
+    rebuild types0 env0
+  where
+    rebuild TypesEmpty _ =
+        Ctx Empty TypesEmpty
+
+    rebuild (TypesBind ts x t) env =
+        let outerEnv =
+                dropBinding env
+
+            Ctx vs ts' =
+                rebuild ts outerEnv
+
+            names =
+                Eval.envNames outerEnv
+
+            t' =
+                Eval.eval vs (fmap absurd (Eval.quote names t))
+
+            ts'' =
+                TypesBind ts' x t'
+        in  case env of
+                Extend _ _ v ->
+                    let v' =
+                            Eval.eval vs (fmap absurd (Eval.quote names v))
+                    in  Ctx (Extend vs x v') ts''
+
+                _ ->
+                    Ctx (Skip vs x) ts''
+
+    dropBinding (Extend rest _ _) = rest
+    dropBinding (Skip rest _) = rest
+    dropBinding env = env
 
 data Types a = TypesEmpty | TypesBind !(Types a) {-# UNPACK #-} !Text (Val a)
 

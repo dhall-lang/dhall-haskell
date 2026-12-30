@@ -1,5 +1,31 @@
 1.42.4
 
+* `Natural/fold` forces selected record fields at each step. The previous
+  unit-monoid walk could skip those fields, so a mixed accumulator such as
+  `{ n : Natural, xs : List Natural }` could leave a chain of deferred
+  increments. List-typed fields stay lazy. The fold type is classified once,
+  and each step forces only the selected fields.
+* REPL evaluation keeps one implicit `it` binding. A later expression
+  replaces that result instead of leaving `it@1` in scope. Implicit `it`
+  still shadows `:let it`, and `:clear` drops named bindings while leaving
+  `it` available, as the REPL did before #2855. The stored value stays
+  evaluated, so a later use does not normalize the printed form again.
+  `--max-output-size` truncates only the display.
+* Type-checking in a context quotes inferred types with the context names,
+  so a binder such as `A` in `A : Type, x : A` is `A` rather than a
+  negative index. This applies to `typeWith`, `typeWithA`,
+  `typeWithContext`, and the import-aware context checkers.
+* `Dhall.TypeCheck` exports `CheckedBinding`, `evaluateAlreadyChecked`,
+  `extendCheckedBinding`, `quoteCheckedValue`, and
+  `quoteCheckedValueBounded`. A checked binding keeps the evaluated type
+  and value, so quoting for display does not evaluate the original syntax
+  again.
+* `typeWithImportsContext` rebuilds an import-free `TypingContext` at the
+  fragment's embed type by quoting and evaluating the stored bindings.
+  Function closures no longer keep dictionaries specialized to the original
+  embed type.
+* `Dhall.Eval` is exposed so callers can inspect evaluator values.
+  `forceAccWHNF` remains the accumulator walk used by `Natural/fold`.
 * An imported file applies substitutions to its own syntax before resolving
   imports. Unused `?` arms are then dropped on that substituted tree, so a
   substitution value that introduces `?` still selects one arm. The inlined

@@ -367,3 +367,4 @@ naturalFoldBoundedShortcutTest = do
                 "timed out; bounded Natural/fold shortcut is not firing"
         Just () ->
             return ()
+

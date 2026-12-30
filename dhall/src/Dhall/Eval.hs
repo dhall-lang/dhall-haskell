@@ -47,6 +47,7 @@ module Dhall.Eval (
   , eval
   , quote
   , quoteBounded
+  , forceAccWHNF
   , envNames
   , countNames
   , conv
@@ -64,7 +65,7 @@ module Dhall.Eval (
 
 import Data.Bifunctor     (first)
 import Data.ByteString    (ByteString)
-import Data.Foldable      (foldr', toList)
+import Data.Foldable      (foldl', foldr', toList)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Sequence      (Seq, ViewL (..), ViewR (..))
 import Data.Text          (Text)
@@ -186,8 +187,10 @@ pattern VPrim f = VHLam Prim f
 
 -- | View a function type as a Haskell function on values. Dependent 'VPi'
 -- closures go through 'instantiate', which is lazy in the argument: the
--- argument is forced only if the type body mentions it. Non-dependent types
--- are 'VHPi' and ignore the argument entirely (see 'boundVarOccurs').
+-- argument is forced only if the type body mentions it. Evaluated
+-- non-dependent 'Pi's become 'VHPi' and ignore the argument (see
+-- 'boundVarOccurs'). Other 'VHPi' values, including dependent builtins and
+-- inferred lambda types, may still use the argument.
 toVHPi :: Eq a => Val a -> Maybe (Text, Val a, Val a -> Val a)
 toVHPi (VPi a b@(Closure x _ _)) = Just (x, a, instantiate b)
 toVHPi (VHPi x a b             ) = Just (x, a, b)
@@ -198,7 +201,10 @@ toVHPi  _                        = Nothing
 -- `Dhall.Normalize.freeIn`, which would create an import cycle).
 --
 -- Used when evaluating @Pi@ to choose @VHPi@ for non-dependent function types
--- so type-checking need not evaluate unused arguments.
+-- so type-checking need not evaluate unused arguments. The scan walks the
+-- remaining codomain, so a long chain of arrows pays a quadratic cost at
+-- evaluation time. Do not add further uses of this classifier without
+-- measuring both deeply chained and dependency-heavy types.
 boundVarOccurs :: Eq a => Text -> Int -> Expr Void a -> Bool
 boundVarOccurs x i = go i
   where
@@ -229,6 +235,12 @@ data Val a
     | VHLam !(HLamInfo a) !(Val a -> Val a)
 
     | VPi (Val a) {-# UNPACK #-} !(Closure a)
+    -- | Function type represented as a Haskell function.
+    --
+    -- Evaluated non-dependent 'Pi's become 'VHPi' so applying the type does
+    -- not force an unused argument. Built-in types and inferred lambda types
+    -- also use 'VHPi', including dependent ones such as @∀(a : Type) → List a@.
+    -- The constructor does not mean the function ignores its argument.
     | VHPi !Text (Val a) !(Val a -> Val a)
 
     | VBool
@@ -566,8 +578,14 @@ vWith e₀ ks v₀ = VWith e₀ ks v₀
 
 -- | Val-level counterpart of @Dhall.Normalize.boundedType@.
 --
--- Decides the 'Natural/fold' *shortcut* (see the @NaturalFold@ case of
--- 'eval'): conversion @succ acc ≡ acc@ is only cheap on small types.
+-- Heuristic for the 'Natural/fold' *shortcut* (see the @NaturalFold@ case of
+-- 'eval'): conversion @succ acc ≡ acc@ is only attempted on types whose
+-- normal forms are expected to stay small. This is not a cost bound. A fold
+-- over a neutral 'Natural' accumulator can still build a chain of symbolic
+-- arithmetic, and consecutive 'conv' checks may compare growing prefixes.
+--
+-- Keep this equality-cost test separate from call-site forcing
+-- ('whnfCheapType') and from accumulator WHNF ('forceAccWHNF').
 --
 -- * 'True' — Natural/Integer/Text/Bool/Double, Optional of those,
 --   records/unions of those. The fold may stop early via @succ acc ≡ acc@.
@@ -588,6 +606,8 @@ boundedType = \case
 
 -- | Types whose WHNF is a lambda or a small primitive. Used to decide
 -- whether 'vApp' bangs a 'VLam' argument (not used by 'Natural/fold').
+-- This is a call-site forcing policy, not the equality-cost test in
+-- 'boundedType'.
 --
 -- Functions are included: WHNF is 'VLam'/'VHLam'. Lists are not: a user
 -- Church @cons@ @λ(x : List a) → [x] # xs@ must park @x@ without forcing
@@ -634,31 +654,67 @@ whnfCheapTypeNested = \case
 -- The first argument is the accumulator type from 'Natural/fold' (so we can
 -- skip list fields without matching the value, which would force a 'Seq').
 --
+-- The fold type is constant, so 'planAccWHNF' records which fields to force
+-- once per fold. Each step then forces those fields to WHNF: a function
+-- field such as IterateAlt @rest@ is banged, and a list field is left as a
+-- thunk. Nested forcing does not enter 'VLam'/'VHLam' bodies.
+--
 -- Not inlined into 'eval': the walker is a 'VRecordLit' fold, and inlining it
 -- into the 'NaturalFold' branch bloated 'eval' enough to regress large5
 -- (128 copies of a large record, no 'Natural/fold' in the tree).
 forceAccWHNF :: Val a -> Val a -> Val a
-forceAccWHNF accTy !v =
-    case (accTy, v) of
-        (VRecord tm, VRecordLit vm) ->
-            let !_ = Map.foldMapWithKey (seqField tm) vm
-            in  v
-        (VOptional t, VSome x) ->
-            let !x' = forceAccWHNF t x
-            in  VSome x'
-        _ ->
-            v
+forceAccWHNF accTy =
+    forceAccPlan (planAccWHNF accTy)
 {-# NOINLINE forceAccWHNF #-}
 
--- | @()@ if this record field should stay a thunk ('VList'); otherwise
--- force it with 'forceAccWHNF'. Must not pattern-match a list field: that
--- would bang the 'Seq' spine.
-seqField :: Map Text (Val a) -> Text -> Val a -> ()
-seqField tm k x =
-    case Map.lookup k tm of
-        Just fty | skipListField fty -> ()
-        Just fty -> forceAccWHNF fty x `seq` ()
-        Nothing  -> ()
+-- | Which parts of an accumulator to force at each 'Natural/fold' step.
+data AccPlan a
+    = AccId
+    | AccRecord ![(Text, AccPlan a)]
+    | AccOptional !(AccPlan a)
+
+-- | Classify an accumulator type once. List-typed record fields are omitted
+--   so a later step does not match those values.
+planAccWHNF :: Val a -> AccPlan a
+planAccWHNF = \case
+    VRecord tm ->
+        AccRecord
+            [ (k, planAccWHNF fty)
+            | (k, fty) <- Map.toList tm
+            , not (skipListField fty)
+            ]
+    VOptional t ->
+        AccOptional (planAccWHNF t)
+    _ ->
+        AccId
+{-# NOINLINE planAccWHNF #-}
+
+-- | Apply a plan from 'planAccWHNF'. A function or primitive is already
+--   WHNF after the bang on @v@. A record walks only the selected fields.
+forceAccPlan :: AccPlan a -> Val a -> Val a
+forceAccPlan AccId !v =
+    v
+forceAccPlan (AccRecord fields) !v =
+    case v of
+        VRecordLit vm ->
+            let !_ = foldl' forceField () fields
+            in  v
+          where
+            forceField !_acc (k, plan) =
+                case Map.lookup k vm of
+                    Just field ->
+                        forceAccPlan plan field `seq` ()
+                    Nothing ->
+                        ()
+        _ ->
+            v
+forceAccPlan (AccOptional plan) !v =
+    case v of
+        VSome x ->
+            VSome (forceAccPlan plan x)
+        _ ->
+            v
+{-# NOINLINE forceAccPlan #-}
 
 skipListField :: Val a -> Bool
 skipListField = \case
@@ -680,6 +736,8 @@ eval !env t0 =
             -- Classify once: non-dependent Pis become lazy VHPi so applying
             -- the type during type-checking does not force an unused argument
             -- (e.g. @List a → List b@).  Dependent Pis stay as VPi closures.
+            -- 'boundVarOccurs' walks the remaining codomain; see its comment
+            -- before using this classifier in more places.
             let !a' = eval env a
             in  if boundVarOccurs x 0 b
                 then VPi a' (Closure x env b)
@@ -770,23 +828,27 @@ eval !env t0 =
                                 -- `succ acc ≡ acc` shortcut stays
                                 -- `boundedType`-only.
                                 let steps = fromIntegral n' :: Integer
+                                    -- The accumulator type does not change
+                                    -- across steps, so classify its fields
+                                    -- once and reuse that plan.
+                                    forceStep = forceAccPlan (planAccWHNF natural)
                                 in  if boundedType natural
-                                    then shortcutFold steps
-                                    else strictFold steps
+                                    then shortcutFold forceStep steps
+                                    else strictFold forceStep steps
                               where
-                                shortcutFold = go zero
+                                shortcutFold forceStep = go zero
                                   where
                                     go !acc 0 = acc
                                     go !acc m =
-                                        let !next = forceAccWHNF natural (vApp succ acc)
+                                        let !next = forceStep (vApp succ acc)
                                         in  if conv env next acc
                                             then acc
                                             else go next (m - 1)
-                                strictFold = go zero
+                                strictFold forceStep = go zero
                                   where
                                     go !acc 0 = acc
                                     go !acc m =
-                                        let !next = forceAccWHNF natural (vApp succ acc)
+                                        let !next = forceStep (vApp succ acc)
                                         in  go next (m - 1)
                             _ -> inert
         NaturalBuild ->
