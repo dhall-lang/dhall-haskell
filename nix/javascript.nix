@@ -185,7 +185,8 @@ let
                           # ADVANCED_OPTIMIZATIONS is the documented GHC JS size
                           # knob. language_in=UNSTABLE is required for Emscripten's
                           # public class fields. page.externs.js keeps the try-page
-                          # globals (input, output, selectTab, …) unrenamed.
+                          # globals and CodeMirror/DOM methods (getValue, setValue,
+                          # setOption, on, onclick) unrenamed.
                           ${pkgsNew.buildPackages.closurecompiler}/bin/closure-compiler \
                             --js="$jsexe/all.js" \
                             $ghc_externs \

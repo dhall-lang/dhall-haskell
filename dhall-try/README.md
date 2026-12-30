@@ -35,7 +35,8 @@ result/bin/dhall-try.jsexe/all.min.js
 
 (`all.js` is the unminified GHC output; `all.min.js` is Closure Compiler
 with `ADVANCED_OPTIMIZATIONS`, GHC's generated externs, and
-[`jsbits/page.externs.js`](./jsbits/page.externs.js) for the try-page globals.)
+[`jsbits/page.externs.js`](./jsbits/page.externs.js) for the try-page globals
+and the CodeMirror/DOM methods the JS FFI calls.)
 
 GHC's JS backend does not link C `cbits` from dependent libraries. The Nix
 `postInstall` prepends [`jsbits/cbits.js`](./jsbits/cbits.js) before minifying
