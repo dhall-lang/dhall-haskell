@@ -33,17 +33,13 @@ The minified interpreter lands at:
 result/bin/dhall-try.jsexe/all.min.js
 ```
 
-(`all.js` is the unminified GHC output; `all.min.js` is Closure Compiler.)
+(`all.js` is the unminified GHC output; `all.min.js` is Closure Compiler
+with `ADVANCED_OPTIMIZATIONS`, GHC's generated externs, and
+[`jsbits/page.externs.js`](./jsbits/page.externs.js) for the try-page globals.)
 
 GHC's JS backend does not link C `cbits` from dependent libraries. The Nix
 `postInstall` prepends [`jsbits/cbits.js`](./jsbits/cbits.js) before minifying
 (shims for `text` / `hashable` / `half`; bytestring is usually pure on 9.12).
-To patch an already-built artifact:
-
-```console
-$ cat dhall-try/jsbits/cbits.js /path/to/all.min.js > /path/to/all.min.js.fixed
-$ mv /path/to/all.min.js.fixed /path/to/all.min.js
-```
 
 To open a shell with the JS GHC and `dhall-try` dependencies:
 

@@ -170,14 +170,29 @@ let
                           fi
                           cat ${../dhall-try/jsbits/cbits.js} "$jsexe/all.js" > "$jsexe/all.linked.js"
                           mv "$jsexe/all.linked.js" "$jsexe/all.js"
-                          externs=""
-                          if [ -f "$jsexe/all.js.externs" ]; then
-                            externs="--externs=$jsexe/all.js.externs"
+                          # GHC 9.12 writes all.externs.js (@externs JSDoc; pass
+                          # as --js). GHC 9.6 wrote all.js.externs for --externs.
+                          ghc_externs=""
+                          if [ -f "$jsexe/all.externs.js" ]; then
+                            ghc_externs="--js=$jsexe/all.externs.js"
+                          elif [ -f "$jsexe/all.js.externs" ]; then
+                            ghc_externs="--externs=$jsexe/all.js.externs"
+                          else
+                            echo "dhall-try: missing GHC Closure externs (all.externs.js or all.js.externs)" >&2
+                            find "$jsexe" -maxdepth 1 -type f | head -50 >&2
+                            exit 1
                           fi
+                          # ADVANCED_OPTIMIZATIONS is the documented GHC JS size
+                          # knob. language_in=UNSTABLE is required for Emscripten's
+                          # public class fields. page.externs.js keeps the try-page
+                          # globals (input, output, selectTab, …) unrenamed.
                           ${pkgsNew.buildPackages.closurecompiler}/bin/closure-compiler \
-                            "$jsexe/all.js" \
+                            --js="$jsexe/all.js" \
+                            $ghc_externs \
+                            --js=${../dhall-try/jsbits/page.externs.js} \
+                            --compilation_level=ADVANCED_OPTIMIZATIONS \
+                            --language_in=UNSTABLE \
                             --jscomp_off=checkVars \
-                            $externs \
                             > "$jsexe/all.min.js"
                         '';
                       });
