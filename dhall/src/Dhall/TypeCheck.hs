@@ -192,7 +192,7 @@ typeWithImportsBounded
     -> Expr s a
     -> Either (TypeError s a) (Expr s a, Bool)
 typeWithImportsBounded budget typer semantics context expression = do
-    typeVal <- inferWithImports typer semantics context expression
+    typeVal <- infer typer ctx expression
     return (quoteTypeBounded budget ctx typeVal)
   where
     ctx = installImports semantics (contextToCtx context)

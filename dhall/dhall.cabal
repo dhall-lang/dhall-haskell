@@ -362,7 +362,6 @@ Library
         Dhall.Crypto
         Dhall.Diff
         Dhall.DirectoryTree
-        Dhall.Eval
         Dhall.Format
         Dhall.Freeze
         Dhall.Import
@@ -396,6 +395,7 @@ Library
     Other-Modules:
         Dhall.Core.CSE
         Dhall.DirectoryTree.Types
+        Dhall.Eval
         Dhall.Import.Types
         Dhall.Import.Headers
         Dhall.Import.Errors

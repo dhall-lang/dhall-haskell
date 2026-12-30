@@ -2,6 +2,7 @@
 
 module Dhall.Test.TypingContext where
 
+import Control.Monad.Trans.State.Strict (evalStateT, runStateT)
 import Data.Text (Text)
 import Dhall.Core
     ( Chunks (..)
@@ -38,8 +39,11 @@ import Dhall.TypeCheck
 import Lens.Micro (toListOf)
 
 import qualified Data.Map
+import qualified Data.Text
 import qualified Dhall.Context
 import qualified Dhall.Core       as Core
+import qualified Dhall.Import     as Import
+import qualified Dhall.Parser     as Parser
 import qualified Test.Tasty       as Tasty
 import qualified Test.Tasty.HUnit as Tasty.HUnit
 
@@ -62,6 +66,8 @@ tests =
         , Tasty.HUnit.testCase "typeWithImports quotes dependent context binders" typeWithImportsDependentQuote
         , Tasty.HUnit.testCase "typeWithImportsBounded quotes dependent context binders" typeWithImportsBoundedDependentQuote
         , Tasty.HUnit.testCase "typeWithImportsContext quotes dependent context binders" typeWithImportsContextDependentQuote
+        , Tasty.HUnit.testCase "typeWithImportsContext applies a coerced closure beside a live import" typeWithImportsContextLiveClosure
+        , Tasty.HUnit.testCase "dhall type path quotes a starting-context binder with a non-negative index" loadedContextBinderQuote
         , Tasty.HUnit.testCase "checked bindings quote without evaluating again" checkedBindingQuote
         ]
 
@@ -327,6 +333,87 @@ typeWithImportsContextDependentQuote = do
                 (var "x" 0)
             )
     inferred @?= var "A" 0
+
+-- | The coerce path reinterprets stored closures at the fragment's embed
+-- type. A let-bound function in the context must still apply, and a live
+-- import beside that application must type-check. Quoting still uses the
+-- context names.
+typeWithImportsContextLiveClosure :: Tasty.HUnit.Assertion
+typeWithImportsContextLiveClosure = do
+    ctx <-
+        mustIO
+            ( do
+                ctxA <- extendBinder "A" (Const Type) emptyTypingContext
+                ctxX <- extendBinder "x" (var "A" 0) ctxA
+                extendLet
+                    "succ"
+                    ( Lam
+                        mempty
+                        (Core.makeFunctionBinding "n" Natural)
+                        (NaturalPlus (var "n" 0) one)
+                    )
+                    ctxX
+            )
+    let typer :: Text -> Expr s Text
+        typer _ = Natural
+        semantics :: Data.Map.Map Text (Expr Void Text)
+        semantics = Data.Map.singleton "imp" (NaturalLit 1)
+        applied :: Expr () Text
+        applied = App (var "succ" 0) (Embed "imp")
+    appliedType <-
+        case typeWithImportsContext typer semantics ctx applied of
+            Right inferred ->
+                return inferred
+            Left err ->
+                Tasty.HUnit.assertFailure (show err)
+    appliedType @?= Natural
+    quoted <-
+        case typeWithImportsContext typer semantics ctx (var "x" 0) of
+            Right inferred ->
+                return inferred
+            Left err ->
+                Tasty.HUnit.assertFailure (show err)
+    quoted @?= (var "A" 0 :: Expr () Text)
+    Tasty.HUnit.assertBool
+        "quoted context binder must use a non-negative index"
+        (nonNegativeIndices quoted)
+
+-- | @dhall type@ infers through 'Import.typecheckLoaded'. A later type of a
+-- starting-context binder must print @A@, with a non-negative index.
+loadedContextBinderQuote :: Tasty.HUnit.Assertion
+loadedContextBinderQuote = do
+    parsed <-
+        case Parser.exprFromText "context-binder" "x\n" of
+            Right expression ->
+                return expression
+            Left err ->
+                Tasty.HUnit.assertFailure (show err)
+    let starting =
+            Dhall.Context.insert
+                "x"
+                (var "A" 0)
+                (Dhall.Context.insert "A" (Const Type) Dhall.Context.empty)
+        status =
+            (Import.emptyStatus ".")
+                { Import._startingContext = starting
+                , Import._semanticCacheMode = Import.IgnoreSemanticCache
+                }
+    (resolved, status') <- runStateT (Import.loadWith parsed) status
+    inferred <- evalStateT (Import.typecheckLoaded parsed resolved) status'
+    case inferred of
+        Left err ->
+            Tasty.HUnit.assertFailure (show err)
+        Right typ -> do
+            let printed = Core.pretty typ
+            Tasty.HUnit.assertBool
+                ( "printed type should be A, got "
+                    <> Data.Text.unpack printed
+                )
+                (printed == "A")
+            Tasty.HUnit.assertBool
+                "quoted type must use a non-negative index"
+                (nonNegativeIndices typ)
+            Core.denote typ @?= (var "A" 0 :: Expr () Void)
 
 checkedBindingQuote :: Tasty.HUnit.Assertion
 checkedBindingQuote = do

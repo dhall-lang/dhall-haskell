@@ -662,13 +662,10 @@ forceAccWHNF :: Val a -> Val a -> Val a
 forceAccWHNF accTy !v =
     case (accTy, v) of
         (VRecord tm, VRecordLit vm) ->
-            -- Sequence every selected field. 'foldMapWithKey' at '()' does
-            -- not: the unit monoid can produce '()' without running a field
-            -- action, so a Natural field could stay a thunk tower.
-            -- Walk the inner 'Data.Map' directly. 'Map.toList' rebuilds an
-            -- insertion-ordered list, and that allocation showed up on
-            -- IterateAlt.
-            let !_ = Map.Strict.foldlWithKey' (\_ k x -> seqField tm k x) () (Map.toMap vm)
+            -- Sequence every selected field. Walk the inner 'Data.Map'
+            -- directly: 'Map.toList' rebuilds an insertion-ordered list, and
+            -- that allocation showed up on IterateAlt.
+            let !_ = forceRecordFields tm vm
             in  v
         (VOptional t, VSome x) ->
             let !x' = forceAccWHNF t x
@@ -676,6 +673,17 @@ forceAccWHNF accTy !v =
         _ ->
             v
 {-# NOINLINE forceAccWHNF #-}
+
+-- | Sequence every selected field of a record accumulator.
+--
+--   The fold is strict in the unit accumulator, so each field action runs
+--   even though the result is @()@. A Natural field cannot stay a thunk
+--   tower. List-typed fields stay lazy.
+forceRecordFields :: Map Text (Val a) -> Map Text (Val a) -> ()
+forceRecordFields tm vm =
+    Map.Strict.foldlWithKey' forceField () (Map.toMap vm)
+  where
+    forceField !_acc key field = seqField tm key field
 
 -- | @()@ if this record field should stay a thunk ('VList'); otherwise
 -- force it with 'forceAccWHNF'. Must not pattern-match a list field: that

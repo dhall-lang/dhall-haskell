@@ -47,6 +47,7 @@ module Dhall.Core (
     , shift
     , isNormalized
     , isNormalizedWith
+    , forceNaturalFoldRecordFields
     , denote
     , renote
     , shallowDenote

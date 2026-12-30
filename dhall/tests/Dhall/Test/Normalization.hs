@@ -6,8 +6,7 @@ import Control.Exception (SomeException, evaluate, try)
 import Data.List       (isInfixOf)
 import Data.Text       (Text)
 import Data.Void       (Void)
-import Dhall.Core      (Expr (..), Var (..), throws)
-import Dhall.Eval      (Val (..), forceAccWHNF)
+import Dhall.Core      (Expr (..), Var (..), forceNaturalFoldRecordFields, throws)
 import System.FilePath ((</>))
 import Test.Tasty      (TestTree)
 
@@ -16,7 +15,6 @@ import qualified Data.Text.IO     as Text.IO
 import qualified Dhall.Context    as Context
 import qualified Dhall.Core       as Core
 import qualified Dhall.Import     as Import
-import qualified Dhall.Map        as Map
 import qualified Dhall.Parser     as Parser
 import qualified Dhall.Test.Util  as Test.Util
 import qualified Dhall.TypeCheck  as TypeCheck
@@ -266,16 +264,22 @@ boolEqNeMatrix =
                 "normal form is recognized as normalized"
                 (Core.isNormalized evalNF)
 
--- | 'forceAccWHNF' must sequence a Natural record field and must leave a
--- List field as a thunk. The fields are built with 'fmap', so they stay
+-- | The Natural/fold record walk must sequence a Natural field and must
+-- leave a List field as a thunk. The helper keeps those payloads
 -- unevaluated until the walk forces them. A timeout on a Dhall fold does
 -- not distinguish those two outcomes.
 naturalFoldForcing :: TestTree
 naturalFoldForcing =
     Tasty.testGroup "Natural/fold accumulator forcing"
         [ Tasty.HUnit.testCase "forces a Natural record field" $ do
-            let value = mixedRecord (error "Natural field stayed lazy") (VListLit Nothing mempty)
-            forced <- try (evaluate (forceAccWHNF mixedType value))
+            forced <-
+                try
+                    ( evaluate
+                        ( forceNaturalFoldRecordFields
+                            (error "Natural field stayed lazy")
+                            ()
+                        )
+                    )
             case forced of
                 Left err ->
                     Tasty.HUnit.assertBool
@@ -284,8 +288,9 @@ naturalFoldForcing =
                 Right _ ->
                     Tasty.HUnit.assertFailure "Natural record field was not forced"
         , Tasty.HUnit.testCase "leaves a List record field lazy" $ do
-            let value = mixedRecord (VNaturalLit 1) (error "List field was forced")
-            _ <- evaluate (forceAccWHNF mixedType value)
+            _ <-
+                evaluate
+                    (forceNaturalFoldRecordFields () (error "List field was forced"))
             return ()
         , Tasty.HUnit.testCase "mixed-record fold still projects the counter" $ do
             parsed <-
@@ -331,13 +336,3 @@ naturalFoldForcing =
                 )
         let resolved = fmap (\_ -> error "unexpected import") parsed
         normalizeIt (Core.denote resolved) Tasty.HUnit.@?= Core.NaturalLit 5
-
-    mixedType =
-        VRecord
-            (Map.fromList [ ("n", VNatural), ("xs", VList VNatural) ])
-
-    mixedRecord n xs =
-        VRecordLit (fmap choose (Map.fromList [ ("n", False), ("xs", True) ]))
-      where
-        choose True = xs
-        choose False = n

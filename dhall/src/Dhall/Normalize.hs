@@ -18,6 +18,7 @@ module Dhall.Normalize (
     , isNormalized
     , isNormalizedWith
     , freeIn
+    , forceNaturalFoldRecordFields
     ) where
 
 import Control.Applicative   (empty)
@@ -152,6 +153,33 @@ alphaNormalize = Eval.alphaNormalize
 normalize :: Eq a => Expr s a -> Expr t a
 normalize = Eval.normalize
 {-# INLINE normalize #-}
+
+{-| Walk a @Natural/fold@ record accumulator @{ n : Natural, xs : List Natural }@.
+
+    The two arguments are the unevaluated field payloads. The walk forces
+    @n@ and leaves @xs@ lazy, matching 'Natural/fold'. Tests pass 'error'
+    thunks to observe that split. This is not part of the stable API.
+-}
+forceNaturalFoldRecordFields :: () -> () -> ()
+forceNaturalFoldRecordFields n xs =
+    Eval.forceAccWHNF mixedType value `seq` ()
+  where
+    mixedType =
+        Eval.VRecord
+            ( Dhall.Map.fromList
+                [ ("n", Eval.VNatural)
+                , ("xs", Eval.VList Eval.VNatural)
+                ]
+            )
+
+    value =
+        Eval.VRecordLit
+            (fmap choose (Dhall.Map.fromList [ ("n", False), ("xs", True) ]))
+
+    choose True =
+        xs `seq` Eval.VListLit Nothing mempty
+    choose False =
+        n `seq` Eval.VNaturalLit 0
 
 {-| Reduce an expression to its normal form, performing beta reduction and applying
     any custom definitions.
