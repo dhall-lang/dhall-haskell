@@ -2789,6 +2789,104 @@ collectImportErrorTests =
                 assertPathMentioned "missing-a.dhall" paths
                 assertPathMentioned "missing-b.dhall" paths
                 assertPathMentioned "missing-c.dhall" paths
+        , Tasty.HUnit.testCase "CollectErrors reports a missing headers environment variable" $
+            withUnsetEnv "DHALL_TEST_PR2910_HEADERS_COLLECT" $
+                Temp.withSystemTempDirectory "dhall-collect-headers-env" $ \dir -> do
+                    expr <-
+                        parseExpr
+                            "https://example.com/a.dhall using env:DHALL_TEST_PR2910_HEADERS_COLLECT\n"
+                    (_resolved, errs) <-
+                        Import.loadCollecting dir Import.IgnoreSemanticCache expr
+                    let text = collectedErrorText errs
+                    Tasty.HUnit.assertEqual "number of failures" 1 (length errs)
+                    assertTextMentioned "Missing environment variable" text
+                    assertTextMentioned "DHALL_TEST_PR2910_HEADERS_COLLECT" text
+                    assertTextAbsent "doesn't match annotation" text
+        , Tasty.HUnit.testCase "load reports a missing import in headers" $
+            Temp.withSystemTempDirectory "dhall-failfast-headers" $ \dir -> do
+                expr <-
+                    parseExpr
+                        "https://example.com/a.dhall using ./missing-headers.dhall\n"
+                result <-
+                    Exception.try @SomeException
+                        (Import.loadRelativeTo dir Import.IgnoreSemanticCache expr)
+                case result of
+                    Right _ ->
+                        Tasty.HUnit.assertFailure "load succeeded"
+                    Left err -> do
+                        let text = show err
+                        assertTextMentioned "Missing file" text
+                        assertTextMentioned "missing-headers.dhall" text
+                        assertTextAbsent "doesn't match annotation" text
+        , Tasty.HUnit.testCase "load reports a missing headers environment variable" $
+            withUnsetEnv "DHALL_TEST_PR2910_HEADERS_FAILFAST" $
+                Temp.withSystemTempDirectory "dhall-failfast-headers-env" $ \dir -> do
+                    expr <-
+                        parseExpr
+                            "https://example.com/a.dhall using env:DHALL_TEST_PR2910_HEADERS_FAILFAST\n"
+                    result <-
+                        Exception.try @SomeException
+                            (Import.loadRelativeTo dir Import.IgnoreSemanticCache expr)
+                    case result of
+                        Right _ ->
+                            Tasty.HUnit.assertFailure "load succeeded"
+                        Left err -> do
+                            let text = show err
+                            assertTextMentioned "Missing environment variable" text
+                            assertTextMentioned "DHALL_TEST_PR2910_HEADERS_FAILFAST" text
+                            assertTextAbsent "doesn't match annotation" text
+        , Tasty.HUnit.testCase "CollectErrors returns every missing import in one headers expression" $
+            Temp.withSystemTempDirectory "dhall-collect-headers-both" $ \dir -> do
+                expr <-
+                    parseExpr
+                        ( "https://example.com/a.dhall using "
+                            <> "(toMap { A = ./missing-a.dhall, B = ./missing-b.dhall })\n"
+                        )
+                (_resolved, errs) <-
+                    Import.loadCollecting dir Import.IgnoreSemanticCache expr
+                let paths =
+                        concatMap
+                            (concatMap missingFilePaths . Import.collectedErrors)
+                            errs
+                Tasty.HUnit.assertEqual "number of failures" 2 (length errs)
+                assertPathMentioned "missing-a.dhall" paths
+                assertPathMentioned "missing-b.dhall" paths
+        , Tasty.HUnit.testCase "a failed headers import still allows a ? fallback" $
+            withUnsetEnv "DHALL_TEST_PR2910_HEADERS_FALLBACK" $
+                Temp.withSystemTempDirectory "dhall-headers-fallback" $ \dir -> do
+                    expr <-
+                        parseExpr
+                            "https://example.com/a.dhall using (env:DHALL_TEST_PR2910_HEADERS_FALLBACK) ? 1\n"
+                    resolved <-
+                        Import.loadRelativeTo dir Import.IgnoreSemanticCache expr
+                    Core.normalize resolved
+                        Tasty.HUnit.@?= (Core.NaturalLit 1 :: Core.Expr Void Void)
+        , Tasty.HUnit.testCase "CollectErrors reports missing headers for as Location" $
+            withUnsetEnv "DHALL_TEST_PR2910_HEADERS_LOCATION" $
+                Temp.withSystemTempDirectory "dhall-headers-location" $ \dir -> do
+                    expr <-
+                        parseExpr
+                            "https://example.com/a.dhall using (env:DHALL_TEST_PR2910_HEADERS_LOCATION) as Location\n"
+                    (_resolved, errs) <-
+                        Import.loadCollecting dir Import.IgnoreSemanticCache expr
+                    let text = collectedErrorText errs
+                    Tasty.HUnit.assertBool "expected a headers failure" (not (null errs))
+                    assertTextMentioned "Missing environment variable" text
+                    assertTextMentioned "DHALL_TEST_PR2910_HEADERS_LOCATION" text
+                    assertTextAbsent "doesn't match annotation" text
+        , Tasty.HUnit.testCase "CollectErrors reports missing headers for as Text" $
+            withUnsetEnv "DHALL_TEST_PR2910_HEADERS_TEXT" $
+                Temp.withSystemTempDirectory "dhall-headers-text" $ \dir -> do
+                    expr <-
+                        parseExpr
+                            "https://example.com/a.dhall using (env:DHALL_TEST_PR2910_HEADERS_TEXT) as Text\n"
+                    (_resolved, errs) <-
+                        Import.loadCollecting dir Import.IgnoreSemanticCache expr
+                    let text = collectedErrorText errs
+                    Tasty.HUnit.assertBool "expected a headers failure" (not (null errs))
+                    assertTextMentioned "Missing environment variable" text
+                    assertTextMentioned "DHALL_TEST_PR2910_HEADERS_TEXT" text
+                    assertTextAbsent "doesn't match annotation" text
         ]
 
 withTwoMissingImports :: (FilePath -> IO a) -> IO a
@@ -2802,7 +2900,26 @@ withTwoMissingImports action =
 parseParent :: FilePath -> IO (Core.Expr Parser.Src Core.Import)
 parseParent dir = do
     text <- Text.IO.readFile (dir </> "parent.dhall")
-    Core.throws (Parser.exprFromText mempty text)
+    parseExpr text
+
+parseExpr :: Text -> IO (Core.Expr Parser.Src Core.Import)
+parseExpr text =
+    Core.throws (Parser.exprFromText "(test)" text)
+
+withUnsetEnv :: String -> IO a -> IO a
+withUnsetEnv name action = do
+    original <- lookupEnv name
+    unsetEnv name
+    action `Exception.finally` restore original
+  where
+    restore Nothing =
+        unsetEnv name
+    restore (Just value) =
+        setEnv name value
+
+collectedErrorText :: [Import.CollectedImportError] -> String
+collectedErrorText errs =
+    concatMap (concatMap show . Import.collectedErrors) errs
 
 missingFilePaths :: SomeException -> [FilePath]
 missingFilePaths exception =
@@ -2829,6 +2946,18 @@ assertPathMentioned fragment paths =
     Tasty.HUnit.assertBool
         (fragment ++ " missing from " ++ show paths)
         (any (List.isInfixOf fragment) paths)
+
+assertTextMentioned :: String -> String -> IO ()
+assertTextMentioned fragment text =
+    Tasty.HUnit.assertBool
+        (fragment ++ " missing from " ++ text)
+        (fragment `List.isInfixOf` text)
+
+assertTextAbsent :: String -> String -> IO ()
+assertTextAbsent fragment text =
+    Tasty.HUnit.assertBool
+        (fragment ++ " unexpectedly in " ++ text)
+        (not (fragment `List.isInfixOf` text))
 
 noRemoteTests :: TestTree
 noRemoteTests =
