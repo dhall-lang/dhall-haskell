@@ -33,7 +33,14 @@ The minified interpreter lands at:
 result/bin/dhall-try.jsexe/all.min.js
 ```
 
-(`all.js` is the unminified GHC output; `all.min.js` is Closure Compiler.)
+(`all.js` is the unminified GHC output; `all.min.js` is Closure Compiler
+with `ADVANCED_OPTIMIZATIONS`, GHC's generated externs, and
+[`jsbits/page.externs.js`](./jsbits/page.externs.js) for the try-page globals
+and the CodeMirror/DOM methods the JS FFI calls.)
+
+GHC's JS backend does not link C `cbits` from dependent libraries. The Nix
+`postInstall` prepends [`jsbits/cbits.js`](./jsbits/cbits.js) before minifying
+(shims for `text` / `hashable` / `half`; bytestring is usually pure on 9.12).
 
 To open a shell with the JS GHC and `dhall-try` dependencies:
 
@@ -42,7 +49,8 @@ $ nix-shell dhall-try/shell.nix
 ```
 
 Do **not** pass `compiler = "ghcjs"` to `nix/shared.nix` on this Nixpkgs pin:
-that attribute throws.  The JS package set is `pkgs.pkgsCross.ghcjs.haskell.packages.ghc96`.
+that attribute throws.  The JS package set is
+`pkgs.pkgsCross.ghcjs.haskell.packages.ghc912`.
 
 ## How the JS sources are selected
 
@@ -50,9 +58,8 @@ that attribute throws.  The JS package set is `pkgs.pkgsCross.ghcjs.haskell.pack
   or `-fjavascript` is set.  The flag exists because `cabal2nix` evaluates the
   Cabal file on the **build** platform, not the JS target.
 - HTTP uses `fetch`; SHA-256 uses Web Crypto (browser) or Node `crypto`.
-- `dhall-try` talks to the Ace editor via `GHC.JS.Prim`.  GHC 9.6's JS `base`
-  has no `GHC.JS.Foreign.Callback` (that landed in 9.8), so `src/Callback.hs`
-  wraps the same RTS helpers (`h$makeCallback` / `h$run`).  There is no
+- `dhall-try` talks to CodeMirror via `GHC.JS.Prim` and
+  `GHC.JS.Foreign.Callback` (in `base` since GHC 9.8).  There is no
   `ghcjs-base` / `ghcjs-xhr` dependency.
 
 ## How to contribute
