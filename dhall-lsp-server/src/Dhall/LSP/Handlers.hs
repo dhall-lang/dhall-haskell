@@ -420,22 +420,29 @@ typeToHover maxOutputSize cseOpts quoteCut mSrc typ = Hover{ _contents, _range }
     _range = fmap (rangeToJSON . rangeFromDhall) mSrc
     displayed =
         Core.prettyWithCSE cseOpts typ
-    rendered =
-        case Bounded.prettyBounded
-                maxOutputSize
-                (Pretty.prettyCharacterSet Pretty.Unicode displayed) of
-            Bounded.Complete text
-                | quoteCut -> markCutoff text
-                | otherwise -> text
-            Bounded.Truncated text -> text
-    -- Quoting can stop on a prefix whose layout is shorter than the cap.
-    -- The ellipsis is what says the type continues.
-    markCutoff text
-        | Text.isSuffixOf "…" text = text
-        | Text.length text >= maxOutputSize =
-            Text.take (max 0 (maxOutputSize - 1)) text <> "…"
-        | otherwise = text <> "…"
+    rendered
+        | quoteCut =
+            "…"
+        | otherwise =
+            case Bounded.prettyBounded
+                    maxOutputSize
+                    (Pretty.prettyCharacterSet Pretty.Unicode displayed) of
+                Bounded.Complete text -> text
+                Bounded.Truncated text -> text
     _contents = InL (mkPlainText rendered)
+
+-- | Completion type details use the same output cap as hover.
+completionDetail
+    :: Int
+    -> Maybe Core.CSEOptions
+    -> Expr Src Void
+    -> Text
+completionDetail maxOutputSize cseOpts typ =
+    case Bounded.prettyBounded
+            maxOutputSize
+            (Pretty.prettyCharacterSet Pretty.Unicode (Core.prettyWithCSE cseOpts typ)) of
+        Bounded.Complete text -> text
+        Bounded.Truncated text -> text
 
 -- | The source text covered by a range.
 sliceInRange :: Text -> Range -> Text
@@ -1739,7 +1746,7 @@ completionHandler settings =
             else return []
     let completions = dotted ++ typed
 
-    cfg <- liftLSP LSP.getConfig
+    cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
     let cseOpts = cseOptionsFromServerConfig cfg
 
     let toCompletionItem (Completion {..}) = CompletionItem {..}
@@ -1748,7 +1755,7 @@ completionHandler settings =
           _labelDetails = Nothing
           _kind = Nothing
           _tags = mempty
-          _detail = fmap (pretty . Core.prettyWithCSE cseOpts) completeType
+          _detail = fmap (completionDetail maxOutputSize cseOpts) completeType
           _documentation = Nothing
           _deprecated = Nothing
           _preselect = Nothing
@@ -1938,7 +1945,11 @@ executeNormalize settings request respond = do
             throwE (Warning, "Evaluation limit exceeded; the edit was refused.")
         Right Nothing ->
             throwE (Warning, "Normal form exceeded maxOutputSize; the edit was refused.")
-        Right (Just _newText) -> do
+        Right (Just renderedText) -> do
+            -- CSE can introduce a top-level @let@, which is not valid in
+            -- every splice context.  Parenthesize when needed and reparse
+            -- the surrounding document before applying the edit.
+            _newText <- adaptNormalizedEdit txt range_ renderedText
             let _range = range_
                 _edit = WorkspaceEdit
                     { _changes = Just (Map.singleton uri_ [TextEdit { _range, _newText }])
@@ -1953,6 +1964,55 @@ executeNormalize settings request respond = do
                         ApplyWorkspaceEditParams { _label, _edit }
                         nullHandler
             return ()
+
+-- | The timeout covers normalization, CSE, and rendering of the selection.
+-- Import loading and locating the scoped path happen first and are not
+-- included.  The watchdog needs the threaded runtime; see "Dhall.Bounded".
+adaptNormalizedEdit
+    :: Text
+    -> LSP.Types.Range
+    -> Text
+    -> HandlerM Text
+adaptNormalizedEdit original range_ renderedText = do
+    originalParsed <- parseDoc original
+    let tryCandidate candidate = do
+            let spliced = replaceRange original range_ candidate
+            parsed <- parseDoc spliced
+            return (candidate, parsed)
+    (plain, plainParsed) <- tryCandidate renderedText
+    case (originalParsed, plainParsed) of
+        (Right _, Right _) ->
+            return plain
+        (Right _, Left _) -> do
+            let wrapped = "(" <> renderedText <> ")"
+            (_, wrappedParsed) <- tryCandidate wrapped
+            case wrappedParsed of
+                Right _ ->
+                    return wrapped
+                Left _ ->
+                    throwE
+                        ( Warning
+                        , "The normalized selection would not parse in context; the edit was refused."
+                        )
+        (Left _, _) ->
+            -- The surrounding file does not parse, so the splice cannot be
+            -- checked as a whole.  Parenthesize a leading @let@ so an
+            -- argument position still has a chance to parse later.
+            if startsWithLet renderedText
+                then return ("(" <> renderedText <> ")")
+                else return renderedText
+
+startsWithLet :: Text -> Bool
+startsWithLet text =
+    "let" `Text.isPrefixOf` Text.stripStart text
+
+replaceRange :: Text -> LSP.Types.Range -> Text -> Text
+replaceRange source range_ replacement =
+    Text.take from source <> replacement <> Text.drop to source
+  where
+    Range start end = rangeFromJSON range_
+    from = positionToOffset source start
+    to = positionToOffset source end
 
 executeShowOriginal
     :: EvaluateSettings

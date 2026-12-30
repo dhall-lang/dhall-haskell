@@ -83,7 +83,9 @@ executable dhall-lsp-server
   hs-source-dirs:
       app
   default-extensions: RecordWildCards OverloadedStrings
-  ghc-options: -rtsopts
+  -- The evaluation-time limit is a watcher thread.  The non-threaded RTS
+  -- does not run that watcher while normalization keeps the capability busy.
+  ghc-options: -rtsopts -threaded
   build-depends:
       base                 >= 4.11 && < 5
     , dhall-lsp-server

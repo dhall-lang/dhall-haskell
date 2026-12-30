@@ -2,21 +2,30 @@
 
     The three limits combine freely; each one that is omitted is not applied.
 
-    @--max-output-size@ does two things.  Quoting spends that many bytes,
-    charging each syntax node for the text it will print (a little syntax,
-    plus the length of names and literals), and stops once the estimate is
-    used up.  Rendering then keeps at most that many bytes of the real
-    layout and ends a truncated form with @…@.  Quoting does not measure
-    indentation, so the render step is what enforces the exact cap.
+    Quote limits, the renderer, and work limits have separate contracts.
+    Quoting may stop after about @--max-output-size@ UTF-8 bytes of estimated
+    syntax.  That cutoff is reported as a 'Bool'; it is not written into the
+    quoted tree as Dhall syntax.  A cut quote is not a result: callers must
+    not print it as if it were the normal form or type.  The renderer owns
+    the real output size.  Allocation and time limits cancel work and yield
+    no partial normal form.
 
-    @--max-allocation@ and @--max-evaluation-time@ are separate.  They abort
-    the work with no partial normal form.
+    '--max-output-size' counts UTF-8 bytes of the unstyled rendered text.
+    Prettyprinter annotations do not consume the budget.  A newline is one
+    byte and each indent space is one byte.  A complete rendering is returned
+    only when it fits.  A truncated rendering ends with @…@ and, including
+    that marker, does not exceed the cap.  If the cap is smaller than @…@
+    (three bytes) and the document does not fit, the truncated text is empty.
+
+    @--max-allocation@ and @--max-evaluation-time@ abort the work with no
+    partial normal form.  Publication of a finished document happens after
+    those limits have been released.
 
     The time limit is a watcher thread.  It can interrupt pure type-checking,
     normalization, and pretty-printing only when the program is linked against
-    the threaded runtime.  The @dhall@ executable is.  On the non-threaded
-    runtime the watcher stays asleep for as long as that work keeps the
-    capability busy, so the limit does not fire.
+    the threaded runtime.  The @dhall@ executable and @dhall-lsp-server@ are.
+    On the non-threaded runtime the watcher stays asleep for as long as that
+    work keeps the capability busy, so the limit does not fire.
 -}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -27,6 +36,7 @@ module Dhall.Bounded
     , normalizeCapped
     , normalizeLimited
     , prettyBounded
+    , utf8Bytes
     , runLimited
     , withAllocationLimit
     ) where
@@ -39,6 +49,7 @@ import Control.Exception
     , SomeException
     , bracket_
     , evaluate
+    , finally
     , fromException
     , mask
     , throwIO
@@ -58,7 +69,9 @@ import GHC.Conc
 import GHC.IO.Exception (AllocationLimitExceeded (..))
 import Prettyprinter (Doc)
 
+import qualified Data.ByteString as ByteString
 import qualified Data.Text as Text
+import qualified Data.Text.Encoding as Encoding
 import qualified Dhall.Core as Core
 import qualified Dhall.Eval as Eval
 import qualified Prettyprinter as Pretty
@@ -75,10 +88,21 @@ data WorkLimit
     | TimeExceeded
     deriving (Eq, Show)
 
+-- | UTF-8 byte length of a text.
+utf8Bytes :: Text -> Int
+utf8Bytes = ByteString.length . Encoding.encodeUtf8
+
+ellipsis :: Text
+ellipsis = "…"
+
+ellipsisBytes :: Int
+ellipsisBytes = 3
+
 -- | Normalize @expression@ on the current thread.
 --
 --   When output bytes are given, quoting stops once its estimate of rendered
 --   text reaches that size; the 'Bool' is 'True' when quoting was cut short.
+--   A cut quote is incomplete and must not be printed as the result.
 --   Without output bytes given, the result is an ordinary normal form and the
 --   'Bool' is 'False'.  This does not apply an allocation or time limit.
 normalizeCapped
@@ -160,47 +184,95 @@ normalizeLimited allocationBytes timeoutMicros outputBytes expression
     exceeds Nothing = False
     exceeds (Just n) = n <= 0
 
--- | Render a document, stopping after @maxBytes@ characters.
+-- | Render a document, stopping after @maxBytes@ UTF-8 bytes.
 --
---   A truncated rendering ends with @…@.
+--   A truncated rendering ends with @…@ when that marker fits in the cap.
+--   Layout is walked only far enough to decide whether the document fits
+--   and to keep a UTF-8 prefix for the truncated form.
 prettyBounded :: Int -> Doc ann -> Bound Text
-prettyBounded maxBytes doc
-    | maxBytes <= 0 = Truncated "…"
-    | otherwise =
-        let stream = layout doc
-            (text, cut) = takeStream maxBytes stream
-        in if cut then Truncated text else Complete text
+prettyBounded maxBytes doc =
+    case collectPrefix maxBytes (layout doc) of
+        (text, False) ->
+            Complete text
+        (text, True) ->
+            Truncated (truncateUtf8 maxBytes text)
 
-takeStream :: Int -> Pretty.SimpleDocStream ann -> (Text, Bool)
-takeStream budget stream = go budget stream []
+-- | Collect a UTF-8 prefix of at most @maxBytes@ bytes.  The 'Bool' is
+-- 'True' when the document continues past that prefix.
+collectPrefix :: Int -> Pretty.SimpleDocStream ann -> (Text, Bool)
+collectPrefix maxBytes stream =
+    go (max 0 maxBytes) stream []
   where
-    go _ Pretty.SFail acc = (Text.concat (reverse acc), True)
-    go _ Pretty.SEmpty acc = (Text.concat (reverse acc), False)
-    go 0 (Pretty.SAnnPush _ rest) acc = go 0 rest acc
-    go 0 (Pretty.SAnnPop rest) acc = go 0 rest acc
-    go 0 _ acc = (Text.concat (reverse ("…" : acc)), True)
+    finish acc = Text.concat (reverse acc)
+
+    go _ Pretty.SFail acc =
+        (finish acc, True)
+    go _ Pretty.SEmpty acc =
+        (finish acc, False)
+    go n (Pretty.SAnnPush _ rest) acc =
+        go n rest acc
+    go n (Pretty.SAnnPop rest) acc =
+        go n rest acc
+    go 0 rest acc =
+        (finish acc, continues rest)
     go n (Pretty.SChar c rest) acc =
-        go (n - 1) rest (Text.singleton c : acc)
-    go n (Pretty.SText len txt rest) acc
-        | len <= n = go (n - len) rest (txt : acc)
-        | otherwise =
-            -- @acc@ is stored in reverse.  The fitting prefix comes first in
-            -- the rendered text; @…@ is the last thing emitted.
-            ( Text.concat (reverse ("…" : Text.take n txt : acc))
-            , True
-            )
+        emit (Text.singleton c) n rest acc
+    go n (Pretty.SText _ txt rest) acc =
+        emit txt n rest acc
     go n (Pretty.SLine indent rest) acc =
-        let newline = "\n" <> Text.replicate indent " "
-            width = 1 + indent
-        in if width >= n
-            then (Text.concat (reverse ("…" : acc)), True)
-            else go (n - width) rest (newline : acc)
-    go n (Pretty.SAnnPush _ rest) acc = go n rest acc
-    go n (Pretty.SAnnPop rest) acc = go n rest acc
+        emit ("\n" <> Text.replicate indent " ") n rest acc
+
+    emit txt n rest acc =
+        let width = utf8Bytes txt
+        in if width <= n
+            then go (n - width) rest (txt : acc)
+            else (finish acc <> takeUtf8Bytes n txt, True)
+
+continues :: Pretty.SimpleDocStream ann -> Bool
+continues Pretty.SEmpty =
+    False
+continues Pretty.SFail =
+    True
+continues (Pretty.SAnnPush _ rest) =
+    continues rest
+continues (Pretty.SAnnPop rest) =
+    continues rest
+continues _ =
+    True
+
+truncateUtf8 :: Int -> Text -> Text
+truncateUtf8 maxBytes text
+    | maxBytes < ellipsisBytes =
+        Text.empty
+    | otherwise =
+        takeUtf8Bytes (maxBytes - ellipsisBytes) text <> ellipsis
+
+takeUtf8Bytes :: Int -> Text -> Text
+takeUtf8Bytes budget text =
+    Text.pack (go budget (Text.unpack text))
+  where
+    go _ [] =
+        []
+    go n (c : cs)
+        | width > n =
+            []
+        | otherwise =
+            c : go (n - width) cs
+      where
+        width = utf8CharBytes c
+
+utf8CharBytes :: Char -> Int
+utf8CharBytes c
+    | c <= '\x7F' = 1
+    | c <= '\x7FF' = 2
+    | c <= '\xFFFF' = 3
+    | otherwise = 4
 
 -- | 'Left' means the allocation limit or the timeout fired.
 --
---   'Nothing' for a limit means that limit is not applied.
+--   'Nothing' for a limit means that limit is not applied.  The worker and
+--   watcher are stopped when this call returns, including when the caller is
+--   cancelled while waiting for the result.
 runLimited :: Maybe Int64 -> Maybe Int -> IO a -> IO (Either WorkLimit a)
 runLimited allocation timeoutMicros action = mask $ \restore -> do
     box <- newEmptyMVar
@@ -229,12 +301,15 @@ runLimited allocation timeoutMicros action = mask $ \restore -> do
             threadDelay micros
             void $ tryPutMVar box (Stop TimeExceeded)
             killThread worker
-    result <- takeMVar box
-    killThread worker
-    mapM_ killThread watcher
-    case result of
-        Got value -> return (Right value)
-        Stop reason -> return (Left reason)
-        Crash err -> throwIO err
+    let cleanup = do
+            killThread worker
+            mapM_ killThread watcher
+    finally
+        (do result <- restore (takeMVar box)
+            case result of
+                Got value -> return (Right value)
+                Stop reason -> return (Left reason)
+                Crash err -> throwIO err)
+        cleanup
 
 data Box a = Got a | Stop WorkLimit | Crash SomeException

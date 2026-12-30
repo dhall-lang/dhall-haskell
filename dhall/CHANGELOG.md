@@ -1,5 +1,27 @@
 1.42.4
 
+* Print-time CSE keeps a reconstructible identity for every interned shape.
+  Lambda keys include the binder name, union keys record which labels carry
+  a payload, and doubles are identified by their bits so `+0.0` and `-0.0`
+  stay distinct. Bindings are emitted in dependency order. The rewritten
+  term is kept only when its Unicode layout is strictly smaller.
+* `--max-output-size` counts UTF-8 bytes. A truncated rendering ends with
+  `…` and, including that marker, fits in the cap. Prettyprinter styling
+  does not consume the budget. A quote cutoff is reported separately and is
+  not printed as Dhall syntax. CLI and REPL file output write only a
+  complete serialization; a refusal leaves an existing destination
+  unchanged.
+* REPL allocation and time limits wrap each evaluation command once,
+  including `:type`, `:let`, `:hash`, and `:save`. `--max-allocation` alone
+  covers normalization and rendering, and combining it with
+  `--max-output-size` no longer disables the allocation counter.
+* `dhall`, `dhall type`, `dhall normalize`, `dhall resolve`, `dhall decode`,
+  and `dhall repl` honor the resource flags that apply to the text they
+  print. Publication happens after the work limits have finished.
+* The language server parenthesizes a Normalize Selection replacement when
+  CSE introduces a `let` that would otherwise fail to parse in context, and
+  it is linked with the threaded runtime so the selection timeout can
+  interrupt pure work.
 * `Natural/fold` forces selected record fields at each step. The previous
   unit-monoid walk could skip those fields, so a mixed accumulator such as
   `{ n : Natural, xs : List Natural }` could leave a chain of deferred

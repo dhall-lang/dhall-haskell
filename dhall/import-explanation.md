@@ -451,7 +451,9 @@ reports that error.
 
 `normalizeLoadedCapped` is the same, but it can stop once the simplified text
 would exceed a size limit. The `dhall` command uses that for
-`--max-output-size`.
+`--max-output-size`. A quote cutoff is a work limit, not a result: the
+incomplete tree is not printed as Dhall. The renderer then enforces the
+exact UTF-8 byte cap.
 
 `--cse` (and the same flags on `dhall repl`) rewrites text as it is printed.
 The command first builds the term it will show. `dhall`, `dhall normalize`,
@@ -461,21 +463,33 @@ decoded expression. CSE then hoists duplicated subexpressions in that term
 into `let` bindings, one scope at a time. It does not β-normalize again.
 Normalization substitutes every `let`, so a second normalization would
 inline those bindings and restore the copies. Evaluation itself is
-unchanged: the pass runs only in the pretty-printer.
+unchanged: the pass runs only in the pretty-printer. The printed result
+stays a well-typed equivalent of the original term.
 
+`--max-output-size` counts UTF-8 bytes of the unstyled layout. A truncated
+rendering ends with `…`, and that marker is included in the cap.
 `--max-output-size` with `--cse` quotes the full type or normal form. CSE
 rewrites the printed document, so the byte budget still applies after CSE,
 matching the normalize path.
+
+`--max-allocation` and `--max-evaluation-time` cancel work and yield no
+partial normal form. They apply to `dhall`, `dhall type`, `dhall normalize`,
+and `dhall repl`. `--max-output-size` also applies to `dhall resolve` and
+`dhall decode`. Import resolution is not part of the time limit. Other
+utility commands ignore these flags.
 
 A duplicate is hoisted only when it is large enough and the `let` makes the
 printed term smaller. `--cse-min-size` sets that minimum (default 3), counting
 each expression node and each union alternative. A text or bytes literal is
 measured by its printed length instead, so a long literal is hoisted when the
-`let` is shorter than the copies. An extracted type is bound as `_T1`, `_T2`,
+`let` is shorter than the copies. The candidate gate is a heuristic over
+estimated sizes; the rewritten term is kept only when its Unicode layout is
+strictly smaller than the original. An extracted type is bound as `_T1`, `_T2`,
 and so on: unions, record types, function types, record-type combination, and
 `List`/`Optional` applied to a type. Other extracted terms are `_1`, `_2`, ….
 Each `let`, λ, Π, and `?` arm is its own scope, so a binding is not used
-outside the scope it was found in.
+outside the scope it was found in. Generated bindings are emitted after the
+bindings they mention.
 
 `dhall format`, `dhall lint`, and `--check` on those commands compare source
 text and do not run CSE. The evaluation benchmarks call `normalize` and

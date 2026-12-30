@@ -94,10 +94,12 @@ import Dhall.Syntax
     , WithComponent (..)
     )
 
+import qualified Data.ByteString as ByteString
 import qualified Data.Char
 import qualified Data.Sequence as Sequence
 import qualified Data.Set
 import qualified Data.Text     as Text
+import qualified Data.Text.Encoding as Encoding
 import qualified Data.Time     as Time
 import qualified Dhall.Map     as Map
 import qualified Dhall.Set
@@ -1698,23 +1700,23 @@ quote !env !t0 =
     quoteRecordField = Syntax.makeRecordField . quote env
     {-# INLINE quoteRecordField #-}
 
--- | Quote a value, stopping after about @budget@ bytes of rendered text.
+-- | Quote a value, stopping after about @budget@ UTF-8 bytes of rendered text.
 --
 --   This is a different function from 'quote'.  @--max-output-size@ passes its
 --   byte count here.  The count is not a syntax-node count: each node spends
---   a few bytes of syntax plus the length of any name or literal it prints.
---   A long text literal therefore spends many bytes in one node, and quoting
---   stops once the estimate reaches @budget@.  'Dhall.Bounded.prettyBounded'
---   still cuts the real rendering at that same count, because layout
---   (indentation and line breaks) is not known yet.
+--   a few bytes of syntax plus the UTF-8 length of any name or literal it
+--   prints.  A long text literal therefore spends many bytes in one node, and
+--   quoting stops once the estimate reaches @budget@.
+--   'Dhall.Bounded.prettyBounded' still cuts the real rendering at that same
+--   count, because layout (indentation and line breaks) is not known yet.
 --
---   Returns the expression and whether it was cut short.  A cut-off expression
---   ends in @\"…\"@ and does not force the parts that were not quoted: lambda
---   bodies, the tail of a list, later record fields, and the payload of
---   @Some@.  Strict fields are already evaluated; this only limits how much
---   of them is turned into syntax.
---
---   A budget that cannot pay for one node yields the truncation marker.
+--   Returns the expression and whether it was cut short.  The 'Bool' is the
+--   cutoff status.  A cut-off tree is incomplete: omitted parts are filled
+--   with a dummy node that is not Dhall output, and callers must not print
+--   the tree as a result.  Quoting does not force the parts that were not
+--   quoted: lambda bodies, the tail of a list, later record fields, and the
+--   payload of @Some@.  Strict fields are already evaluated; this only limits
+--   how much of them is turned into syntax.
 quoteBounded
     :: forall a. Eq a => Int -> Names -> Val a -> (Expr Void a, Bool)
 quoteBounded budget env0 val0 =
@@ -1725,8 +1727,13 @@ quoteBounded budget env0 val0 =
     syntacticBytes :: Int
     syntacticBytes = 4
 
-    marker :: Expr Void a
-    marker = TextLit (Chunks [] "…")
+    utf8Len :: Text -> Int
+    utf8Len = ByteString.length . Encoding.encodeUtf8
+
+    -- Dummy filler for an omitted child.  Not valid output; the 'Bool'
+    -- reports the cutoff.
+    cutDummy :: Expr Void a
+    cutDummy = BoolLit False
 
     -- | Pay @cost@ bytes.  'False' means this node does not fit and must not
     --   be forced.
@@ -1743,7 +1750,7 @@ quoteBounded budget env0 val0 =
     go env val = do
         paid <- charge syntacticBytes
         if not paid
-            then return (marker, True)
+            then return (cutDummy, True)
             else step env val
 
     child :: Names -> Val a -> State.State Int (Expr Void a, Bool)
@@ -1758,7 +1765,7 @@ quoteBounded budget env0 val0 =
     both env t u k = do
         (t', cutT) <- child env t
         if cutT
-            then return (k t' marker, True)
+            then return (k t' cutDummy, True)
             else do
                 (u', cutU) <- child env u
                 return (k t' u', cutU)
@@ -1790,7 +1797,7 @@ quoteBounded budget env0 val0 =
         x :< xs -> do
             left <- State.get
             if left <= 0
-                then return (Sequence.singleton marker, True)
+                then return (Sequence.singleton cutDummy, True)
                 else do
                     (x', cut) <- child env x
                     if cut
@@ -1806,18 +1813,18 @@ quoteBounded budget env0 val0 =
     step env val = case val of
         VConst k -> return (Const k, False)
         VVar x i -> do
-            paid <- charge (Text.length x)
+            paid <- charge (utf8Len x)
             if paid
                 then return (Var (V x (countNames x env - i - 1)), False)
-                else return (marker, True)
-        VPrimVar -> return (marker, True)
+                else return (cutDummy, True)
+        VPrimVar -> return (cutDummy, True)
         VApp t u -> do
             (t', cut) <- child env t
             if cut then return (t', True) else qAppE env t' u
         VLam a closure@(Closure x _ _) -> do
             (a', cut) <- child env a
             if cut
-                then return (Lam mempty (Syntax.makeFunctionBinding x a') marker, True)
+                then return (Lam mempty (Syntax.makeFunctionBinding x a') cutDummy, True)
                 else do
                     let v = snd (freshName env x)
                     (b', cut') <- child (Bind env x) (instantiate closure v)
@@ -1826,7 +1833,7 @@ quoteBounded budget env0 val0 =
             Typed x a -> do
                 (a', cut) <- child env a
                 if cut
-                    then return (Lam mempty (Syntax.makeFunctionBinding x a') marker, True)
+                    then return (Lam mempty (Syntax.makeFunctionBinding x a') cutDummy, True)
                     else do
                         let v = snd (freshName env x)
                         (b', cut') <- child (Bind env x) (t v)
@@ -1841,7 +1848,7 @@ quoteBounded budget env0 val0 =
         VPi a closure@(Closure x _ _) -> do
             (a', cut) <- child env a
             if cut
-                then return (Pi mempty x a' marker, True)
+                then return (Pi mempty x a' cutDummy, True)
                 else do
                     let v = snd (freshName env x)
                     (b', cut') <- child (Bind env x) (instantiate closure v)
@@ -1849,7 +1856,7 @@ quoteBounded budget env0 val0 =
         VHPi x a b -> do
             (a', cut) <- child env a
             if cut
-                then return (Pi mempty x a' marker, True)
+                then return (Pi mempty x a' cutDummy, True)
                 else do
                     let v = snd (freshName env x)
                     (b', cut') <- child (Bind env x) (b v)
@@ -1872,7 +1879,7 @@ quoteBounded budget env0 val0 =
             paid <- charge (decimalDigits (fromIntegral n :: Integer))
             if paid
                 then return (NaturalLit n, False)
-                else return (marker, True)
+                else return (cutDummy, True)
         VNaturalFold a t u v -> apps env NaturalFold [a, t, u, v]
         VNaturalBuild t -> apps env NaturalBuild [t]
         VNaturalIsZero t -> apps env NaturalIsZero [t]
@@ -1888,7 +1895,7 @@ quoteBounded budget env0 val0 =
             paid <- charge (decimalDigits n)
             if paid
                 then return (IntegerLit n, False)
-                else return (marker, True)
+                else return (cutDummy, True)
         VIntegerClamp t -> apps env IntegerClamp [t]
         VIntegerNegate t -> apps env IntegerNegate [t]
         VIntegerShow t -> apps env IntegerShow [t]
@@ -1899,10 +1906,10 @@ quoteBounded budget env0 val0 =
         VText -> return (Text, False)
         VTextLit (VChunks xys z) -> do
             let payload =
-                    2 + Text.length z + sum [ Text.length txt | (txt, _) <- xys ]
+                    2 + utf8Len z + sum [ utf8Len txt | (txt, _) <- xys ]
             paid <- charge payload
             if not paid
-                then return (marker, True)
+                then return (cutDummy, True)
                 else do
                     (pieces, cut) <- quoteChunks env xys
                     return (TextLit (Chunks pieces z), cut)
@@ -2014,7 +2021,7 @@ quoteBounded budget env0 val0 =
                 return ((txt, e) : rest', cut')
 
     -- A record field prints at least the label and a separator.
-    fieldCost k = Text.length k + 4
+    fieldCost k = utf8Len k + 4
 
     quoteMap env m = goPairs [] (Map.toList m)
       where

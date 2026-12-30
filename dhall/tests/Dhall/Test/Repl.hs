@@ -236,6 +236,38 @@ tests =
             "let x = 1 in [ { a = x, b = x, c = x, d = x, e = x }, { a = x, b = x, c = x, d = x, e = x } ]\nList/length { a : Natural, b : Natural, c : Natural, d : Natural, e : Natural } it\n:quit\n" $ \session -> do
                 assertHas session "CSE let" "let _1"
                 assertHas session "length of the stored list" "\n2\n"
+        , sessionCaseWithLimits "allocation alone covers :type" Unicode
+            limits { Dhall.Repl.replMaxAllocation = Just 0 }
+            ":type 1\n:quit\n" $ \session ->
+                assertHas session "allocation error" "Error: evaluation exceeded --max-allocation"
+        , sessionCaseWithLimits "allocation and output caps together still stop :type" Unicode
+            limits
+                { Dhall.Repl.replMaxAllocation = Just 0
+                , Dhall.Repl.replMaxOutputSize = Just 100
+                }
+            ":type 1\n:quit\n" $ \session -> do
+                assertHas session "allocation error" "Error: evaluation exceeded --max-allocation"
+                assertBool
+                    ("capped :type ignored the allocation limit:\n" <> sessionOutput session)
+                    (not ("Natural" `isInfixOf` sessionOutput session))
+        , sessionCaseWithLimits "allocation alone covers ordinary input" Unicode
+            limits { Dhall.Repl.replMaxAllocation = Just 0 }
+            "1\n:quit\n" $ \session ->
+                assertHas session "allocation error" "Error: evaluation exceeded --max-allocation"
+        , sessionCaseWithLimits "time alone covers :type" Unicode
+            limits { Dhall.Repl.replMaxEvaluationTime = Just 0 }
+            "Natural/fold 100000 Natural (\\(x : Natural) -> x + 1) 0\n:type 1\n:quit\n" $ \session ->
+                assertHas session "time error" "Error: evaluation exceeded --max-evaluation-time"
+        , sessionCaseWithLimits ":save writes complete output and ignores the display cap" Unicode
+            limits { Dhall.Repl.replMaxOutputSize = Just 8 }
+            ":save out.dhall = { a = 1 }\n:quit\n" $ \session -> do
+                saved <- fileText session "out.dhall"
+                assertBool ("saved file should contain the complete record\n" <> saved)
+                    ("a = 1" `isInfixOf` saved || "a=" `isInfixOf` saved)
+                assertBool ("saved file should not contain a truncation marker\n" <> saved)
+                    (not ("…" `isInfixOf` saved))
+                assertBool ("saved file should not contain the size diagnostic\n" <> saved)
+                    (not ("max-output-size" `isInfixOf` saved))
         ]
   where
     limits = Dhall.Repl.noReplLimits
@@ -272,6 +304,8 @@ runAsReplWorker = do
             requestedCharset <- lookupEnv "DHALL_REPL_TEST_CHARSET"
             explainName <- lookupEnv "DHALL_REPL_TEST_EXPLAIN"
             maxOutput <- lookupEnv "DHALL_REPL_TEST_MAX_OUTPUT_SIZE"
+            maxAllocation <- lookupEnv "DHALL_REPL_TEST_MAX_ALLOCATION"
+            maxTime <- lookupEnv "DHALL_REPL_TEST_MAX_EVALUATION_TIME"
             cseFlag <- lookupEnv "DHALL_REPL_TEST_CSE"
             charset <- case requestedCharset of
                 Just "Unicode" -> pure Unicode
@@ -284,6 +318,8 @@ runAsReplWorker = do
             let limits =
                     Dhall.Repl.noReplLimits
                         { Dhall.Repl.replMaxOutputSize = maxOutput >>= readMaybe
+                        , Dhall.Repl.replMaxAllocation = maxAllocation >>= readMaybe
+                        , Dhall.Repl.replMaxEvaluationTime = maxTime >>= readMaybe
                         , Dhall.Repl.replCSE =
                             case cseFlag of
                                 Just "1" -> Just Dhall.Core.defaultCSEOptions
@@ -345,12 +381,24 @@ runRepl characterSet explain limits input =
                 case Dhall.Repl.replCSE limits of
                     Nothing -> []
                     Just _ -> [("DHALL_REPL_TEST_CSE", "1")]
+            allocationEnv =
+                case Dhall.Repl.replMaxAllocation limits of
+                    Nothing -> []
+                    Just nbytes ->
+                        [("DHALL_REPL_TEST_MAX_ALLOCATION", show nbytes)]
+            timeEnv =
+                case Dhall.Repl.replMaxEvaluationTime limits of
+                    Nothing -> []
+                    Just seconds ->
+                        [("DHALL_REPL_TEST_MAX_EVALUATION_TIME", show seconds)]
             processEnv =
                 [ ("DHALL_REPL_TEST", "1")
                 , ("DHALL_REPL_TEST_CHARSET", charsetName characterSet)
                 , ("DHALL_REPL_TEST_EXPLAIN", if explain then "1" else "0")
                 ]
                 ++ maxOutputEnv
+                ++ allocationEnv
+                ++ timeEnv
                 ++ cseEnv
                 ++ filter (not . isReplTestVar . fst) env0
         pipes <-
@@ -424,6 +472,8 @@ isReplTestVar name =
                , "DHALL_REPL_TEST_CHARSET"
                , "DHALL_REPL_TEST_EXPLAIN"
                , "DHALL_REPL_TEST_MAX_OUTPUT_SIZE"
+               , "DHALL_REPL_TEST_MAX_ALLOCATION"
+               , "DHALL_REPL_TEST_MAX_EVALUATION_TIME"
                , "DHALL_REPL_TEST_CSE"
                ]
 

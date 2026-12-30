@@ -8,8 +8,10 @@
 
 import Control.Applicative ((<|>))
 import Control.Applicative.Combinators (skipManyTill)
+import Control.Exception           (SomeException, try)
 import Control.Lens                ((^.), set)
 import Control.Monad.IO.Class      (liftIO)
+import Data.Void                   (Void)
 import Data.IORef                  (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int                    (Int32)
 import Data.Maybe                  (fromJust, isJust)
@@ -90,6 +92,7 @@ import Dhall.Parser
     , Src
     )
 import qualified Dhall
+import Dhall.Core (Expr)
 import qualified Dhall.Core
 import qualified Dhall.Import            as Import
 import qualified Dhall.LSP.Backend.Dhall as Backend
@@ -1130,6 +1133,31 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
             }
       normalized <- applyCommand docId normalize
       liftIO $ normalized `shouldBe` "{ c = 2 }\n"
+  it "parenthesizes a CSE let spliced into an argument" $
+    runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
+      docId <- openDoc "Argument.dhall" "dhall"
+      original <- documentContents docId
+      let TextDocumentIdentifier uri_ = docId
+          start = T.length "List/length Text "
+          end = T.length (T.dropWhileEnd (== '\n') original)
+          normalize = Command
+            { _title = "Normalize selection"
+            , _command = "dhall.server.normalize"
+            , _arguments =
+                Just
+                    [ Aeson.toJSON uri_
+                    , Aeson.toJSON (Range (Position 0 (fromIntegral start)) (Position 0 (fromIntegral end)))
+                    ]
+            }
+      normalized <- applyCommand docId normalize
+      liftIO $ do
+        parsed <- try (Dhall.inputExpr normalized) :: IO (Either SomeException (Expr Src Void))
+        case parsed of
+          Left err ->
+            expectationFailure
+              ("normalized argument did not parse:\n" <> T.unpack normalized <> "\n" <> show err)
+          Right _ ->
+            T.isInfixOf "List/length Text" normalized `shouldBe` True
   it "normalizes a second file after the first file's import is invalidated" $
     runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
       firstId <- openDoc "FirstImport.dhall" "dhall"

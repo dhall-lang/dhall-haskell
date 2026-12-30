@@ -119,6 +119,12 @@ behaviorTests =
         , Tasty.HUnit.testCase "a short text literal stays inline" shortText
         , Tasty.HUnit.testCase "a generated _ binding does not capture an outer binder" termCapture
         , Tasty.HUnit.testCase "an import fallback is not hoisted" importFallback
+        , Tasty.HUnit.testCase "lambda binder names stay reconstructible" lambdaBinderIdentity
+        , Tasty.HUnit.testCase "union payload labels stay reconstructible" unionPayloadIdentity
+        , Tasty.HUnit.testCase "signed zeros stay distinct" signedZeroIdentity
+        , Tasty.HUnit.testCase "nested bindings stay in dependency order" nestedBindingOrder
+        , Tasty.HUnit.testCase "CSE does not grow the printed term" cseDoesNotGrow
+        , Tasty.HUnit.testCase "CSE output reparses and keeps its meaning" reparseMeaning
         ]
 
 unionName :: IO ()
@@ -373,3 +379,100 @@ assertClosedType expr =
             return ()
         Left err ->
             Tasty.HUnit.assertFailure (show err)
+
+lambdaBinderIdentity :: IO ()
+lambdaBinderIdentity = do
+    let source =
+            "λ(x : Bool) → { a = λ(x : Natural) → x, b = λ(y : Natural) → x }"
+    (before, after) <- csePair source
+    Tasty.HUnit.assertBool "CSE changed the expression's meaning"
+        (Core.judgmentallyEqual (Core.denote before) (Core.denote after))
+    Tasty.HUnit.assertBool "the inner y binder was rewritten"
+        (Text.isInfixOf "λ(y : Natural)" (format after) || Text.isInfixOf "\\(y : Natural)" (format after))
+    assertSameType before after
+    assertReparses after
+
+unionPayloadIdentity :: IO ()
+unionPayloadIdentity = do
+    let source =
+            "{ left = < A : Natural | B >, right = < A | B : Natural > }"
+    (before, after) <- csePair source
+    Tasty.HUnit.assertBool "CSE changed the expression's meaning"
+        (Core.judgmentallyEqual (Core.denote before) (Core.denote after))
+    let rendered = format after
+    Tasty.HUnit.assertBool "the first union lost its payload label"
+        (Text.isInfixOf "A : Natural" rendered)
+    Tasty.HUnit.assertBool "the second union lost its payload label"
+        (Text.isInfixOf "B : Natural" rendered)
+    Tasty.HUnit.assertBool "the two unions became identical"
+        (not (Text.isInfixOf "left = < A | B : Natural >" rendered))
+    assertSameType before after
+    assertReparses after
+
+signedZeroIdentity :: IO ()
+signedZeroIdentity = do
+    let source = "[ +0.0, -0.0 ]"
+    (before, after) <- csePair source
+    Tasty.HUnit.assertBool "CSE changed the expression's meaning"
+        (Core.judgmentallyEqual (Core.denote before) (Core.denote after))
+    let rendered = format after
+    Tasty.HUnit.assertBool ("negative zero disappeared:\n" <> Text.unpack rendered)
+        (Text.isInfixOf "-0.0" rendered)
+    Tasty.HUnit.assertBool ("signed zeros were collapsed:\n" <> Text.unpack rendered)
+        (not (Text.isInfixOf "[ +0.0, +0.0 ]" rendered || Text.isInfixOf "[ 0.0, 0.0 ]" rendered))
+    assertSameType before after
+    assertReparses after
+
+nestedBindingOrder :: IO ()
+nestedBindingOrder = do
+    -- Two repeated nested records, their text field also used alone, and two
+    -- copies of a second slightly longer text.  A non-transitive size order
+    -- can emit a generated name before the binding it depends on.
+    let chunk = "abcdefghijklmn"
+        longer = "abcdefghijklmnop"
+        nested = "{ chunk = \"" <> chunk <> "\", flag = True }"
+        source =
+            "{ a = "
+                <> nested
+                <> ", b = "
+                <> nested
+                <> ", c = \""
+                <> chunk
+                <> "\", d = \""
+                <> longer
+                <> "\", e = \""
+                <> longer
+                <> "\" }"
+    (before, after) <- csePair source
+    Tasty.HUnit.assertBool "CSE changed the expression's meaning"
+        (Core.judgmentallyEqual (Core.denote before) (Core.denote after))
+    assertSameType before after
+    assertReparses after
+    case TypeCheck.typeOf (close after) of
+        Right _ ->
+            return ()
+        Left err ->
+            Tasty.HUnit.assertFailure
+                ("CSE produced an unbound generated name:\n" <> show err <> "\n" <> Text.unpack (format after))
+
+cseDoesNotGrow :: IO ()
+cseDoesNotGrow = do
+    let source = "[ \"abcdefghijklmn\", \"abcdefghijklmn\" ]"
+    (before, after) <- csePair source
+    Tasty.HUnit.assertBool "CSE grew the printed term"
+        (Text.length (format after) <= Text.length (format before))
+
+reparseMeaning :: IO ()
+reparseMeaning = do
+    let source =
+            "λ(x : Bool) → { a = λ(x : Natural) → x, b = λ(y : Natural) → x, z = [ +0.0, -0.0 ] }"
+    (_, after) <- csePair source
+    assertReparses after
+
+assertReparses :: Core.Expr s Core.Import -> IO ()
+assertReparses expr = do
+    let rendered = format expr
+    (_, parsed) <- Core.throws (Parser.exprAndHeaderFromText mempty rendered)
+    Tasty.HUnit.assertBool "reparsed CSE output changed meaning"
+        (Core.judgmentallyEqual (Core.denote expr) (Core.denote parsed))
+    assertSameType expr parsed
