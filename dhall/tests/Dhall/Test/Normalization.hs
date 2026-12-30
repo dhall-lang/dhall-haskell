@@ -6,15 +6,20 @@ import Control.Exception (SomeException, evaluate, try)
 import Data.List       (isInfixOf)
 import Data.Text       (Text)
 import Data.Void       (Void)
-import Dhall.Core      (Expr (..), Var (..), forceNaturalFoldRecordFields, throws)
+import Dhall.Core      (Expr (..), Var (..), throws)
+import System.CPUTime  (getCPUTime)
 import System.FilePath ((</>))
+import System.Timeout  (timeout)
 import Test.Tasty      (TestTree)
 
+import qualified Data.Sequence    as Sequence
 import qualified Data.Text        as Text
 import qualified Data.Text.IO     as Text.IO
 import qualified Dhall.Context    as Context
 import qualified Dhall.Core       as Core
+import qualified Dhall.Eval       as Eval
 import qualified Dhall.Import     as Import
+import qualified Dhall.Map        as Map
 import qualified Dhall.Parser     as Parser
 import qualified Dhall.Test.Util  as Test.Util
 import qualified Dhall.TypeCheck  as TypeCheck
@@ -265,9 +270,9 @@ boolEqNeMatrix =
                 (Core.isNormalized evalNF)
 
 -- | The Natural/fold record walk must sequence a Natural field and must
--- leave a List field as a thunk. The helper keeps those payloads
--- unevaluated until the walk forces them. A timeout on a Dhall fold does
--- not distinguish those two outcomes.
+-- leave a List field as a thunk. The payloads stay unevaluated until the
+-- walk forces them. Growth checks at two sizes cover the default evaluator
+-- and 'normalizeWithM'.
 naturalFoldForcing :: TestTree
 naturalFoldForcing =
     Tasty.testGroup "Natural/fold accumulator forcing"
@@ -275,7 +280,7 @@ naturalFoldForcing =
             forced <-
                 try
                     ( evaluate
-                        ( forceNaturalFoldRecordFields
+                        ( forceMixedRecordFields
                             (error "Natural field stayed lazy")
                             ()
                         )
@@ -290,44 +295,127 @@ naturalFoldForcing =
         , Tasty.HUnit.testCase "leaves a List record field lazy" $ do
             _ <-
                 evaluate
-                    (forceNaturalFoldRecordFields () (error "List field was forced"))
+                    (forceMixedRecordFields () (error "List field was forced"))
             return ()
-        , Tasty.HUnit.testCase "mixed-record fold still projects the counter" $ do
-            parsed <-
-                throws
-                    ( Parser.exprFromText
-                        "mixed-record-fold"
-                        ( Text.unlines
-                            [ "let Acc = { n : Natural, xs : List Natural }"
-                            , "let step = λ(acc : Acc) → { n = acc.n + 1, xs = acc.xs }"
-                            , "let start = { n = 0, xs = [] : List Natural }"
-                            , "in  (Natural/fold 5 Acc step start).n"
-                            ]
-                        )
-                    )
-            let resolved = fmap (\_ -> error "unexpected import") parsed
-            (Core.normalize (Core.denote resolved) :: Core.Expr Void Void)
-                Tasty.HUnit.@?= Core.NaturalLit 5
+        , Tasty.HUnit.testCase "mixed-record fold still projects the counter" $
+            assertMixedRecord 5 Core.normalize
         , Tasty.HUnit.testCase "list append fold length under default evaluation" $
-            assertFoldLength Core.normalize
+            assertFoldLength 5 Core.normalize
         , Tasty.HUnit.testCase "list append fold length under normalizeWith" $
-            assertFoldLength
-                (\expression -> Core.normalizeWith (Just custom) expression)
+            assertFoldLength 5 customNormalize
+        , Tasty.HUnit.testCase "mixed-record fold growth under default evaluation" $
+            assertGrowth
+                "mixed-record default"
+                2000
+                8000
+                (assertMixedRecordTimed (Core.normalize :: Core.Expr Void Void -> Core.Expr Void Void))
+        , Tasty.HUnit.testCase "mixed-record fold growth under normalizeWith" $
+            assertGrowth
+                "mixed-record normalizeWith"
+                400
+                1600
+                (assertMixedRecordTimed customNormalize)
+        , Tasty.HUnit.testCase "list append fold growth under default evaluation" $
+            assertGrowth
+                "list-append default"
+                80
+                320
+                (assertFoldLengthTimed (Core.normalize :: Core.Expr Void Void -> Core.Expr Void Void))
+        , Tasty.HUnit.testCase "list append fold growth under normalizeWith" $
+            assertGrowth
+                "list-append normalizeWith"
+                40
+                160
+                (assertFoldLengthTimed customNormalize)
         ]
   where
     custom = Core.ReifiedNormalizer (\_ -> pure Nothing)
 
-    assertFoldLength
-        :: (Core.Expr Void Void -> Core.Expr Void Void)
+    customNormalize
+        :: Core.Expr Void Void
+        -> Core.Expr Void Void
+    customNormalize expression =
+        Core.normalizeWith (Just custom) expression
+
+    mixedType =
+        Eval.VRecord
+            ( Map.fromList
+                [ ("n", Eval.VNatural)
+                , ("xs", Eval.VList Eval.VNatural)
+                ]
+            )
+
+    -- | Walk @{ n : Natural, xs : List Natural }@ with unevaluated payloads.
+    forceMixedRecordFields n xs =
+        Eval.forceAccWHNF mixedType value `seq` ()
+      where
+        value =
+            Eval.VRecordLit
+                (fmap choose (Map.fromList [ ("n", False), ("xs", True) ]))
+
+        choose True =
+            xs `seq` Eval.VListLit Nothing Sequence.empty
+        choose False =
+            n `seq` Eval.VNaturalLit 0
+
+    assertMixedRecord
+        :: Integer
+        -> (Core.Expr Void Void -> Core.Expr Void Void)
         -> IO ()
-    assertFoldLength normalizeIt = do
+    assertMixedRecord n normalizeIt = do
+        expression <- mixedRecordExpr n
+        normalizeIt expression Tasty.HUnit.@?= Core.NaturalLit (fromInteger n)
+
+    assertFoldLength
+        :: Integer
+        -> (Core.Expr Void Void -> Core.Expr Void Void)
+        -> IO ()
+    assertFoldLength n normalizeIt = do
+        expression <- listAppendExpr n
+        normalizeIt expression Tasty.HUnit.@?= Core.NaturalLit (fromInteger n)
+
+    assertMixedRecordTimed
+        :: (Core.Expr Void Void -> Core.Expr Void Void)
+        -> Integer
+        -> IO ()
+    assertMixedRecordTimed normalizeIt n = do
+        expression <- mixedRecordExpr n
+        result <- evaluate (normalizeIt expression)
+        result Tasty.HUnit.@?= Core.NaturalLit (fromInteger n)
+
+    assertFoldLengthTimed
+        :: (Core.Expr Void Void -> Core.Expr Void Void)
+        -> Integer
+        -> IO ()
+    assertFoldLengthTimed normalizeIt n = do
+        expression <- listAppendExpr n
+        result <- evaluate (normalizeIt expression)
+        result Tasty.HUnit.@?= Core.NaturalLit (fromInteger n)
+
+    mixedRecordExpr n = do
+        parsed <-
+            throws
+                ( Parser.exprFromText
+                    "mixed-record-fold"
+                    ( Text.unlines
+                        [ "let Acc = { n : Natural, xs : List Natural }"
+                        , "let step = λ(acc : Acc) → { n = acc.n + 1, xs = acc.xs }"
+                        , "let start = { n = 0, xs = [] : List Natural }"
+                        , "in  (Natural/fold " <> Text.pack (show n) <> " Acc step start).n"
+                        ]
+                    )
+                )
+        let resolved = fmap (\_ -> error "unexpected import") parsed
+        return (Core.denote resolved :: Core.Expr Void Void)
+
+    listAppendExpr n = do
         parsed <-
             throws
                 ( Parser.exprFromText
                     "list-append-fold"
                     ( Text.unlines
                         [ "List/length Natural"
-                        , "  ( Natural/fold 5 (List Natural)"
+                        , "  ( Natural/fold " <> Text.pack (show n) <> " (List Natural)"
                         , "      (λ(xs : List Natural) → xs # [ 0 ])"
                         , "      ([] : List Natural)"
                         , "  )"
@@ -335,4 +423,54 @@ naturalFoldForcing =
                     )
                 )
         let resolved = fmap (\_ -> error "unexpected import") parsed
-        normalizeIt (Core.denote resolved) Tasty.HUnit.@?= Core.NaturalLit 5
+        return (Core.denote resolved :: Core.Expr Void Void)
+
+-- | Doubling is not enough to separate linear from quadratic work, so the
+--   large size is four times the small size. Linear time grows by about 4;
+--   quadratic time grows by about 16. A 10× cap leaves room for noise.
+assertGrowth
+    :: String
+    -> Integer
+    -> Integer
+    -> (Integer -> IO ())
+    -> IO ()
+assertGrowth label small large runAt = do
+    timeoutOrFail $ do
+        runAt small
+        smallTime <- bestOf 3 (timeAction (runAt small))
+        largeTime <- bestOf 3 (timeAction (runAt large))
+        let ratio = largeTime / max smallTime 0.001
+        Tasty.HUnit.assertBool
+            ( label
+                <> ": "
+                <> show small
+                <> " took "
+                <> show smallTime
+                <> "s, "
+                <> show large
+                <> " took "
+                <> show largeTime
+                <> "s (ratio "
+                <> show ratio
+                <> ")"
+            )
+            ( (smallTime < 0.005 && largeTime < 0.05) || ratio <= 10 )
+
+timeoutOrFail :: IO () -> IO ()
+timeoutOrFail action = do
+    finished <- timeout (10 * 1000000) action
+    case finished of
+        Nothing ->
+            Tasty.HUnit.assertFailure "fold growth check timed out"
+        Just () ->
+            return ()
+
+timeAction :: IO () -> IO Double
+timeAction action = do
+    start <- getCPUTime
+    action
+    end <- getCPUTime
+    return (fromIntegral (end - start) / 1e12)
+
+bestOf :: Int -> IO Double -> IO Double
+bestOf n action = minimum <$> sequence (replicate n action)
