@@ -65,7 +65,7 @@ module Dhall.Eval (
 
 import Data.Bifunctor     (first)
 import Data.ByteString    (ByteString)
-import Data.Foldable      (foldr', toList)
+import Data.Foldable      (foldl', foldr', toList)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Sequence      (Seq, ViewL (..), ViewR (..))
 import Data.Text          (Text)
@@ -92,7 +92,6 @@ import Dhall.Syntax
     )
 
 import qualified Data.Char
-import qualified Data.Map.Strict as Map.Strict
 import qualified Data.Sequence as Sequence
 import qualified Data.Set
 import qualified Data.Text     as Text
@@ -655,45 +654,67 @@ whnfCheapTypeNested = \case
 -- The first argument is the accumulator type from 'Natural/fold' (so we can
 -- skip list fields without matching the value, which would force a 'Seq').
 --
+-- The fold type is constant, so 'planAccWHNF' records which fields to force
+-- once per fold. Each step then forces those fields to WHNF: a function
+-- field such as IterateAlt @rest@ is banged, and a list field is left as a
+-- thunk. Nested forcing does not enter 'VLam'/'VHLam' bodies.
+--
 -- Not inlined into 'eval': the walker is a 'VRecordLit' fold, and inlining it
 -- into the 'NaturalFold' branch bloated 'eval' enough to regress large5
 -- (128 copies of a large record, no 'Natural/fold' in the tree).
 forceAccWHNF :: Val a -> Val a -> Val a
-forceAccWHNF accTy !v =
-    case (accTy, v) of
-        (VRecord tm, VRecordLit vm) ->
-            -- Sequence every selected field. Walk the inner 'Data.Map'
-            -- directly: 'Map.toList' rebuilds an insertion-ordered list, and
-            -- that allocation showed up on IterateAlt.
-            let !_ = forceRecordFields tm vm
-            in  v
-        (VOptional t, VSome x) ->
-            let !x' = forceAccWHNF t x
-            in  VSome x'
-        _ ->
-            v
+forceAccWHNF accTy =
+    forceAccPlan (planAccWHNF accTy)
 {-# NOINLINE forceAccWHNF #-}
 
--- | Sequence every selected field of a record accumulator.
---
---   The fold is strict in the unit accumulator, so each field action runs
---   even though the result is @()@. A Natural field cannot stay a thunk
---   tower. List-typed fields stay lazy.
-forceRecordFields :: Map Text (Val a) -> Map Text (Val a) -> ()
-forceRecordFields tm vm =
-    Map.Strict.foldlWithKey' forceField () (Map.toMap vm)
-  where
-    forceField !_acc key field = seqField tm key field
+-- | Which parts of an accumulator to force at each 'Natural/fold' step.
+data AccPlan a
+    = AccId
+    | AccRecord ![(Text, AccPlan a)]
+    | AccOptional !(AccPlan a)
 
--- | @()@ if this record field should stay a thunk ('VList'); otherwise
--- force it with 'forceAccWHNF'. Must not pattern-match a list field: that
--- would bang the 'Seq' spine.
-seqField :: Map Text (Val a) -> Text -> Val a -> ()
-seqField tm k x =
-    case Map.lookup k tm of
-        Just fty | skipListField fty -> ()
-        Just fty -> forceAccWHNF fty x `seq` ()
-        Nothing  -> ()
+-- | Classify an accumulator type once. List-typed record fields are omitted
+--   so a later step does not match those values.
+planAccWHNF :: Val a -> AccPlan a
+planAccWHNF = \case
+    VRecord tm ->
+        AccRecord
+            [ (k, planAccWHNF fty)
+            | (k, fty) <- Map.toList tm
+            , not (skipListField fty)
+            ]
+    VOptional t ->
+        AccOptional (planAccWHNF t)
+    _ ->
+        AccId
+{-# NOINLINE planAccWHNF #-}
+
+-- | Apply a plan from 'planAccWHNF'. A function or primitive is already
+--   WHNF after the bang on @v@. A record walks only the selected fields.
+forceAccPlan :: AccPlan a -> Val a -> Val a
+forceAccPlan AccId !v =
+    v
+forceAccPlan (AccRecord fields) !v =
+    case v of
+        VRecordLit vm ->
+            let !_ = foldl' forceField () fields
+            in  v
+          where
+            forceField !_acc (k, plan) =
+                case Map.lookup k vm of
+                    Just field ->
+                        forceAccPlan plan field `seq` ()
+                    Nothing ->
+                        ()
+        _ ->
+            v
+forceAccPlan (AccOptional plan) !v =
+    case v of
+        VSome x ->
+            VSome (forceAccPlan plan x)
+        _ ->
+            v
+{-# NOINLINE forceAccPlan #-}
 
 skipListField :: Val a -> Bool
 skipListField = \case
@@ -807,23 +828,27 @@ eval !env t0 =
                                 -- `succ acc ≡ acc` shortcut stays
                                 -- `boundedType`-only.
                                 let steps = fromIntegral n' :: Integer
+                                    -- The accumulator type does not change
+                                    -- across steps, so classify its fields
+                                    -- once and reuse that plan.
+                                    forceStep = forceAccPlan (planAccWHNF natural)
                                 in  if boundedType natural
-                                    then shortcutFold steps
-                                    else strictFold steps
+                                    then shortcutFold forceStep steps
+                                    else strictFold forceStep steps
                               where
-                                shortcutFold = go zero
+                                shortcutFold forceStep = go zero
                                   where
                                     go !acc 0 = acc
                                     go !acc m =
-                                        let !next = forceAccWHNF natural (vApp succ acc)
+                                        let !next = forceStep (vApp succ acc)
                                         in  if conv env next acc
                                             then acc
                                             else go next (m - 1)
-                                strictFold = go zero
+                                strictFold forceStep = go zero
                                   where
                                     go !acc 0 = acc
                                     go !acc m =
-                                        let !next = forceAccWHNF natural (vApp succ acc)
+                                        let !next = forceStep (vApp succ acc)
                                         in  go next (m - 1)
                             _ -> inert
         NaturalBuild ->
