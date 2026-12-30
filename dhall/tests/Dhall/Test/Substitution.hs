@@ -314,7 +314,7 @@ differentialSequentialSubstitution =
             (Lam mempty (Core.makeFunctionBinding "y" Natural) (Var "x"))
             (Dhall.Map.fromList [ ("x", Var "y") ])
         , differentialCase
-            "disjoint binder names leave the substitution reusable"
+            "a binder whose name is not substituted keeps the replacement"
             (Lam mempty (Core.makeFunctionBinding "z" Natural) (Var "x"))
             (Dhall.Map.fromList [ ("x", NaturalLit 7) ])
         , differentialCase
@@ -327,16 +327,28 @@ differentialSequentialSubstitution =
             (Dhall.Map.fromList [ ("C", BoolLit True), ("B", Var "C"), ("A", Var "B") ])
         ]
 
--- | Ordered substitution resolves the map first, so applying it twice is
--- stable. Duplicate application at the import boundary is a loader concern:
--- a second pass would rewrite a name that the first pass deliberately left
--- free.
+-- | A second pass is not stable in general. With @B@ inserted before @A@,
+-- substituting @A@ yields the free name @B@, and substituting again yields
+-- @True@. The import loader therefore applies the map once. See
+-- "ordered substitution leaves the introduced name free".
+--
+-- This map is stable on a second pass only because the first pass already
+-- chained @Foo@ through @Bar@ to @True@.
 substitutionIsStableWhenAppliedTwice :: Tasty.TestTree
 substitutionIsStableWhenAppliedTwice =
-    Tasty.HUnit.testCase "Ordered substitution is stable when applied twice" $ do
-        let expression = Var "Foo" :: Expr Void Void
-        let substitutions =
-                Dhall.Map.fromList [ ("Foo", Var "Bar"), ("Bar", BoolLit True) ]
-        let once = Dhall.Substitution.substitute expression substitutions
-        once @?= BoolLit True
-        Dhall.Substitution.substitute once substitutions @?= once
+    Tasty.testGroup "Applying an ordered substitution twice"
+        [ Tasty.HUnit.testCase "a fully chained map stays put" $ do
+            let expression = Var "Foo" :: Expr Void Void
+            let substitutions =
+                    Dhall.Map.fromList [ ("Foo", Var "Bar"), ("Bar", BoolLit True) ]
+            let once = Dhall.Substitution.substitute expression substitutions
+            once @?= BoolLit True
+            Dhall.Substitution.substitute once substitutions @?= once
+        , Tasty.HUnit.testCase "a name left free by insertion order changes on a second pass" $ do
+            let expression = Var "A" :: Expr Void Void
+            let substitutions =
+                    Dhall.Map.fromList [ ("B", BoolLit True), ("A", Var "B") ]
+            let once = Dhall.Substitution.substitute expression substitutions
+            once @?= Var "B"
+            Dhall.Substitution.substitute once substitutions @?= BoolLit True
+        ]

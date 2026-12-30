@@ -17,17 +17,27 @@ import Data.Void (Void)
 import Dhall.TypeCheck
     ( TypeError
     , TypingContext
+    , absurd
     , emptyTypingContext
+    , evaluateAlreadyChecked
     , extendBinder
+    , extendCheckedBinding
     , extendLet
     , bindAlreadyChecked
     , extendAlreadyChecked
     , normalizeWithContext
+    , quoteCheckedValue
     , typeWith
+    , typeWithA
     , typeWithContext
     , typeWithContextBounded
+    , typeWithImports
+    , typeWithImportsBounded
+    , typeWithImportsContext
     )
+import Lens.Micro (toListOf)
 
+import qualified Data.Map
 import qualified Dhall.Context
 import qualified Dhall.Core       as Core
 import qualified Test.Tasty       as Tasty
@@ -48,6 +58,11 @@ tests =
         , Tasty.HUnit.testCase "bounded context quoting uses context names" boundedDependentQuote
         , Tasty.HUnit.testCase "infer App checks an unused argument" unusedArgumentStillChecked
         , Tasty.HUnit.testCase "dependent and non-dependent applications under repeated names" repeatedBinderApplications
+        , Tasty.HUnit.testCase "typeWithA quotes dependent context binders" typeWithADependentQuote
+        , Tasty.HUnit.testCase "typeWithImports quotes dependent context binders" typeWithImportsDependentQuote
+        , Tasty.HUnit.testCase "typeWithImportsBounded quotes dependent context binders" typeWithImportsBoundedDependentQuote
+        , Tasty.HUnit.testCase "typeWithImportsContext quotes dependent context binders" typeWithImportsContextDependentQuote
+        , Tasty.HUnit.testCase "checked bindings quote without evaluating again" checkedBindingQuote
         ]
 
 letAgreement :: Tasty.HUnit.Assertion
@@ -133,6 +148,14 @@ shadowedNeutralQuote = do
     inferred @?= var "A" 0
     outer <- mustIO (typeWithContext ctx (var "A" 1))
     outer @?= Const Type
+    let ctxY = must (extendBinder "y" (var "A" 1) ctx)
+    -- Named indices count only the name A, so the outer binder stays
+    -- A with index 1 after y is added. The inner binder is A with index 0.
+    inferredY <- mustIO (typeWithContext ctxY (var "y" 0))
+    inferredY @?= var "A" 1
+    Tasty.HUnit.assertBool
+        "quoted type of the outer binder must not contain a negative index"
+        (nonNegativeIndices inferredY)
 
 typeWithDependentQuote :: Tasty.HUnit.Assertion
 typeWithDependentQuote = do
@@ -205,6 +228,25 @@ repeatedBinderApplications = do
                 )
             )
     dependent @?= Natural
+    repeatedDependent <-
+        mustIO
+            ( typeWith
+                Dhall.Context.empty
+                ( Lam mempty (Core.makeFunctionBinding "x" (Const Type))
+                    ( Lam mempty (Core.makeFunctionBinding "x" (var "x" 0))
+                        (var "x" 0)
+                    )
+                )
+            )
+    repeatedDependent
+        @?= Pi
+            mempty
+            "x"
+            (Const Type)
+            (Pi mempty "x" (var "x" 0) (var "x" 1))
+    Tasty.HUnit.assertBool
+        "repeated dependent binders must quote with non-negative indices"
+        (nonNegativeIndices repeatedDependent)
     let normalized =
             Core.normalize
                 ( App
@@ -221,17 +263,80 @@ repeatedBinderApplications = do
     normalized @?= one
 
 nonNegativeIndices :: Expr s a -> Bool
-nonNegativeIndices (Var (V _ n)) =
-    n >= 0
-nonNegativeIndices (Lam _ binding body) =
-    nonNegativeIndices (Core.functionBindingAnnotation binding)
-        && nonNegativeIndices body
-nonNegativeIndices (Pi _ _ domain codomain) =
-    nonNegativeIndices domain && nonNegativeIndices codomain
-nonNegativeIndices (App function argument) =
-    nonNegativeIndices function && nonNegativeIndices argument
-nonNegativeIndices _ =
-    True
+nonNegativeIndices expression =
+    nonNegativeHere expression
+        && all nonNegativeIndices (toListOf Core.subExpressions expression)
+  where
+    nonNegativeHere (Var (V _ n)) = n >= 0
+    nonNegativeHere _ = True
+
+dependentContext :: TypingContext ()
+dependentContext =
+    must
+        ( do
+            ctxA <- extendBinder "A" (Const Type) emptyTypingContext
+            extendBinder "x" (var "A" 0) ctxA
+        )
+
+dependentSyntaxContext :: Dhall.Context.Context (Expr () Void)
+dependentSyntaxContext =
+    Dhall.Context.insert
+        "x"
+        (var "A" 0)
+        (Dhall.Context.insert "A" (Const Type) Dhall.Context.empty)
+
+typeWithADependentQuote :: Tasty.HUnit.Assertion
+typeWithADependentQuote = do
+    inferred <- mustIO (typeWithA absurd dependentSyntaxContext (var "x" 0))
+    inferred @?= var "A" 0
+
+typeWithImportsDependentQuote :: Tasty.HUnit.Assertion
+typeWithImportsDependentQuote = do
+    inferred <-
+        mustIO
+            ( typeWithImports
+                absurd
+                Data.Map.empty
+                dependentSyntaxContext
+                (var "x" 0)
+            )
+    inferred @?= var "A" 0
+
+typeWithImportsBoundedDependentQuote :: Tasty.HUnit.Assertion
+typeWithImportsBoundedDependentQuote = do
+    (inferred, cut) <-
+        mustIO
+            ( typeWithImportsBounded
+                1000
+                absurd
+                Data.Map.empty
+                dependentSyntaxContext
+                (var "x" 0)
+            )
+    Tasty.HUnit.assertBool "small type should not be cut" (not cut)
+    inferred @?= var "A" 0
+
+typeWithImportsContextDependentQuote :: Tasty.HUnit.Assertion
+typeWithImportsContextDependentQuote = do
+    inferred <-
+        mustIO
+            ( typeWithImportsContext
+                absurd
+                Data.Map.empty
+                dependentContext
+                (var "x" 0)
+            )
+    inferred @?= var "A" 0
+
+checkedBindingQuote :: Tasty.HUnit.Assertion
+checkedBindingQuote = do
+    let typ = must (typeWith Dhall.Context.empty one)
+        checked = evaluateAlreadyChecked emptyTypingContext typ (NaturalPlus one one)
+        ctx = extendCheckedBinding "x" checked emptyTypingContext
+        quoted = quoteCheckedValue emptyTypingContext checked
+    quoted @?= (NaturalLit 2 :: Expr () Void)
+    fromChecked <- mustIO (typeWithContext ctx (var "x" 0))
+    fromChecked @?= Natural
 
 assertSameType
     :: TypingContext ()
