@@ -1,10 +1,15 @@
 module Dhall.LSP.Backend.Typing
     ( annotateLet
     , annotateLetExpr
+    , Binder
+    , bindingScope
+    , contextOf
     , exprAt
+    , needsImport
     , normalizedAt
     , normalizeScoped
     , scopedNormalize
+    , selectionScope
     , splitMultiLetSrc
     , srcAt
     , typeAt
@@ -18,6 +23,8 @@ import Dhall.Core
     , Const (..)
     , Expr (..)
     , FunctionBinding (..)
+    , Var (..)
+    , freeIn
     , subExpressions
     )
 import Dhall.Eval      (Quoted (..))
@@ -36,7 +43,10 @@ import Dhall.TypeCheck
 
 import Control.Applicative ((<|>))
 import Control.Lens        (toListOf)
+import Control.Monad       (foldM)
 import Data.Bifunctor      (first)
+import Data.List           (foldl')
+import Data.Maybe          (maybeToList)
 import Data.Text           (Text)
 import Data.Void           (Void)
 
@@ -281,15 +291,14 @@ normalizedAt' pos ctx expr = do
 --   enclose it.  Selecting @a + 1@ in @let a = 2 in a + 1@ returns that
 --   selection unevaluated; 'normalizeScoped' produces the normal form.
 --
---   The selection is identified by the smallest subexpression containing
---   @pos@ whose source text equals @selected@ up to surrounding whitespace.
 --   'Nothing' means the selection matches no subexpression or an enclosing
 --   binding does not typecheck.
 scopedNormalize
     :: Position -> Text -> Expr Src Void -> Maybe (TypingContext Src, Expr Src Void)
 scopedNormalize pos selected expr = do
-    expr' <- splitMultiLetSrc expr
-    scopedAt pos selected emptyTypingContext expr'
+    (binders, found) <- selectionScope pos selected expr
+    ctx <- contextOf binders
+    return (ctx, found)
 
 -- | Normalize a selection found by 'scopedNormalize'.
 --
@@ -307,38 +316,97 @@ normalizeScoped budget ctx found =
         Just bytes ->
             normalizeWithContextBounded bytes ctx found
 
-scopedAt
-    :: Position
-    -> Text
-    -> TypingContext Src
-    -> Expr Src Void
-    -> Maybe (TypingContext Src, Expr Src Void)
-scopedAt _ selected ctx expr@(Note src _)
-    | Text.strip (srcText src) == Text.strip selected =
-        Just (ctx, expr)
-scopedAt pos selected ctx (Note src (Let (Binding { variable = x, annotation = ann, value = a }) e))
-    | coversAnn pos ann = scopedAt pos selected ctx (annotationExpr ann)
-    | covers pos a = scopedAt pos selected ctx a
-    | pos `inside` src =
-        scopedAt pos selected (extendLetLenient x a ann ctx) e
-scopedAt pos selected ctx (Note src (Lam _ FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = _A } b))
-    | covers pos _A = scopedAt pos selected ctx _A
-    | pos `inside` src = do
-        ctx' <- either (const Nothing) Just (extendBinder x _A ctx)
-        scopedAt pos selected ctx' b
-scopedAt pos selected ctx (Note src (Pi _ x _A _B))
-    | covers pos _A = scopedAt pos selected ctx _A
-    | pos `inside` src = do
-        ctx' <- either (const Nothing) Just (extendBinder x _A ctx)
-        scopedAt pos selected ctx' _B
-scopedAt pos selected ctx (Note _ expr) =
-    scopedAt pos selected ctx expr
-scopedAt pos selected ctx expr =
-    case [ Note src e | (Note src e) <- toListOf subExpressions expr, pos `inside` src ] of
-        (child : _) ->
-            scopedAt pos selected ctx child
-        [] ->
-            Nothing
+-- | A binder around some point of a document.
+data Binder a
+    = LetBinder Text (Maybe (Maybe Src, Expr Src a)) (Expr Src a)
+    | FunctionBinder Text (Expr Src a)
+    -- ^ A lambda or function type, with the type of its variable.
+
+binderName :: Binder a -> Text
+binderName (LetBinder name _ _) = name
+binderName (FunctionBinder name _) = name
+
+-- | The smallest subexpression containing @pos@ whose source text equals
+--   @selected@ up to surrounding whitespace, and the binders around it,
+--   outermost first.
+selectionScope
+    :: Position -> Text -> Expr Src a -> Maybe ([Binder a], Expr Src a)
+selectionScope pos selected expr =
+    splitMultiLetSrc expr >>= scopeAt isSelection pos
+  where
+    isSelection (Note src _) = Text.strip (srcText src) == Text.strip selected
+    isSelection _ = False
+
+-- | The @let@ whose binder is at @pos@, and the binders around it, outermost
+--   first.
+bindingScope :: Position -> Expr Src a -> Maybe ([Binder a], Expr Src a)
+bindingScope pos expr =
+    splitMultiLetSrc expr >>= scopeAt isBinding pos
+  where
+    isBinding (Note _ e@(Let _ _)) =
+        not (any (covers pos) (toListOf subExpressions e))
+    isBinding _ = False
+
+-- | Walk towards @pos@ until @isTarget@ accepts a node.
+scopeAt
+    :: (Expr Src a -> Bool)
+    -> Position
+    -> Expr Src a
+    -> Maybe ([Binder a], Expr Src a)
+scopeAt isTarget pos = go
+  where
+    go expr
+        | isTarget expr = Just ([], expr)
+    go (Note src (Let (Binding { variable = x, annotation = ann, value = a }) e))
+        | Just (_, typ) <- ann, covers pos typ = go typ
+        | covers pos a = go a
+        | pos `inside` src = under (LetBinder x ann a) <$> go e
+    go (Note src (Lam _ FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = _A } b))
+        | covers pos _A = go _A
+        | pos `inside` src = under (FunctionBinder x _A) <$> go b
+    go (Note src (Pi _ x _A _B))
+        | covers pos _A = go _A
+        | pos `inside` src = under (FunctionBinder x _A) <$> go _B
+    go (Note _ expr) =
+        go expr
+    go expr =
+        case [ Note src e | (Note src e) <- toListOf subExpressions expr, pos `inside` src ] of
+            (child : _) -> go child
+            [] -> Nothing
+
+    under binder (binders, found) = (binder : binders, found)
+
+-- | The typing context inside @binders@.  'Nothing' when a function binder
+--   does not have a type.
+contextOf :: [Binder Void] -> Maybe (TypingContext Src)
+contextOf = foldM bind emptyTypingContext
+  where
+    bind ctx (LetBinder x ann a) =
+        Just (extendLetLenient x a ann ctx)
+    bind ctx (FunctionBinder x _A) =
+        either (const Nothing) Just (extendBinder x _A ctx)
+
+-- | Whether @target@, found inside @binders@, needs an import that did not
+--   resolve.  Such an import is still embedded in the expressions, so this
+--   asks whether @target@ contains one, or refers to a binder whose type or
+--   value does, directly or through other binders.
+needsImport :: Eq a => [Binder a] -> Expr Src a -> Bool
+needsImport binders = needs (foldl' classify [] binders)
+  where
+    -- Each entry says whether that binder needs an import, innermost first.
+    classify scope binder =
+        let parts = case binder of
+                LetBinder _ ann a -> a : map snd (maybeToList ann)
+                FunctionBinder _ _A -> [_A]
+        in (binderName binder, any (needs scope) parts) : scope
+
+    needs scope expr =
+        not (null expr)
+            || or
+                [ freeIn (V name index) expr
+                | (inner, (name, True)) <- zip [0 :: Int ..] scope
+                , let index = length (filter ((== name) . fst) (take inner scope))
+                ]
 
 -- Make sure all lets in a multilet are annotated with their source information.
 --

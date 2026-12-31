@@ -41,6 +41,24 @@
   than `…`. REPL `:save` forces serialization before replacing a file, and
   `:load` reports a work-limit failure without keeping a partial context.
   CLI allocation limits cover CSE and layout even when no output cap is set.
+* The language server publishes an analysis only if no later edit, save, or
+  close has overtaken it, so a slow load no longer replaces newer diagnostics
+  or restores invalidated imports. Saving a file or changing it on disk
+  rechecks the open files that import it, and changing `noRemote` or
+  `megaparsec` rechecks all of them.
+* The language server checks `let` annotations, rechecks the bindings after
+  one that changed, and refuses to normalize or annotate a selection that
+  depends on an import that did not resolve.
+* Rename in the language server adds or removes `@n` indices so that other
+  variables keep their meaning, handles `forall` binders, and refuses a field
+  rename that could change the meaning of the file. `dhall-docs` links
+  `forall` names.
+* Go to definition follows shadowed and imported bindings, and Show Original
+  Source says whether the text shown matches the hash. Navigation positions
+  stay correct while the file has a syntax error.
+* Loading that collects every import error, as the language server and
+  `dhall type` do, now reports file, decoding, and HTTP failures against the
+  import that raised them and continues with the remaining imports.
 * `Natural/fold` forces selected record fields at each step. The previous
   unit-monoid walk could skip those fields, so a mixed accumulator such as
   `{ n : Natural, xs : List Natural }` could leave a chain of deferred

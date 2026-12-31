@@ -100,7 +100,7 @@ data SourceCodeFragment =
 -- | Returns all 'SourceCodeFragment's in lexicographic order i.e. in the same
 --   order as in the source code.
 fragments :: Expr Src Import -> [SourceCodeFragment]
-fragments = Data.List.sortBy sorter . removeUnusedDecls . Maybe.mapMaybe convert . scopeFragments
+fragments = Data.List.sortBy sorter . removeUnusedDecls . map convert . scopeFragments
   where
     sorter (SourceCodeFragment Src{srcStart = srcStart0} _)
            (SourceCodeFragment Src{srcStart = srcStart1} _) = pos0 `compare` pos1
@@ -108,22 +108,12 @@ fragments = Data.List.sortBy sorter . removeUnusedDecls . Maybe.mapMaybe convert
         pos0 = (getSourceLine srcStart0, getSourceColumn srcStart0)
         pos1 = (getSourceLine srcStart1, getSourceColumn srcStart1)
 
-    -- A @forall@ binder has no span of its own; 'Dhall.Scope' uses the whole
-    -- type's span so uses can still resolve.  That span is not a name, so it
-    -- is not rendered as one.
     convert (Scope.ScopeFragment src (Scope.ImportSite imp)) =
-        Just (SourceCodeFragment src (ImportExpr imp))
-    convert (Scope.ScopeFragment src (Scope.NameDeclaration decl))
-        | forallSpan src = Nothing
-        | otherwise = Just (SourceCodeFragment src (NameDeclaration decl))
-    convert (Scope.ScopeFragment src (Scope.NameUse decl))
-        | forallSpan (declSrc decl) = Nothing
-        | otherwise = Just (SourceCodeFragment src (NameUse decl))
-
-    declSrc (NameDecl src _ _) = src
-
-    forallSpan Src{srcText} =
-        "forall" `Text.isInfixOf` srcText || "∀" `Text.isInfixOf` srcText
+        SourceCodeFragment src (ImportExpr imp)
+    convert (Scope.ScopeFragment src (Scope.NameDeclaration decl)) =
+        SourceCodeFragment src (NameDeclaration decl)
+    convert (Scope.ScopeFragment src (Scope.NameUse decl)) =
+        SourceCodeFragment src (NameUse decl)
 
     removeUnusedDecls sourceCodeFragments = filter isUsed sourceCodeFragments
       where

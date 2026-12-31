@@ -1,3 +1,5 @@
+{-# LANGUAGE RankNTypes #-}
+
 module Dhall.LSP.Backend.Dhall (
   FileIdentifier,
   fileIdentifierFromFilePath,
@@ -15,6 +17,10 @@ module Dhall.LSP.Backend.Dhall (
   sharedStatus,
   emptyCache,
   invalidate,
+  childImport,
+  importDigest,
+  localDependencies,
+  localImportPath,
   lookupCachedImport,
   DhallError(..),
   parse,
@@ -23,9 +29,6 @@ module Dhall.LSP.Backend.Dhall (
   loadCollected,
   typecheck,
   normalize,
-  importTextKey,
-  indexImportBodies,
-  indexImportChains,
   fileIdentifierFromChained,
   identifierChained
  ) where
@@ -33,27 +36,37 @@ module Dhall.LSP.Backend.Dhall (
 import Dhall.Core   (Expr, Import)
 import Dhall.Parser (ParserImplementation, Src)
 
-import Control.Exception                (SomeException, catch, throwIO, toException, try)
-import Control.Lens                     (set, view)
+import Control.Exception
+    ( SomeAsyncException
+    , SomeException
+    , catch
+    , fromException
+    , throwIO
+    , toException
+    , tryJust
+    )
+import Control.Lens                     (Lens', set, view)
 import Control.Monad.IO.Class           (liftIO)
 import Control.Monad.Trans.State.Strict (StateT, evalStateT, get, put, runStateT)
 import Data.Bifunctor                   (first)
 import Data.IORef                       (IORef, modifyIORef', readIORef)
 import Data.List.NonEmpty               (NonEmpty ((:|)))
-import Data.Maybe                       (isJust, isNothing)
+import Data.Maybe                       (isJust, isNothing, mapMaybe)
+import Data.Set                         (Set)
 import Data.Text                        (Text)
 import Data.Time.Clock                  (UTCTime, diffUTCTime, getCurrentTime)
 import Data.Void                        (Void)
 import Dhall                            (EvaluateSettings)
 import Network.URI                      (URI)
+import System.Directory                 (canonicalizePath)
 import System.FilePath
-    ( normalise
-    , splitDirectories
+    ( splitDirectories
     , takeDirectory
     , takeFileName
     )
 
 import qualified Data.Graph                  as Graph
+import qualified Data.List.NonEmpty          as NonEmpty
 import Data.Map.Strict                  (Map)
 import qualified Data.Map.Strict             as Map
 import qualified Data.Set                    as Set
@@ -362,7 +375,17 @@ load settings remoteImportMode (FileIdentifier chained) expr cache = do
       let cache' = cacheFromStatus status' twin
       return . Right $ (cache', expr'))
     `catch` (\e -> return . Left $ ErrorImportSourced e)
-    `catch` (\e -> return . Left $ ErrorInternal e)
+    `catch` (\e -> case synchronous e of
+        Just failure -> return . Left $ ErrorInternal failure
+        Nothing -> throwIO e)
+
+-- | 'Nothing' for an exception that cancels the work, such as the one that
+--   enforces a time limit.  Those must keep propagating.
+synchronous :: SomeException -> Maybe SomeException
+synchronous ex =
+    case fromException ex :: Maybe SomeAsyncException of
+        Just _ -> Nothing
+        Nothing -> Just ex
 
 -- | Resolve imports, keeping every failure.
 --
@@ -394,8 +417,10 @@ loadCollected settings remoteImportMode (FileIdentifier chained) expr cache nega
           $ Import.emptyStatusWithManager (view Dhall.newManager settings) ""
 
   let status =
-               set Import.remote (rememberFailure negative (view Import.remote emptyStatus)) .
-               set Import.remoteBytes (rememberFailure negative (view Import.remoteBytes emptyStatus)) .
+               set Import.remote
+                  (rememberFailure negative "text" Import.remote (view Import.remote emptyStatus)) .
+               set Import.remoteBytes
+                  (rememberFailure negative "bytes" Import.remoteBytes (view Import.remoteBytes emptyStatus)) .
                set Import.stack (chained :| []) .
                set Import.importErrorMode Import.CollectErrors
                  $ restoreSharedCache cache
@@ -409,7 +434,7 @@ loadCollected settings remoteImportMode (FileIdentifier chained) expr cache nega
           | otherwise = do
               (loaded, shared) <- Import.loadCollectingShared expr
               return (loaded, Just shared)
-  outcome <- try (runStateT resolve status)
+  outcome <- tryJust synchronous (runStateT resolve status)
   case outcome of
     Left ex ->
       return (Left (ErrorInternal ex))
@@ -420,62 +445,61 @@ loadCollected settings remoteImportMode (FileIdentifier chained) expr cache nega
                 Map.fromList (Dhall.Map.toList (view Import.importSources status'))
       return (Right (cache', expr', errs, sources))
 
--- | Key under which a fetched import is stored for go-to-definition.
---
---   This is the pretty-printer's rendering of the import after it has been
---   chained onto the file that imported it.  Remote imports do not depend on
---   that parent.  Local imports do.
-importTextKey :: FileIdentifier -> Import -> Text
-importTextKey (FileIdentifier parent) child =
-    Dhall.pretty (Import.chainedImport parent <> child)
+-- | The identity the loader gave an import written in this file.
+childImport :: FileIdentifier -> Cache -> Import -> Import.Chained
+childImport (FileIdentifier parent) cache =
+    Import.resolvedChild (cacheImportChainAliases cache) parent
 
--- | Text to show for each import that was actually fetched.
---
---   A semantic-cache hit has no source text here.  The caller decodes that
---   entry with 'Import.decodeSemanticCache' when the user jumps to it.
-indexImportBodies
-    :: Map Import.Chained Import.ResolvedImportSource
-    -> Map Text Text
-indexImportBodies sources =
-    Map.unions
-        [ Map.fromList (entries chained body source)
-        | (chained, source) <- Map.toList sources
-        , Just body <- [Import.resolvedSourceText source]
-        ]
-  where
-    entries chained body source =
-        let prettyKey = Dhall.pretty (Import.chainedImport chained)
-            location = Import.resolvedLocation source
-            locationKey =
-                [ location
-                , Text.pack (normalise (Text.unpack location))
-                , Text.pack (takeFileName (Text.unpack location))
-                ]
-        in (prettyKey, body) : [(key, body) | key <- locationKey]
+-- | A hash of what an import resolved to, when the cache holds its product.
+importDigest
+    :: FileIdentifier -> Cache -> Import -> Maybe Dhall.Crypto.SHA256Digest
+importDigest file cache imp =
+    Dhall.Map.lookup (childImport file cache imp) (cacheMerkleHashCache cache)
 
--- | Same keys as 'indexImportBodies', pointing at the chained import.
---
---   Go-to-definition records one of these so a later 'dhall-import:' buffer
---   resolves its own imports from that origin.
-indexImportChains
-    :: Map Import.Chained Import.ResolvedImportSource
-    -> Map Text Import.Chained
-indexImportChains sources =
-    Map.unions
-        [ Map.fromList [(key, chained) | key <- keys]
-        | (chained, source) <- Map.toList sources
-        , let keys = chainKeys chained source
-        ]
+-- | The file a local import names.
+localImportPath :: Import.Chained -> Maybe (IO FilePath)
+localImportPath chained =
+    case Dhall.importType (Dhall.importHashed (Import.chainedImport chained)) of
+        Dhall.Local prefix file -> Just (Import.localToPath prefix file)
+        _ -> Nothing
+
+-- | The local files that resolving a document's imports read, or tried to
+--   read, as canonical paths.  A change to one of them can change the result.
+localDependencies
+    :: FileIdentifier
+    -> Cache
+    -> [Import.CollectedImportError]
+    -> IO (Set FilePath)
+localDependencies (FileIdentifier root) cache failures = do
+    paths <- mapM (>>= canonicalizePath) (mapMaybe localImportPath (Set.toList imports))
+    return (Set.fromList paths)
   where
-    chainKeys chained source =
-        let prettyKey = Dhall.pretty (Import.chainedImport chained)
-            location = Import.resolvedLocation source
-            locationKey =
-                [ location
-                , Text.pack (normalise (Text.unpack location))
-                , Text.pack (takeFileName (Text.unpack location))
-                ]
-        in prettyKey : locationKey
+    imports = Set.delete root (Set.union (reach Set.empty [root]) failed)
+
+    children =
+        Map.fromListWith (++)
+            [ (parent, [child])
+            | Import.Depends parent child <- cacheGraph cache
+            ]
+
+    reach seen [] = seen
+    reach seen (next : rest)
+        | Set.member next seen = reach seen rest
+        | otherwise =
+            reach (Set.insert next seen) (Map.findWithDefault [] next children ++ rest)
+
+    -- A failed import leaves no edge in the graph.
+    failed =
+        Set.fromList
+            [ import_
+            | err <- failures
+            , let stack = Import.collectedStack err
+            , import_ <-
+                NonEmpty.toList stack
+                    ++ [ Import.resolvedChild (cacheImportChainAliases cache) (NonEmpty.head stack) imp
+                       | Just imp <- [Import.collectedImport err]
+                       ]
+            ]
 
 -- | Skip a remote that failed in the last 30 seconds.
 --
@@ -485,11 +509,15 @@ indexImportChains sources =
 --   entirely and could kill the server.
 rememberFailure
     :: IORef (Map Text (UTCTime, SomeException))
+    -> Text
+    -- ^ What is fetched.  Text and bytes can fail differently.
+    -> Lens' Import.Status (Dhall.URL -> StateT Import.Status IO a)
+    -- ^ Where this fetcher is installed
     -> (Dhall.URL -> StateT Import.Status IO a)
     -> Dhall.URL
     -> StateT Import.Status IO a
-rememberFailure ref remote url = do
-    let key = Text.pack (show url)
+rememberFailure ref kind fetcher remote url = do
+    let key = kind <> " " <> Text.pack (show url)
     now <- liftIO getCurrentTime
     table <- liftIO (readIORef ref)
     st <- get
@@ -500,13 +528,15 @@ rememberFailure ref remote url = do
             | diffUTCTime now failedAt < 30 ->
                 rethrow ex
         _ -> do
-            outcome <- liftIO (try (runStateT (remote url) st))
+            outcome <- liftIO (tryJust synchronous (runStateT (remote url) st))
             case outcome of
                 Left ex -> do
                     liftIO (modifyIORef' ref (Map.insert key (now, ex)))
                     rethrow ex
                 Right (result, st') -> do
-                    put st'
+                    -- The default fetcher installs itself without this
+                    -- wrapper, so put the wrapper back for the next fetch.
+                    put (set fetcher (view fetcher st) st')
                     return result
 
 -- | Copy the reusable import maps from a previous load onto a fresh 'Status'.
@@ -658,8 +688,8 @@ lookupCachedImport
     -> Cache
     -> Import
     -> Maybe (Expr Void Void, Expr Void Void)
-lookupCachedImport (FileIdentifier parent) cache imp =
-    let chained = Import.Chained (Import.chainedImport parent <> imp)
+lookupCachedImport file cache imp =
+    let chained = childImport file cache imp
     in do
         sem <- Dhall.Map.lookup chained (cachedSemantics cache)
         typ <- Dhall.Map.lookup chained (cachedImportTypes cache)

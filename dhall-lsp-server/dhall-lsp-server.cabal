@@ -32,6 +32,8 @@ library
       Dhall.LSP.Backend.Linting
       Dhall.LSP.Backend.Parsing
       Dhall.LSP.Backend.Prefix
+      Dhall.LSP.Backend.Remap
+      Dhall.LSP.Backend.Rename
       Dhall.LSP.Backend.ToJSON
       Dhall.LSP.Backend.Typing
       Dhall.LSP.Handlers

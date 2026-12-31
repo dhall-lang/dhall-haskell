@@ -18,8 +18,9 @@ module Dhall.LSP.Features (featureHandlers) where
 
 import Control.Applicative ((<|>))
 import Control.Monad (guard)
-import Control.Lens (assign, toListOf, universeOf, use, (^.))
+import Control.Lens (toListOf, universeOf, use, (^.))
 import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Except (throwE)
 import Data.Foldable (toList)
 import Data.IORef (modifyIORef', readIORef)
 import Data.List (foldl', maximumBy, sortOn)
@@ -28,34 +29,31 @@ import Data.Ord (Down (..), comparing)
 #if !MIN_VERSION_lsp_types(2,2,0)
 import Data.Row (Label (..), Rec, type (.==), (.==))
 #endif
-import Data.Void (Void)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import System.Directory
     ( XdgDirectory (..)
     , createDirectoryIfMissing
+    , doesFileExist
     , getXdgDirectory
     , listDirectory
     )
-import System.FilePath (normalise, takeDirectory, takeFileName, (</>))
+import System.FilePath (normalise, (</>))
 import Dhall (EvaluateSettings)
-import Dhall.Import (localToPath)
 import Dhall.Core
     ( Binding (..)
     , Expr
     , FieldSelection (..)
+    , FilePrefix (..)
     , FunctionBinding (..)
     , freeIn
     , wrapInLets
-    , File (..)
-    , FilePrefix (..)
     , Import (..)
     , ImportHashed (..)
+    , ImportMode (..)
     , ImportType (..)
     , RecordField (..)
-    , URL (..)
     , Var (..)
-    , Directory (..)
     )
 import Dhall.Scope
     ( NameDecl (..)
@@ -73,11 +71,14 @@ import Language.LSP.Server (Handlers)
 import Dhall.LSP.Backend.Formatting (cseOptionsFromServerConfig)
 import Dhall.LSP.Backend.Dhall
     ( FileIdentifier
-    , emptyCache
+    , childImport
+    , fileIdentifierFromChained
     , identifierChained
-    , importTextKey
+    , localImportPath
     , parse
     )
+import Dhall.LSP.Backend.Remap (Remap (..), remapBetween)
+import Dhall.LSP.Backend.Rename (renameEdits)
 import Dhall.LSP.Backend.Typing (splitMultiLetSrc)
 import Dhall.LSP.Backend.Diagnostics
     ( Diagnosis (Diagnosis)
@@ -95,17 +96,19 @@ import Dhall.LSP.Backend.Linting
     , unusedBindingEdits
     )
 import qualified Dhall.LSP.Backend.Linting as Linting
-import qualified Dhall.Bounded as Bounded
-import qualified Dhall.Pretty as Pretty
 import Dhall.LSP.Handlers
     ( askParserImplementation
     , fileIdentifierFromUri
+    , fileName
+    , filesChanged
     , handleErrorWithDefault
     , liftLSP
     , parseDoc
     , rangeToJSON
     , readUri
+    , renderDecoded
     , textInRange
+    , tryReadUri
     )
 import Dhall.LSP.State
 
@@ -131,7 +134,7 @@ featureHandlers evalSettings = mconcat
     , foldingHandler
     , semanticTokensHandler
     , codeActionHandler evalSettings
-    , watchedFilesHandler
+    , watchedFilesHandler evalSettings
     , importSourceHandler
     ]
 
@@ -153,24 +156,27 @@ sites backend txt =
         Right expr -> scopeFragments expr
         Left _ -> []
 
--- | Text whose names match the request.
+-- | Text whose names match the request, and how its positions relate to the
+--   buffer's.
 --
---   A syntax error has no names.  Use the last buffer that parsed.  Positions
---   from that text still match the editor where the edit did not shift them.
---   Rename keeps using the current buffer, because its edits have to land on
---   the text the editor has now.
-sourceForNav :: J.Uri -> Text -> HandlerM Text
+--   A syntax error has no names.  Use the last buffer that parsed, and carry
+--   positions across the edit.  Rename keeps using the current buffer, because
+--   its edits have to land on the text the editor has now.
+sourceForNav :: J.Uri -> Text -> HandlerM (Text, Remap)
 sourceForNav uri_ current = do
     parsedCurrent <- parseDoc current
-    case parsedCurrent of
+    navigated <- case parsedCurrent of
         Right _ ->
             return current
         Left _ -> do
-            docsRef <- use documents
-            snaps <- liftIO (readIORef docsRef)
-            return $ case Map.lookup uri_ snaps >>= snapLastGood of
-                Just good -> good
-                Nothing -> current
+            docs <- use documents
+            snap <- liftIO (lookupDocument docs uri_)
+            return (fromMaybe current (snap >>= snapLastGood))
+    return (navigated, remapBetween navigated current)
+
+-- | Where a span of the navigation text is in the buffer now, if it survived.
+currentRange :: Remap -> Src -> Maybe J.Range
+currentRange Remap{ toCurrent } src = rangeToJSON <$> toCurrent (rangeFromDhall src)
 
 declAt :: [ScopeFragment a] -> (Int, Int) -> Maybe NameDecl
 declAt fragments pos = foldr pick Nothing fragments
@@ -200,32 +206,52 @@ definitionHandler =
         handleErrorWithDefault respond (InR (InR J.Null)) do
             let docUri = request ^. params . textDocument . uri
                 pos = posOf (request ^. params . position)
-            txt <- sourceForNav docUri =<< readUri docUri
+            (txt, remap) <- sourceForNav docUri =<< readUri docUri
             backend <- askParserImplementation
             parsed <- parseDoc txt
-            imported <- case parsed of
-                Right expr ->
-                    case importJump expr pos of
-                        Nothing ->
-                            return Nothing
-                        Just (imp, path) ->
-                            openImported docUri imp path
-                Left _ ->
-                    return Nothing
-            case imported of
-                Just loc ->
-                    respond (Right (InL (J.Definition (InL loc))))
+            case toEarlier remap pos of
                 Nothing ->
-                    case declAt (sites backend txt) pos of
+                    respond (Right (InR (InR J.Null)))
+                Just earlier -> do
+                    imported <- case parsed of
+                        Right expr ->
+                            case importJump expr earlier of
+                                Nothing ->
+                                    return Nothing
+                                Just (imp, path) ->
+                                    openImported docUri imp path
+                        Left _ ->
+                            return Nothing
+                    let declared = do
+                            decl <- declAt (sites backend txt) earlier
+                            J.Location docUri <$> currentRange remap (declSrc decl)
+                    case imported <|> declared of
+                        Just loc ->
+                            respond (Right (InL (J.Definition (InL loc))))
                         Nothing ->
                             respond (Right (InR (InR J.Null)))
-                        Just decl ->
-                            respond (Right (InL (J.Definition (InL (locationOf docUri (declSrc decl))))))
+
+-- | The names bound around an expression, innermost first.  A @let@ name has
+--   its value, the names around that value, and what the caller wants to know
+--   about the binder.  A function's variable has 'Nothing'.
+newtype Names a = Names [(Text, Maybe (Expr Src Import, Names a, a))]
+
+bindName :: Text -> Maybe (Expr Src Import, a) -> Names a -> Names a
+bindName binder bound outer@(Names names) =
+    Names ((binder, fmap inScope bound) : names)
+  where
+    inScope (value_, about) = (value_, outer, about)
+
+lookupName :: Var -> Names a -> Maybe (Expr Src Import, Names a, a)
+lookupName (V wanted index) (Names names) =
+    case drop index [ bound | (other, bound) <- names, other == wanted ] of
+        bound : _ -> bound
+        [] -> Nothing
 
 -- | A field projection whose root is an import, and the labels from that
 --   import out to the field under the cursor.
 importJump :: Expr Src Import -> (Int, Int) -> Maybe (Import, [Text])
-importJump root pos = go [] root
+importJump root pos = go (Names []) root
   where
     go ctx (Core.Note _ expr) =
         go ctx expr
@@ -233,7 +259,13 @@ importJump root pos = go [] root
         let inAnn = case ann of
                 Just (_, typ) -> go ctx typ
                 Nothing -> Nothing
-        in inAnn <|> go ctx letValue <|> go ((boundName, letValue) : ctx) body
+        in  inAnn
+                <|> go ctx letValue
+                <|> go (bindName boundName (Just (letValue, ())) ctx) body
+    go ctx (Core.Lam _ FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = domain } body) =
+        go ctx domain <|> go (bindName x Nothing ctx) body
+    go ctx (Core.Pi _ x domain codomain) =
+        go ctx domain <|> go (bindName x Nothing ctx) codomain
     go ctx (Core.Field base (FieldSelection (Just Src { srcEnd = labelStart }) fieldLabel (Just Src { srcStart = labelEnd }))) =
         let labelSrc = makeSrcForLabel labelStart labelEnd fieldLabel
         in if srcContains labelSrc pos
@@ -253,28 +285,22 @@ importJump root pos = go [] root
     resolve ctx (Core.Field expr (FieldSelection _ fieldLabel _)) = do
         (imp, path) <- resolve ctx expr
         return (imp, path ++ [fieldLabel])
-    resolve ctx (Core.Var (V varName index)) =
-        resolve ctx =<< lookupBind varName index ctx
+    resolve ctx (Core.Var v) = do
+        (letValue, outer, ()) <- lookupName v ctx
+        resolve outer letValue
     resolve _ _ =
         Nothing
-
-    lookupBind varName index ctx =
-        case [letValue | (bound, letValue) <- ctx, bound == varName] of
-            values | index < length values ->
-                Just (values !! index)
-            _ ->
-                Nothing
 
 -- | Where a field path is bound inside an imported file.
 data ImportedField = Landed Src | Deeper Import [Text]
 
 locateField :: Expr Src Import -> [Text] -> Maybe ImportedField
-locateField expr path = go [] expr path
+locateField expr path = go (Names []) expr path
   where
     go ctx (Core.Note _ inner) remaining =
         go ctx inner remaining
     go ctx (Core.Let Binding { Core.bindingSrc0 = before, Core.variable = boundName, Core.bindingSrc1 = after, Core.value = letValue } body) remaining =
-        go ((boundName, (letValue, binderSrc before after boundName)) : ctx) body remaining
+        go (bindName boundName (Just (letValue, binderSrc before after boundName)) ctx) body remaining
     go ctx (Core.Annot inner _) remaining =
         go ctx inner remaining
     go ctx (Core.RecordLit fields) (fieldLabel : rest) =
@@ -295,13 +321,13 @@ locateField expr path = go [] expr path
                             go ctx fieldValue rest <|> Just (Landed keySrc)
             _ ->
                 Nothing
-    go ctx (Core.Var (V varName index)) remaining =
-        case lookupBind varName index ctx of
-            Just (letValue, decl)
+    go ctx (Core.Var v) remaining =
+        case lookupName v ctx of
+            Just (letValue, outer, decl)
                 | null remaining ->
                     Just (Landed decl)
                 | otherwise ->
-                    go ctx letValue remaining
+                    go outer letValue remaining
             Nothing ->
                 Nothing
     -- The fetched text is itself an import, such as an environment variable
@@ -315,15 +341,9 @@ locateField expr path = go [] expr path
 
     follow ctx followed =
         case denote followed of
-            Core.Var (V varName index) ->
-                Landed . snd <$> lookupBind varName index ctx
-            _ ->
-                Nothing
-
-    lookupBind varName index ctx =
-        case [found | (bound, found) <- ctx, bound == varName] of
-            values | index < length values ->
-                Just (values !! index)
+            Core.Var v -> do
+                (_, _, decl) <- lookupName v ctx
+                return (Landed decl)
             _ ->
                 Nothing
 
@@ -337,110 +357,115 @@ locateField expr path = go [] expr path
 
 openImported :: J.Uri -> Import -> [Text] -> HandlerM (Maybe J.Location)
 openImported docUri imp path = do
-    parentId <- fileIdentifierFromUri docUri
-    bodiesRef <- use importBodies
-    bodies <- liftIO (readIORef bodiesRef)
-    let parentPath = case uriToFilePath docUri of
-            Just file ->
-                takeDirectory file
-            Nothing ->
-                "."
-    openFrom parentPath parentId imp path bodies
+    importer <- fileIdentifierFromUri docUri
+    openFrom importer imp path
 
-openFrom
-    :: FilePath
-    -> FileIdentifier
-    -> Import
-    -> [Text]
-    -> Map.Map Text Text
-    -> HandlerM (Maybe J.Location)
-openFrom parentPath parentId imp path bodies =
-    let found =
-            listToMaybe
-                [ bodyText
-                | key <- importKeys parentPath parentId imp
-                , Just bodyText <- [Map.lookup key bodies]
-                ]
-    in case found of
+-- | The text that ranges into an import refer to, and the location of a span
+--   of that text.
+data ImportSource = ImportSource Text (Src -> HandlerM J.Location)
+
+-- | Go to the field at @path@ inside the import @imp@, written in @importer@.
+openFrom :: FileIdentifier -> Import -> [Text] -> HandlerM (Maybe J.Location)
+openFrom _ (Import _ mode) _ | mode /= Code =
+    return Nothing
+openFrom importer imp@(Import (ImportHashed _ importType_) _) path = do
+    cache <- readImportCache
+    let chained = childImport importer cache imp
+        -- `env:` and `missing` have no directory, so a view of them is
+        -- analysed as part of the file that imported them.
+        inner = case importType_ of
+            Env _ -> importer
+            Missing -> importer
+            _ -> fileIdentifierFromChained chained
+    found <- importSource inner chained imp
+    case found of
         Nothing ->
-            case imp of
-                Import (ImportHashed (Just hash) _) _ -> do
-                    decoded <- liftIO (Import.decodeSemanticCache hash)
-                    case decoded of
+            return Nothing
+        Just (ImportSource contents_ locate) -> do
+            parsedBody <- parseDoc contents_
+            case parsedBody of
+                Left _ ->
+                    return Nothing
+                Right expr ->
+                    case locateField expr path of
+                        Just (Landed src) ->
+                            Just <$> locate src
+                        Just (Deeper nested rest) -> do
+                            nestedLocation <-
+                                if followable nested
+                                    then openFrom inner nested rest
+                                    else return Nothing
+                            case nestedLocation of
+                                Just nested_ ->
+                                    return (Just nested_)
+                                Nothing ->
+                                    Just <$> locate (startSrc expr)
                         Nothing ->
                             return Nothing
-                        Just expr -> do
-                            cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
-                            showImported
-                                parentPath
-                                parentId
-                                imp
-                                (renderDecoded maxOutputSize (cseOptionsFromServerConfig cfg) expr)
-                                path
-                                bodies
-                _ ->
-                    return Nothing
-        Just bodyText ->
-            showImported parentPath parentId imp bodyText path bodies
-
-showImported
-    :: FilePath
-    -> FileIdentifier
-    -> Import
-    -> Text
-    -> [Text]
-    -> Map.Map Text Text
-    -> HandlerM (Maybe J.Location)
-showImported parentPath parentId imp bodyText path bodies = do
-    parsedBody <- parseDoc bodyText
-    case parsedBody of
-        Left _ ->
-            return Nothing
-        Right expr ->
-            case locateField expr path of
-                Just (Landed src) ->
-                    Just <$> openLocated parentPath parentId imp bodyText src
-                Just (Deeper nested rest) -> do
-                    nestedLoc <- openFrom parentPath parentId nested rest bodies
-                    case nestedLoc of
-                        Just loc ->
-                            return (Just loc)
-                        Nothing ->
-                            Just <$> openLocated parentPath parentId imp bodyText (startSrc expr)
-                Nothing ->
-                    return Nothing
-
--- | Keys that may name this import in 'importBodies'.
-importKeys :: FilePath -> FileIdentifier -> Import -> [Text]
-importKeys parentPath parentId imp =
-    importTextKey parentId imp
-        : Core.pretty imp
-        : localKey parentPath imp
-
-localKey :: FilePath -> Import -> [Text]
-localKey parentPath (Import (ImportHashed _ (Local prefix file)) _) =
-    [ Text.pack (normalise (prefixPath prefix </> renderFile file))
-    , Text.pack (takeFileName (renderFile file))
-    ]
   where
-    prefixPath Absolute =
-        "/"
-    prefixPath Home =
-        parentPath
-    prefixPath Here =
-        parentPath
-    prefixPath Parent =
-        parentPath </> ".."
-localKey _ (Import (ImportHashed _ (Remote url)) _) =
-    [Core.pretty (url { headers = Nothing })]
-localKey _ (Import (ImportHashed _ (Env envName)) _) =
-    ["env:" <> envName]
-localKey _ _ =
-    []
+    -- A relative path in an `env:` value is loaded from the server's working
+    -- directory, so there is no file next to the importer to go to.
+    followable (Import (ImportHashed _ (Local prefix _)) _)
+        | Env _ <- importType_ = prefix /= Here && prefix /= Parent
+    followable _ = True
 
-renderFile :: File -> FilePath
-renderFile (File (Directory components) file) =
-    foldl (</>) "" (map Text.unpack (reverse (file : components)))
+-- | A local import is the file itself, as the editor has it.  Anything else is
+--   a read-only 'dhall-import:' view: of the fetched text, or else of the
+--   semantic-cache entry.
+importSource
+    :: FileIdentifier
+    -- ^ What relative imports inside the text are relative to
+    -> Import.Chained
+    -> Import
+    -> HandlerM (Maybe ImportSource)
+importSource inner chained (Import (ImportHashed hash _) _) = do
+    local <- case localImportPath chained of
+        Nothing ->
+            return Nothing
+        Just getPath -> do
+            path <- liftIO (normalise <$> getPath)
+            let uri_ = filePathToUri path
+            inEditor <- tryReadUri uri_
+            onDisk <- case inEditor of
+                Just contents_ ->
+                    return (Just contents_)
+                Nothing -> do
+                    exists <- liftIO (doesFileExist path)
+                    if exists
+                        then Just <$> liftIO (Text.IO.readFile path)
+                        else return Nothing
+            let openFile contents_ =
+                    ImportSource contents_ (return . locationOf uri_)
+            return (fmap openFile onDisk)
+    case local of
+        Just found ->
+            return (Just found)
+        Nothing -> do
+            sourcesRef <- use importSources
+            sources <- liftIO (readIORef sourcesRef)
+            case Map.lookup chained sources >>= Import.resolvedSourceText of
+                Just contents_ ->
+                    return (Just (mirrored "" contents_))
+                Nothing -> do
+                    decoded <- liftIO (maybe (return Nothing) Import.decodeSemanticCache hash)
+                    cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
+                    let cseOpts = cseOptionsFromServerConfig cfg
+                    return
+                        ( fmap
+                            (mirrored " (decoded)" . renderDecoded maxOutputSize cseOpts)
+                            decoded
+                        )
+  where
+    -- Ranges into this text only make sense in this text, so it gets a name
+    -- of its own even when there is also a local file.
+    mirrored suffix contents_ =
+        ImportSource contents_ (publishImport inner title_ contents_)
+      where
+        title_ =
+            Core.pretty (Import.chainedImport (identifierChained inner))
+                <> " "
+                <> Core.pretty (Import.chainedImport chained)
+                <> suffix
 
 startSrc :: Expr Src Import -> Src
 startSrc (Core.Note src _) =
@@ -448,88 +473,21 @@ startSrc (Core.Note src _) =
 startSrc _ =
     Src (Pos.initialPos "<import>") (Pos.initialPos "<import>") ""
 
--- | A local import opens the file itself.  Anything else opens a read-only
---   'dhall-import:' view of the fetched text.  The cache file stays, because
---   the editor reads it through 'dhall/importSource'.
-openLocated
-    :: FilePath
-    -> FileIdentifier
-    -> Import
-    -> Text
-    -> Src
-    -> HandlerM J.Location
-openLocated parentPath parentId imp bodyText src = do
-    mLocal <- liftIO (localImportFile parentPath imp)
-    case mLocal of
-        Just path ->
-            return (locationOf (filePathToUri path) src)
-        Nothing ->
-            publishImport parentPath parentId imp bodyText src
-
-localImportFile :: FilePath -> Import -> IO (Maybe FilePath)
-localImportFile base (Import (ImportHashed _ (Local prefix file)) _) = do
-    rel <- localToPath prefix file
-    return (Just (normalise (base </> rel)))
-localImportFile _ _ =
-    return Nothing
-
-publishImport
-    :: FilePath
-    -> FileIdentifier
-    -> Import
-    -> Text
-    -> Src
-    -> HandlerM J.Location
-publishImport parentPath parentId imp bodyText src = do
-    let key = importTextKey parentId imp
+-- | Write a 'dhall-import:' view and return a location in it.  The cache file
+--   stays, because the editor reads it through 'dhall/importSource'.
+publishImport :: FileIdentifier -> Text -> Text -> Src -> HandlerM J.Location
+publishImport origin title_ bodyText src = do
     dir <- liftIO (getXdgDirectory XdgCache ("dhall-lsp" </> "sources"))
     liftIO (createDirectoryIfMissing True dir)
-    let mirrorName = fileName key
+    let mirrorName = fileName title_
         mirrorPath = dir </> mirrorName
     liftIO (Text.IO.writeFile mirrorPath bodyText)
-    chainsRef <- use importChains
     originsRef <- use mirrorOrigins
-    chains <- liftIO (readIORef chainsRef)
-    let lookedUp =
-            listToMaybe
-                [ chained
-                | candidate <- importKeys parentPath parentId imp
-                , Just chained <- [Map.lookup candidate chains]
-                ]
-        -- `env:` and `missing` do not keep the directory of the file that
-        -- imported them, so a relative path in the mirror would resolve from
-        -- the server's working directory.  Keep that file as the origin.
-        origin = case imp of
-            Import (ImportHashed _ (Env _)) _ ->
-                Just (identifierChained parentId)
-            Import (ImportHashed _ Missing) _ ->
-                Just (identifierChained parentId)
-            _ ->
-                lookedUp
-    case origin of
-        Just chained ->
-            liftIO $
-                modifyIORef' originsRef $
-                    Map.insert mirrorName chained . Map.insert mirrorPath chained
-        Nothing ->
-            return ()
+    liftIO $
+        modifyIORef' originsRef $
+              Map.insert mirrorName (identifierChained origin)
+            . Map.insert mirrorPath (identifierChained origin)
     return (locationOf (J.Uri ("dhall-import:///" <> Text.pack mirrorName)) src)
-
-renderDecoded :: Int -> Maybe Core.CSEOptions -> Core.Expr Void Void -> Text
-renderDecoded maxOutputSize cseOpts expr =
-    let noted =
-            Core.prettyWithCSE cseOpts (Core.renote expr :: Expr Src Void)
-        doc = Pretty.prettyCharacterSet Pretty.Unicode noted
-    in case Bounded.prettyBounded maxOutputSize doc of
-        Bounded.Complete rendered ->
-            rendered
-        Bounded.Truncated rendered ->
-            rendered
-
-fileName :: Text -> FilePath
-fileName key =
-    show (foldl (\n c -> n * 33 + fromEnum c) (5381 :: Int) (Text.unpack key))
-        ++ ".dhall"
 
 referencesHandler :: Handlers HandlerM
 referencesHandler =
@@ -537,17 +495,18 @@ referencesHandler =
         handleErrorWithDefault respond (InR J.Null) do
             let docUri = request ^. params . textDocument . uri
                 pos = posOf (request ^. params . position)
-            txt <- sourceForNav docUri =<< readUri docUri
+            (txt, remap) <- sourceForNav docUri =<< readUri docUri
             backend <- askParserImplementation
             let found = sites backend txt
-            case declAt found pos of
+            case declAt found =<< toEarlier remap pos of
                 Nothing ->
                     respond (Right (InR J.Null))
                 Just decl ->
                     let locations =
-                            [ locationOf docUri src
+                            [ J.Location docUri range_
                             | ScopeFragment src scopeKind <- found
                             , sameDecl decl (ScopeFragment src scopeKind)
+                            , Just range_ <- [currentRange remap src]
                             ]
                     in respond (Right (InL locations))
 
@@ -557,20 +516,21 @@ highlightHandler =
         handleErrorWithDefault respond (InR J.Null) do
             let docUri = request ^. params . textDocument . uri
                 pos = posOf (request ^. params . position)
-            txt <- sourceForNav docUri =<< readUri docUri
+            (txt, remap) <- sourceForNav docUri =<< readUri docUri
             backend <- askParserImplementation
             let found = sites backend txt
-            case declAt found pos of
+            case declAt found =<< toEarlier remap pos of
                 Nothing ->
                     respond (Right (InR J.Null))
                 Just decl ->
                     let highlights =
                             [ J.DocumentHighlight
-                                { _range = srcToRange src
+                                { _range = range_
                                 , _kind = Just J.DocumentHighlightKind_Read
                                 }
                             | ScopeFragment src scopeKind <- found
                             , sameDecl decl (ScopeFragment src scopeKind)
+                            , Just range_ <- [currentRange remap src]
                             ]
                     in respond (Right (InL highlights))
 
@@ -587,26 +547,29 @@ renameHandler =
             case declAt found pos of
                 Nothing ->
                     respond (Right (InR J.Null))
-                Just decl -> do
-                    let renameEdits =
-                            [ J.TextEdit
-                                { _range = srcToRange src
-                                , _newText = replacement
-                                }
-                            | ScopeFragment src scopeKind <- found
-                            , sameDecl decl (ScopeFragment src scopeKind)
-                            ]
-                        _changes = Just (Map.singleton docUri renameEdits)
-                        _documentChanges = Nothing
-                        _changeAnnotations = Nothing
-                    respond (Right (InL J.WorkspaceEdit {..}))
+                Just decl ->
+                    case renameEdits backend txt decl replacement of
+                        Left refusal ->
+                            throwE (Warning, refusal)
+                        Right changed -> do
+                            let textEdits_ =
+                                    [ J.TextEdit
+                                        { _range = rangeToJSON range_
+                                        , _newText = new
+                                        }
+                                    | (range_, new) <- changed
+                                    ]
+                                _changes = Just (Map.singleton docUri textEdits_)
+                                _documentChanges = Nothing
+                                _changeAnnotations = Nothing
+                            respond (Right (InL J.WorkspaceEdit {..}))
 
 symbolsHandler :: Handlers HandlerM
 symbolsHandler =
     LSP.requestHandler SMethod_TextDocumentDocumentSymbol \request respond ->
         handleErrorWithDefault respond (InR (InR J.Null)) do
             let docUri = request ^. params . textDocument . uri
-            txt <- sourceForNav docUri =<< readUri docUri
+            (txt, remap) <- sourceForNav docUri =<< readUri docUri
             backend <- askParserImplementation
             let infos =
                     [ J.SymbolInformation
@@ -614,10 +577,11 @@ symbolsHandler =
                         , _kind = J.SymbolKind_Variable
                         , _tags = Nothing
                         , _deprecated = Nothing
-                        , _location = locationOf docUri src
+                        , _location = J.Location docUri range_
                         , _containerName = Nothing
                         }
                     | ScopeFragment _ (NameDeclaration (NameDecl src boundName _)) <- sites backend txt
+                    , Just range_ <- [currentRange remap src]
                     ]
             respond (Right (InL infos))
 
@@ -626,13 +590,30 @@ foldingHandler =
     LSP.requestHandler SMethod_TextDocumentFoldingRange \request respond ->
         handleErrorWithDefault respond (InR J.Null) do
             let docUri = request ^. params . textDocument . uri
-            txt <- sourceForNav docUri =<< readUri docUri
+            (txt, remap) <- sourceForNav docUri =<< readUri docUri
             parsed <- parseDoc txt
             case parsed of
                 Left _ ->
                     respond (Right (InR J.Null))
                 Right expr ->
-                    respond (Right (InL (foldRanges expr)))
+                    respond (Right (InL (mapMaybe (currentFold remap) (foldRanges expr))))
+
+-- | Move a folding range of the navigation text into the buffer.
+currentFold :: Remap -> J.FoldingRange -> Maybe J.FoldingRange
+currentFold Remap{ toCurrent } fold_ = do
+    let point lineNumber column =
+            (fromIntegral lineNumber, maybe 0 fromIntegral column)
+    Range (firstLine, firstColumn) (lastLine, lastColumn) <-
+        toCurrent
+            (Range
+                (point (fold_ ^. startLine) (fold_ ^. startCharacter))
+                (point (fold_ ^. endLine) (fold_ ^. endCharacter)))
+    return fold_
+        { J._startLine = fromIntegral firstLine
+        , J._startCharacter = Just (fromIntegral firstColumn)
+        , J._endLine = fromIntegral lastLine
+        , J._endCharacter = Just (fromIntegral lastColumn)
+        }
 
 foldRanges :: Expr Src a -> [J.FoldingRange]
 foldRanges expr = dedupe (go expr')
@@ -743,17 +724,22 @@ semanticTokensHandler =
     LSP.requestHandler SMethod_TextDocumentSemanticTokensFull \request respond ->
         handleErrorWithDefault respond (InR J.Null) do
             let docUri = request ^. params . textDocument . uri
-            txt <- sourceForNav docUri =<< readUri docUri
+            (txt, remap) <- sourceForNav docUri =<< readUri docUri
             backend <- askParserImplementation
-            let encoded = encodeNameTokens (sites backend txt)
+            let encoded =
+                    encodeNameTokens
+                        [ range_
+                        | ScopeFragment src _ <- sites backend txt
+                        , Just range_ <- [currentRange remap src]
+                        ]
                 tokens = J.SemanticTokens { _resultId = Nothing, _data_ = encoded }
             respond (Right (InL tokens))
 
-encodeNameTokens :: [ScopeFragment a] -> [J.UInt]
+encodeNameTokens :: [J.Range] -> [J.UInt]
 encodeNameTokens = snd . foldl step ((0, 0), [])
   where
-    step ((prevLine, prevCol), acc) (ScopeFragment src _) =
-        let J.Range (J.Position tokenLine tokenCol) (J.Position _ endCol) = srcToRange src
+    step ((prevLine, prevCol), acc) tokenRange =
+        let J.Range (J.Position tokenLine tokenCol) (J.Position _ endCol) = tokenRange
             lineDelta = tokenLine - prevLine
             deltaCol = if lineDelta == 0 then tokenCol - prevCol else tokenCol
             len = if endCol >= tokenCol then endCol - tokenCol else 1
@@ -1565,12 +1551,14 @@ rangesMeet (J.Range startPos endPos) (Range left right) =
             (fromIntegral lineNo, fromIntegral col)
     in point startPos <= right && left <= point endPos
 
-watchedFilesHandler :: Handlers HandlerM
-watchedFilesHandler =
-    LSP.notificationHandler SMethod_WorkspaceDidChangeWatchedFiles \_ -> do
+watchedFilesHandler :: EvaluateSettings -> Handlers HandlerM
+watchedFilesHandler evalSettings =
+    LSP.notificationHandler SMethod_WorkspaceDidChangeWatchedFiles \notification -> do
         -- A file outside the editor changed. Drop cached imports so the next
-        -- analysis reads them again.
-        modifyImportCache (const emptyCache)
+        -- analysis reads them again, and recheck the documents that import it.
+        modifySharedCache resetShared
+        filesChanged evalSettings
+            [ change_ ^. uri | change_ <- notification ^. params . changes ]
 
 -- | `dhall/importSource`: contents of a decoded cached import, or a directory
 --   listing of the on-disk mirror.  Editors that do not opt into

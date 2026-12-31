@@ -13,6 +13,7 @@ module Dhall.Import.Chain
     , chainedChangeMode
     , chainImport
     , chainImportQuietly
+    , resolvedChild
     , rejectRemoteImport
     ) where
 
@@ -180,14 +181,20 @@ chainImport (Chained parent) child = do
 chainImportQuietly :: Chained -> Import -> StateT Status IO Chained
 chainImportQuietly parent child = do
     Status { _importChainAliases } <- State.get
-    let unresolved = Chained (canonicalize (chainedImport parent <> child))
-    return
-        ( case Dhall.Map.lookup unresolved _importChainAliases of
-            Just resolved ->
-                resolved
-            Nothing ->
-                unresolved
-        )
+    return (resolvedChild _importChainAliases parent child)
+
+-- | The identity resolution gave @child@ inside @parent@, given the header
+--   aliases it recorded in '_importChainAliases'.
+resolvedChild
+    :: Dhall.Map.Map Chained Chained -> Chained -> Import -> Chained
+resolvedChild aliases parent child =
+    case Dhall.Map.lookup unresolved aliases of
+        Just resolved ->
+            resolved
+        Nothing ->
+            unresolved
+  where
+    unresolved = Chained (canonicalize (chainedImport parent <> child))
 
 -- | Fail a URL import that would fetch when 'RejectRemoteImports' is set.
 --

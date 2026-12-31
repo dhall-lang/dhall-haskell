@@ -3,6 +3,7 @@
 {-# LANGUAGE NamedFieldPuns      #-}
 {-# LANGUAGE OverloadedStrings   #-}
 {-# LANGUAGE RecordWildCards     #-}
+{-# LANGUAGE TypeApplications    #-}
 
 {-# OPTIONS_GHC -Wall #-}
 
@@ -15,6 +16,7 @@ module Dhall.Import.Errors
     , MissingEnvironmentVariable (..)
     , MissingImports (..)
     , throwMissingImport
+    , isInputError
     , EnclosingImportFailed (..)
     , plainShowImportError
     , CannotImportHTTPURL (..)
@@ -24,12 +26,20 @@ module Dhall.Import.Errors
     , ImportResolutionDisabled (..)
     ) where
 
-import Control.Exception          (Exception, SomeException, toException)
+import Control.Exception
+    ( Exception
+    , IOException
+    , SomeException
+    , fromException
+    , toException
+    )
 import Control.Monad.Catch        (MonadCatch, throwM)
 import Data.List.NonEmpty         (NonEmpty)
+import Data.Maybe                 (isJust)
 import Data.Text                  (Text)
+import Data.Text.Encoding.Error   (UnicodeException)
 import Data.Typeable              (Typeable)
-import Dhall.Import.Types         (Chained, HTTPHeader)
+import Dhall.Import.Types         (Chained, HTTPHeader, PrettyHttpException)
 import Dhall.Syntax               (Import)
 
 import qualified Data.List.NonEmpty          as NonEmpty
@@ -160,6 +170,19 @@ data EnclosingImportFailed = EnclosingImportFailed
     deriving (Show, Typeable)
 
 instance Exception EnclosingImportFailed
+
+-- | Whether an exception escaping an import means that the imported input
+--   could not be read, fetched or decoded.
+--
+--   These are not wrapped in 'MissingImports', so @?@ does not recover from
+--   them.  A caller collecting every import error can still report one against
+--   the import that raised it.  Cancellation and internal failures are never
+--   input errors.
+isInputError :: SomeException -> Bool
+isInputError e =
+        isJust (fromException @IOException e)
+    ||  isJust (fromException @UnicodeException e)
+    ||  isJust (fromException @PrettyHttpException e)
 
 -- | Render an import error without ANSI colour codes.
 --

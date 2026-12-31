@@ -17,7 +17,6 @@ import Control.Monad.IO.Class        (liftIO)
 import Data.Aeson                    (fromJSON)
 import Data.Default
 import Dhall                         (EvaluateSettings, defaultEvaluateSettings)
-import Dhall.LSP.Backend.Dhall       (emptyCache)
 import Dhall.LSP.Features            (featureHandlers)
 import Dhall.LSP.Handlers
     ( cancelationHandler
@@ -31,7 +30,7 @@ import Dhall.LSP.Handlers
     , hoverHandler
     , initializedHandler
     , setTraceHandler
-    , refreshAfterParserChange
+    , refreshAfterSettingsChange
     , textDocumentChangeHandler
     , workspaceChangeConfigurationHandler
     )
@@ -56,7 +55,6 @@ import qualified Control.Monad.Trans.Except       as Except
 import qualified Control.Monad.Trans.State.Strict as State
 import qualified Data.Aeson                       as Aeson
 import qualified Data.IORef                       as IORef
-import qualified Data.Map.Strict                  as Map
 import qualified Data.Text                        as Text
 import qualified Dhall
 import qualified Dhall.Util                       as Util
@@ -81,33 +79,26 @@ runWith baseSettings = withLogger $ \ioLogger fileLog -> do
               (\existing phase msg -> existing phase msg >> fileLog phase msg)
               baseSettings
 
-  errorStore <- IORef.newIORef Map.empty
-  documentStore <- IORef.newIORef Map.empty
   envRef <- IORef.newIORef Nothing
-  negative <- IORef.newIORef Map.empty
-  bodies <- IORef.newIORef Map.empty
-  chains <- IORef.newIORef Map.empty
-  origins <- IORef.newIORef Map.empty
-  importCache <- IORef.newIORef emptyCache
-  -- Last 'megaparsec' value applied to the import cache.  The first client
-  -- config is compared with the default, which is off.
-  parserChoice <- IORef.newIORef False
-  state <-
-      MVar.newMVar
-          (initialState importCache errorStore documentStore envRef negative bodies chains origins)
+  state <- MVar.newMVar =<< initialState envRef
 
   let defaultConfig = def
+
+  -- The settings that change what resolving a file produces, as last applied
+  -- to the import cache.
+  let resolutionSettings config = (megaparsec config, noRemote config)
+  applied <- IORef.newIORef (resolutionSettings defaultConfig)
 
 #if MIN_VERSION_lsp(2,2,0)
   let configSection = "dhall"
 
   -- The library stores the new config before this runs, so a recheck sees it.
   let onConfigChange newConfig = do
-          let useMegaparsec = megaparsec newConfig
-          previous <- liftIO $ IORef.atomicModifyIORef' parserChoice $ \old ->
-              (useMegaparsec, old)
-          when (previous /= useMegaparsec) $
-              refreshAfterParserChange settings
+          let chosen = resolutionSettings newConfig
+          previous <- liftIO $ IORef.atomicModifyIORef' applied $ \old ->
+              (chosen, old)
+          when (previous /= chosen) $
+              refreshAfterSettingsChange settings
 
   let parseConfig = parseServerConfig
 #else
@@ -168,7 +159,7 @@ runWith baseSettings = withLogger $ \ioLogger fileLog -> do
             IORef.writeIORef envRef (Just environment)
             -- Take a snapshot and release the lock before the handler runs,
             -- so one request does not block the others. The document store
-            -- is an IORef shared by every snapshot.
+            -- is shared by every snapshot.
             oldState <- MVar.readMVar state
             outcome <- Exception.try $ LSP.runLspT environment do
                 (e, newState) <- State.runStateT (Except.runExceptT handler) oldState

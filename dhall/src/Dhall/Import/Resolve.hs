@@ -52,6 +52,7 @@ import Dhall.Import.Errors
     , Imported (..)
     , MissingImports (..)
     , ReferentiallyOpaque (..)
+    , isInputError
     , throwMissingImport
     )
 import Dhall.Import.Fetch
@@ -642,8 +643,18 @@ In any expression `p ? q` the opportunistic caching rule says:
               if _importErrorMode == CollectErrors && not _insideImportAlt
                   then substitutePlaceholder a b es >>= both
                   else throwM (SourcedException a (MissingImports es))
+      -- Reading, fetching and decoding failures are not 'MissingImports',
+      -- so outside 'CollectErrors' they propagate unchanged.
+      let collectInputError (failure :: SomeException) = do
+              Status { _importErrorMode, _insideImportAlt } <- State.get
+              if _importErrorMode == CollectErrors && not _insideImportAlt
+                      && isInputError failure
+                  then substitutePlaceholder a b [failure] >>= both
+                  else throwM failure
 
-      (do
+      -- A handler written after a lambda becomes part of the lambda's body,
+      -- so this one is applied from the outside to cover the whole resolution.
+      handle collectInputError $ (do
           Status { _resolvingAltSrc = savedAltSrc } <- State.get
           case Core.shallowDenote b of
               ImportAlt _ _ ->

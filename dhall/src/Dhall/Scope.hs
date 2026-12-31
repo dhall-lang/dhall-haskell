@@ -21,6 +21,7 @@ module Dhall.Scope
     , scopeFragments
     , bindingLabel
     , makeSrcForLabel
+    , forallNameSrc
     ) where
 
 import Control.Monad.Trans.Writer.Strict (Writer)
@@ -34,6 +35,7 @@ import Dhall.Core
     , RecordField (..)
     , Var (..)
     )
+import Dhall.Parser.Combinators (Parser (..))
 import Dhall.Src (Src (..))
 import Text.Megaparsec.Pos (SourcePos (..))
 
@@ -44,7 +46,9 @@ import qualified Data.Text as Text
 import qualified Dhall.Context as Context
 import qualified Dhall.Core as Core
 import qualified Dhall.Map as Map
+import qualified Dhall.Parser.Token as Token
 import qualified Lens.Micro as Lens
+import qualified Text.Megaparsec as Megaparsec
 import qualified Text.Megaparsec.Pos as SourcePos
 
 -- | What a binder denotes, for field navigation.
@@ -90,6 +94,28 @@ getSourceColumn = SourcePos.unPos . SourcePos.sourceColumn
 
 getSourceLine :: SourcePos -> Int
 getSourceLine = SourcePos.unPos . SourcePos.sourceLine
+
+-- | The span of the binder's name in the source of a function type written
+--   @forall (name : type) → …@.  A plain arrow names nothing, so this is
+--   'Nothing' for @type → …@.
+forallNameSrc :: Src -> Maybe Src
+forallNameSrc (Src start _ text) =
+    Megaparsec.parseMaybe (unParser parser) text
+  where
+    parser = do
+        Megaparsec.updateParserState $ \state ->
+            let posState = (Megaparsec.statePosState state)
+                    { Megaparsec.pstateSourcePos = start }
+            in  state { Megaparsec.statePosState = posState }
+        _ <- Token._forall
+        Token.whitespace
+        Token._openParens
+        Token.whitespace
+        nameStart <- Megaparsec.getSourcePos
+        (nameText, _) <- Megaparsec.match Token.label
+        nameEnd <- Megaparsec.getSourcePos
+        _ <- Megaparsec.takeRest
+        return (Src nameStart nameEnd nameText)
 
 -- | Every declaration and use in @expr@, in source order.
 --
@@ -147,18 +173,20 @@ scopeFragments expr =
             Writer.tell [ScopeFragment nameSrc (NameDeclaration nameDecl)]
             infer (Context.insert name nameDecl context) expr'
 
-        -- The binder name has no span of its own.  Uses still resolve, and
-        -- the declaration span is the whole @forall@ when it is wrapped in a
-        -- 'Note' (handled below).
+        -- Without a source span the binder can still be referred to, but
+        -- there is no declaration to report.
         Pi _ name ty body -> do
             _ <- infer context ty
             infer (Context.insert name (synthetic name NoInfo) context) body
 
-        Note src (Pi _ name ty body) -> do
-            _ <- infer context ty
-            let nameDecl = NameDecl src name NoInfo
-            Writer.tell [ScopeFragment src (NameDeclaration nameDecl)]
-            infer (Context.insert name nameDecl context) body
+        -- Only @forall@ writes the binder's name.  A plain arrow still binds
+        -- @_@, so it is treated like a 'Pi' without a span.
+        Note src (Pi _ name ty body)
+            | Just nameSrc <- forallNameSrc src -> do
+                _ <- infer context ty
+                let nameDecl = NameDecl nameSrc name NoInfo
+                Writer.tell [ScopeFragment nameSrc (NameDeclaration nameDecl)]
+                infer (Context.insert name nameDecl context) body
 
         Field e (FieldSelection (Just Src{srcEnd = posStart}) label (Just Src{srcStart = posEnd})) -> do
             fields <- do
