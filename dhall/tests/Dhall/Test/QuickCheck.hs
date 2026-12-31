@@ -74,6 +74,7 @@ import Test.QuickCheck
     , Property
     , genericShrink
     , suchThat
+    , (.&&.)
     , (===)
     , (==>)
     )
@@ -83,7 +84,6 @@ import Test.Tasty.QuickCheck     (QuickCheckTests (..))
 import Text.Megaparsec           (Pos, SourcePos (..))
 
 import qualified Control.Spoon
-import qualified Data.Char
 import qualified Data.Foldable         as Foldable
 import qualified Data.HashMap.Strict   as HashMap
 import qualified Data.HashSet
@@ -508,12 +508,28 @@ instance Arbitrary ImportType where
         Test.QuickCheck.oneof
             [ do  prefix <- arbitrary
 
-                  let nonEmptyText =
-                          fmap Text.pack (Test.QuickCheck.listOf1 arbitrary)
+                  -- Only emit path components the grammar can print back.
+                  -- A raw `"` or `/` inside a quoted component closes early
+                  -- and can reparse as a different expression.
+                  let pathComponent =
+                          Test.QuickCheck.oneof
+                              [ fmap Text.pack
+                                  ( Test.QuickCheck.listOf1
+                                      ( Test.QuickCheck.arbitrary
+                                          `suchThat` Dhall.Core.pathCharacter
+                                      )
+                                  )
+                              , fmap Text.pack
+                                  ( Test.QuickCheck.listOf1
+                                      ( Test.QuickCheck.arbitrary
+                                          `suchThat` Dhall.Core.quotedPathCharacter
+                                      )
+                                  )
+                              ]
 
-                  components <- Test.QuickCheck.listOf nonEmptyText
+                  components <- Test.QuickCheck.listOf pathComponent
 
-                  file <- nonEmptyText
+                  file <- pathComponent
 
                   let directory = Directory{ components }
 
@@ -521,9 +537,45 @@ instance Arbitrary ImportType where
 
                   return (Local prefix path)
             , lift1 Remote
-            , lift1 Env
+            , Env <$> genEnvironmentVariable
             , lift0 Missing
             ]
+      where
+        genEnvironmentVariable = do
+            let bashChar =
+                    Test.QuickCheck.frequency
+                        [ (26, chooseCharacter ('A', 'Z'))
+                        , (26, chooseCharacter ('a', 'z'))
+                        , (10, chooseCharacter ('0', '9'))
+                        , ( 2, pure '_')
+                        ]
+
+            let posixChar =
+                    Test.QuickCheck.frequency
+                        [ ( 80
+                          , Test.QuickCheck.arbitrary
+                                `suchThat` \c ->
+                                    '\x20' <= c && c <= '\x7E' && c /= '='
+                          )
+                        , ( 10
+                          , Test.QuickCheck.elements "\a\b\f\n\r\t\v"
+                          )
+                        ]
+
+            Test.QuickCheck.oneof
+                [ do
+                    first <-
+                        Test.QuickCheck.frequency
+                            [ (26, chooseCharacter ('A', 'Z'))
+                            , (26, chooseCharacter ('a', 'z'))
+                            , ( 2, pure '_')
+                            ]
+
+                    rest <- Test.QuickCheck.listOf bashChar
+
+                    return (Text.pack (first : rest))
+                , fmap Text.pack (Test.QuickCheck.listOf1 posixChar)
+                ]
 
     shrink = genericShrink
 
@@ -557,13 +609,11 @@ instance Arbitrary URL where
     arbitrary = do
         scheme <- arbitrary
 
-        -- TODO: the authority generator could be more precise, but it currently
-        -- seems good enough.
-        let validAuthorityChar =
-                arbitrary `suchThat` \ch ->
-                    not (Data.Char.isSpace ch) && not (Data.Char.isPunctuation ch)
-
-        authority <- Text.pack <$> Test.QuickCheck.listOf validAuthorityChar
+        -- Match the URL authority grammar so a formatted import reparses as
+        -- the same remote URL.  Characters such as `|` and `+` are neither
+        -- spaces nor punctuation, but they terminate the authority and can
+        -- leave a still-parseable remainder (`||`, `+`, `++`).
+        authority <- genAuthority
 
         let validPChar =
                 Test.QuickCheck.frequency
@@ -597,6 +647,47 @@ instance Arbitrary URL where
         headers <- arbitrary
 
         return URL{..}
+      where
+        alnumChar =
+            Test.QuickCheck.frequency
+                [ (26, chooseCharacter ('A', 'Z'))
+                , (26, chooseCharacter ('a', 'z'))
+                , (10, chooseCharacter ('0', '9'))
+                ]
+
+        -- domain-label = alphanum+ ("-"+ alphanum+)*
+        domainLabel = do
+            start <- Test.QuickCheck.listOf1 alnumChar
+
+            rest <- Test.QuickCheck.listOf $ do
+                hyphens <- Test.QuickCheck.listOf1 (pure '-')
+
+                more <- Test.QuickCheck.listOf1 alnumChar
+
+                return (hyphens ++ more)
+
+            return (Text.pack (start ++ concat rest))
+
+        genAuthority = do
+            labels <- Test.QuickCheck.listOf1 domainLabel
+
+            trailingDot <- arbitrary
+
+            port <-
+                Test.QuickCheck.oneof
+                    [ pure ""
+                    , do
+                        digits <-
+                            Test.QuickCheck.listOf (chooseCharacter ('0', '9'))
+
+                        return (":" <> Text.pack digits)
+                    ]
+
+            return
+                (  Text.intercalate "." labels
+                <> (if trailingDot then "." else "")
+                <> port
+                )
 
     shrink _ = []
 
@@ -744,6 +835,37 @@ idempotenceTest characterSet header expr =
         Import (ImportHashed _ (Remote (URL { headers = Just _ }))) _ -> True
         _                                                             -> False
 
+-- | Generated remote imports must reparse as the same URL.  A too-loose
+-- authority generator can print text that still parses, but as a different
+-- expression, which is how @Formatting should be idempotent@ failed.
+generatedRemoteImportFormatRoundtrip :: URL -> Property
+generatedRemoteImportFormatRoundtrip url0 =
+        case Parser.exprAndHeaderFromText mempty once of
+            Left _ ->
+                Test.QuickCheck.counterexample (Text.unpack once) False
+            Right (_, parsed) ->
+                    denoted parsed === denoted expr
+                .&&. format Unicode (Header "", parsed) === once
+  where
+    url = url0 { headers = Nothing }
+
+    expr :: Expr Src Import
+    expr =
+        Embed
+            (Import
+                (ImportHashed
+                    { hash = Nothing
+                    , importType = Remote url
+                    }
+                )
+                Code
+            )
+
+    denoted :: Expr Src Import -> Expr Void Import
+    denoted = Dhall.Core.denote
+
+    once = format Unicode (Header "", expr)
+
 tests :: TestTree
 tests =
     testProperties'
@@ -793,6 +915,10 @@ tests =
         , ( "Formatting should be idempotent"
           , Test.QuickCheck.property idempotenceTest
           , adjustQuickCheckTests 10000
+          )
+        , ( "Generated remote imports should parse and format idempotently"
+          , Test.QuickCheck.property generatedRemoteImportFormatRoundtrip
+          , adjustQuickCheckTests 1000
           )
         ]
 

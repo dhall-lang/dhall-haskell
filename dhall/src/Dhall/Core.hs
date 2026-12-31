@@ -78,6 +78,7 @@ module Dhall.Core (
     , reservedIdentifiers
     , escapeText
     , pathCharacter
+    , quotedPathCharacter
     , throws
     , Eval.textShow
     , censorExpression

@@ -668,13 +668,31 @@ preserveSource  _                             = Nothing
 escapeEnvironmentVariable :: Text -> Text
 escapeEnvironmentVariable t
   | validBashEnvVar t = t
-  | otherwise         = "\"" <> escapeText_ t <> "\""
+  | otherwise         = "\"" <> escapePosixEnvironmentVariable t <> "\""
   where
     validBashEnvVar v = case Text.uncons v of
         Nothing      -> False
         Just (c, v') ->
                 (alpha c || c == '_')
             &&  Text.all (\c' -> alphaNum c' || c' == '_') v'
+
+-- Quoted environment variables follow the POSIX grammar, which allows `$`
+-- unescaped.  Text-literal escaping would emit `\$`, and the env parser
+-- rejects that sequence.
+escapePosixEnvironmentVariable :: Text -> Text
+escapePosixEnvironmentVariable = Text.concatMap adapt
+  where
+    adapt c
+        | c == '"'  = "\\\""
+        | c == '\\' = "\\\\"
+        | c == '\a' = "\\a"
+        | c == '\b' = "\\b"
+        | c == '\f' = "\\f"
+        | c == '\n' = "\\n"
+        | c == '\r' = "\\r"
+        | c == '\t' = "\\t"
+        | c == '\v' = "\\v"
+        | otherwise = Text.singleton c
 
 {-  There is a close correspondence between the pretty-printers in 'prettyCharacterSet'
     and the sub-parsers in 'Dhall.Parser.Expression.parsers'.  Most pretty-printers are

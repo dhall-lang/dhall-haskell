@@ -1,5 +1,8 @@
 1.42.4
 
+* Formatting preserves quoted environment variables that contain `$`, and
+  quoted paths or URL authorities that the grammar cannot represent no longer
+  reprint as a different parseable expression.
 * Print-time CSE keeps a reconstructible identity for every interned shape.
   Lambda keys include the binder name, union keys record which labels carry
   a payload, and doubles are identified by their bits so `+0.0` and `-0.0`

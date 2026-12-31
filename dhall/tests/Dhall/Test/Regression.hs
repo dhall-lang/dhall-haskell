@@ -7,7 +7,21 @@ module Dhall.Test.Regression where
 
 import Data.Either.Validation (Validation (..))
 import Data.Void              (Void)
-import Dhall.Core             (Expr (..), Import, RecordField (..), ReifiedNormalizer (..), Var (..))
+import Dhall.Core
+    ( Directory (..)
+    , Expr (..)
+    , File (..)
+    , FilePrefix (..)
+    , Import (..)
+    , ImportHashed (..)
+    , ImportMode (..)
+    , ImportType (..)
+    , RecordField (..)
+    , ReifiedNormalizer (..)
+    , Scheme (..)
+    , URL (..)
+    , Var (..)
+    )
 import Dhall.Import           (Imported, MissingImports (..))
 import Dhall.Parser           (Header (..), SourcedException (..), Src (..))
 import Dhall.Pretty           (CharacterSet (..))
@@ -63,6 +77,13 @@ tests =
         , unnamedFields
         , trailingSpaceAfterStringLiterals
         , formattingIdempotentWithCommentWhitespace
+        , formattingRemoteImportFromIdempotenceCounterexample
+        , formattingQuotedEnvironmentVariableDollar
+        , formattingQuotedEnvironmentVariableEscapes
+        , formattingLocalPathWithSpaces
+        , formattingUnrepresentableLocalPathDoesNotReparse
+        , formattingInvalidUrlAuthorityDoesNotReparseAsOperator
+        , formattingIpv6Url
         , Dhall.Test.Regression.TextReplaceNoop.tests
         , largeNaturalLiteralParsing
         , largeNaturalHexadecimalParsing
@@ -403,6 +424,152 @@ commentFormatIdempotent name expr =
         headerAndExpr <- Dhall.Core.throws (Dhall.Parser.exprAndHeaderFromText mempty once)
         Format.format Unicode headerAndExpr @?= once
     )
+
+-- The CI counterexample used authority @b||@, which the URL grammar rejects.
+-- After formatting, that text reparses as Prefer.  The same path with a valid
+-- domain authority must round-trip.
+formattingRemoteImportFromIdempotenceCounterexample :: TestTree
+formattingRemoteImportFromIdempotenceCounterexample =
+    Test.Tasty.HUnit.testCase
+        "remote import path from formatting idempotence counterexample"
+        (do
+            let source =
+                    "http://b/!i:72&V!DbBcVb/2$$V*/wpa./z0.BiTe0jG_8/Ia0w22/vQyH~S7Sz_=EesHkG*Hfi&/I3JKV$:F.r/BgWf/p~fbIA$H4-h:gYHs'/QVk@BJhat as Text\n"
+
+            headerAndExpr <-
+                Dhall.Core.throws (Dhall.Parser.exprAndHeaderFromText mempty source)
+
+            let once = Format.format Unicode headerAndExpr
+
+            headerAndExpr' <-
+                Dhall.Core.throws (Dhall.Parser.exprAndHeaderFromText mempty once)
+
+            Format.format Unicode headerAndExpr' @?= once
+        )
+
+formatSource :: Data.Text.Text -> IO Data.Text.Text
+formatSource source = do
+    headerAndExpr <-
+        Dhall.Core.throws (Dhall.Parser.exprAndHeaderFromText mempty source)
+
+    return (Format.format Unicode headerAndExpr)
+
+assertFormatRoundtrip :: Data.Text.Text -> IO ()
+assertFormatRoundtrip source = do
+    once <- formatSource source
+
+    headerAndExpr <-
+        Dhall.Core.throws (Dhall.Parser.exprAndHeaderFromText mempty once)
+
+    Format.format Unicode headerAndExpr @?= once
+
+formattingQuotedEnvironmentVariableDollar :: TestTree
+formattingQuotedEnvironmentVariableDollar =
+    Test.Tasty.HUnit.testCase
+        "quoted environment variable containing $"
+        (do
+            once <- formatSource "env:\"FOO$BAR\"\n"
+
+            Test.Tasty.HUnit.assertBool
+                "formatted env import should keep $ unescaped"
+                (Data.Text.isInfixOf "FOO$BAR" once)
+
+            Test.Tasty.HUnit.assertBool
+                "formatted env import should not emit \\$"
+                (not (Data.Text.isInfixOf "\\$" once))
+
+            assertFormatRoundtrip once
+        )
+
+formattingQuotedEnvironmentVariableEscapes :: TestTree
+formattingQuotedEnvironmentVariableEscapes =
+    Test.Tasty.HUnit.testCase
+        "quoted environment variable escapes"
+        (assertFormatRoundtrip "env:\"A\\\"B\\\\C\\a\\b\\f\\n\\r\\t\\v\"\n")
+
+formattingLocalPathWithSpaces :: TestTree
+formattingLocalPathWithSpaces =
+    Test.Tasty.HUnit.testCase
+        "local path component containing spaces"
+        (assertFormatRoundtrip "./\"foo bar\"/baz\n")
+
+formattingUnrepresentableLocalPathDoesNotReparse :: TestTree
+formattingUnrepresentableLocalPathDoesNotReparse =
+    Test.Tasty.HUnit.testCase
+        "unrepresentable local path does not reparse as another expression"
+        (do
+            let expr :: Expr Src Import
+                expr =
+                    Embed
+                        ( Import
+                            ( ImportHashed
+                                { hash = Nothing
+                                , importType =
+                                    Local Here (File (Directory []) "foo\" || ./bar")
+                                }
+                            )
+                            Code
+                        )
+
+            let once = Format.format Unicode (Header "", expr)
+
+            case Dhall.Parser.exprAndHeaderFromText mempty once of
+                Left _ ->
+                    return ()
+                Right (_, parsed) ->
+                    denoted parsed @?= denoted expr
+        )
+
+formattingInvalidUrlAuthorityDoesNotReparseAsOperator :: TestTree
+formattingInvalidUrlAuthorityDoesNotReparseAsOperator =
+    Test.Tasty.HUnit.testCase
+        "invalid URL authority does not reparse as Prefer"
+        (do
+            let expr :: Expr Src Import
+                expr =
+                    Embed
+                        ( Import
+                            ( ImportHashed
+                                { hash = Nothing
+                                , importType =
+                                    Remote
+                                        URL
+                                            { scheme = HTTP
+                                            , authority = "b||"
+                                            , path =
+                                                File
+                                                    { directory = Directory []
+                                                    , file = "foo"
+                                                    }
+                                            , query = Nothing
+                                            , headers = Nothing
+                                            }
+                                }
+                            )
+                            RawText
+                        )
+
+            let once = Format.format Unicode (Header "", expr)
+
+            Test.Tasty.HUnit.assertBool
+                "formatted invalid authority should not keep ||"
+                (not (Data.Text.isInfixOf "||" once))
+
+            case Dhall.Parser.exprAndHeaderFromText mempty once of
+                Left _ ->
+                    return ()
+                Right (_, parsed) ->
+                    denoted parsed @?= denoted expr
+        )
+
+denoted :: Expr Src Import -> Expr Void Import
+denoted = Dhall.Core.denote
+
+formattingIpv6Url :: TestTree
+formattingIpv6Url =
+    Test.Tasty.HUnit.testCase
+        "IPv6 URL authority formats idempotently"
+        (assertFormatRoundtrip "https://[::1]:8080/a\n")
 
 largeNaturalLiteralParsing :: TestTree
 largeNaturalLiteralParsing =
