@@ -466,7 +466,7 @@ cseDoesNotGrow = do
     let source = "[ \"abcdefghijklmn\", \"abcdefghijklmn\" ]"
     (before, after) <- csePair source
     Tasty.HUnit.assertBool "CSE grew the printed term"
-        (Text.length (format after) <= Text.length (format before))
+        (Bounded.utf8Bytes (format after) <= Bounded.utf8Bytes (format before))
 
 charsetSizeGate :: IO ()
 charsetSizeGate = do

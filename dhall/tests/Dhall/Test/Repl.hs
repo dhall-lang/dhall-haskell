@@ -258,6 +258,21 @@ tests =
             limits { Dhall.Repl.replMaxEvaluationTime = Just 0 }
             "Natural/fold 100000 Natural (\\(x : Natural) -> x + 1) 0\n:type 1\n:quit\n" $ \session ->
                 assertHas session "time error" "Error: evaluation exceeded --max-evaluation-time"
+        , sessionCaseWithLimits "allocation alone covers :hash" Unicode
+            limits { Dhall.Repl.replMaxAllocation = Just 0 }
+            ":hash 1\n:quit\n" $ \session -> do
+                assertHas session "allocation error" "Error: evaluation exceeded --max-allocation"
+                assertBool
+                    ("capped :hash printed a digest:\n" <> sessionOutput session)
+                    (not ("sha256:" `isInfixOf` sessionOutput session))
+        , sessionCaseWithLimits "time alone covers :hash" Unicode
+            limits { Dhall.Repl.replMaxEvaluationTime = Just 0 }
+            ":hash 1\n:quit\n" $ \session ->
+                assertHas session "time error" "Error: evaluation exceeded --max-evaluation-time"
+        , sessionCaseWithLimits "successful :type still prints after work limits" Unicode
+            limits { Dhall.Repl.replMaxAllocation = Just 100000000 }
+            ":type 1\n:quit\n" $ \session ->
+                assertHas session "printed type" "Natural"
         , sessionCaseWithLimits ":save writes complete output and ignores the display cap" Unicode
             limits { Dhall.Repl.replMaxOutputSize = Just 8 }
             ":save out.dhall = { a = 1 }\n:quit\n" $ \session -> do

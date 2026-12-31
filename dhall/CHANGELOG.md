@@ -32,6 +32,8 @@
   replacement. Scoped normalization runs inside the selection timeout even
   when CSE is disabled. The server is linked with the threaded runtime so
   the selection timeout can interrupt pure work.
+* REPL publication writes a finished document after allocation and time
+  limits return, matching the CLI.
 * A quote-cutoff marker honors `--max-output-size`, including caps smaller
   than `…`. REPL `:save` forces serialization before replacing a file, and
   `:load` reports a work-limit failure without keeping a partial context.

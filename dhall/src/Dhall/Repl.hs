@@ -313,11 +313,13 @@ applyWorkLimits run = do
       return value
 
 eval :: ( MonadIO m, MonadState Env m ) => String -> m ()
-eval src =
-  applyWorkLimits (\env -> State.runStateT (evalUnlimited src) env)
+eval src = do
+  prepared <-
+    applyWorkLimits (\env -> State.runStateT (evalPrepare src) env)
+  publishOutput True prepared
 
-evalUnlimited :: ( MonadIO m, MonadState Env m ) => String -> m ()
-evalUnlimited src = do
+evalPrepare :: ( MonadIO m, MonadState Env m ) => String -> m PreparedOutput
+evalPrepare src = do
   loaded <-
     parseAndLoad src
 
@@ -348,16 +350,20 @@ evalUnlimited src = do
 
   modify ( \e -> e { envIt = Just checked } )
 
-  output normalized
+  prepareQuoted normalized
 
 
 
 typeOf :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m ()
-typeOf src =
-  applyWorkLimits (\env -> State.runStateT (typeOfUnlimited src) env)
+typeOf src = do
+  (spaced, prepared) <-
+    applyWorkLimits (\env -> State.runStateT (typeOfPrepare src) env)
+  publishOutput spaced prepared
 
-typeOfUnlimited :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m ()
-typeOfUnlimited src = do
+typeOfPrepare
+  :: ( MonadFail m, MonadIO m, MonadState Env m )
+  => String -> m (Bool, PreparedOutput)
+typeOfPrepare src = do
   loaded <-
     parseAndLoad src
 
@@ -375,13 +381,15 @@ typeOfUnlimited src = do
           Left  e -> liftIO (wrap (throwIO e))
           Right a -> return a
 
-      outputWithoutSpacing exprType
+      prepared <- prepareQuoted exprType
+      return (False, prepared)
 
     _ -> do
       exprType <-
         typeCheck loaded
 
-      output (QuotedComplete exprType)
+      prepared <- prepareQuoted (QuotedComplete exprType)
+      return (True, prepared)
 
 
 normalize
@@ -423,11 +431,15 @@ parseAssignment str
   = Left (trim str)
 
 addBinding :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m ()
-addBinding string =
-  applyWorkLimits (\env -> State.runStateT (addBindingUnlimited string) env)
+addBinding string = do
+  prepared <-
+    applyWorkLimits (\env -> State.runStateT (addBindingPrepare string) env)
+  publishOutput True prepared
 
-addBindingUnlimited :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m ()
-addBindingUnlimited string = do
+addBindingPrepare
+  :: ( MonadFail m, MonadIO m, MonadState Env m )
+  => String -> m PreparedOutput
+addBindingPrepare string = do
   let parseBinding =
           Parser.Expression.letBinding
               (Parser.Expression.parsers
@@ -487,7 +499,7 @@ addBindingUnlimited string = do
           }
     )
 
-  output (QuotedComplete (Expr.Annot (Expr.Var (Dhall.V variable 0)) bindingType))
+  prepareQuoted (QuotedComplete (Expr.Annot (Expr.Var (Dhall.V variable 0)) bindingType))
 
 clearBindings :: (MonadFail m, MonadState Env m) => String -> m ()
 clearBindings _ = modify adapt
@@ -502,11 +514,13 @@ clearBindings _ = modify adapt
         }
 
 hashBinding :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m ()
-hashBinding src =
-  applyWorkLimits (\env -> State.runStateT (hashBindingUnlimited src) env)
+hashBinding src = do
+  hashed <-
+    applyWorkLimits (\env -> State.runStateT (hashBindingPrepare src) env)
+  publishOutput False (PreparedText hashed)
 
-hashBindingUnlimited :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m ()
-hashBindingUnlimited src = do
+hashBindingPrepare :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m Text
+hashBindingPrepare src = do
   loadedExpression <- parseAndLoad src
 
   _ <- typeCheck loadedExpression
@@ -515,8 +529,12 @@ hashBindingUnlimited src = do
   -- does not apply, and quoting is not cut short.
   normalizedExpression <- normalize loadedExpression
 
-  writeOutputHandle
-    (hashExpressionToCode (Dhall.Core.alphaNormalize normalizedExpression))
+  let hashed =
+        hashExpressionToCode (Dhall.Core.alphaNormalize normalizedExpression)
+
+  _ <- liftIO (evaluate (Text.length hashed))
+
+  return hashed
 
 saveFilePrefix :: FilePath
 saveFilePrefix = ".dhall-repl"
@@ -910,42 +928,76 @@ writeOutputHandle txt = do
     Just handle -> liftIO $ Text.IO.hPutStrLn handle txt
     Nothing     -> pure ()
 
-output
+-- | A finished REPL document, forced under the work limits and written
+--   afterwards so an interrupt cannot leave a stdout prefix.
+data PreparedOutput
+  = PreparedLines [Text]
+  | PreparedDoc (Doc Ann)
+  | PreparedText Text
+
+prepareQuoted
   :: (Pretty.Pretty a, Ord a, MonadState Env m, MonadIO m)
-  => Quoted (Dhall.Expr Src a) -> m ()
-output quoted = do
-  writeOutputHandle "" -- Visual spacing
-
-  outputWithoutSpacing quoted
-
-  writeOutputHandle "" -- Visual spacing
-
-outputWithoutSpacing
-  :: (Pretty.Pretty a, Ord a, MonadState Env m, MonadIO m)
-  => Quoted (Dhall.Expr Src a) -> m ()
-outputWithoutSpacing quoted = do
-  Env { characterSet, outputHandle, replLimits = ReplLimits { replMaxOutputSize, replCSE } } <- get
+  => Quoted (Dhall.Expr Src a) -> m PreparedOutput
+prepareQuoted quoted = do
+  Env { characterSet, replLimits = ReplLimits { replMaxOutputSize, replCSE } } <- get
 
   case quoted of
     QuotedCut -> do
-      writeOutputHandle (cutoffDisplay replMaxOutputSize <> "\n")
-      writeOutputHandle "Error: output exceeded --max-output-size\n"
+      let marker = cutoffDisplay replMaxOutputSize <> "\n"
+      _ <- liftIO (evaluate (Text.length marker))
+      return
+        (PreparedLines
+            [ marker
+            , "Error: output exceeded --max-output-size\n"
+            ])
     QuotedComplete expr -> do
       let displayed = Dhall.Core.prettyWithCSEUsing characterSet replCSE expr
           doc = Dhall.Pretty.prettyCharacterSet characterSet displayed
 
       case replMaxOutputSize of
-        Nothing ->
-          renderDoc outputHandle doc
+        Nothing -> do
+          liftIO (forceDoc doc)
+          return (PreparedDoc doc)
 
         Just nbytes ->
           case prettyBounded nbytes doc of
             Truncated text -> do
-              writeOutputHandle text
-              writeOutputHandle "Error: output exceeded --max-output-size\n"
+              _ <- liftIO (evaluate (Text.length text))
+              return
+                (PreparedLines
+                    [ text
+                    , "Error: output exceeded --max-output-size\n"
+                    ])
 
-            Complete _ ->
-              renderDoc outputHandle doc
+            Complete _ -> do
+              liftIO (forceDoc doc)
+              return (PreparedDoc doc)
+
+forceDoc :: Doc Ann -> IO ()
+forceDoc doc =
+  evaluate
+    (Text.length
+        (Dhall.Pretty.Internal.docToStrictText doc))
+    >> return ()
+
+publishOutput
+  :: (MonadIO m, MonadState Env m)
+  => Bool -> PreparedOutput -> m ()
+publishOutput spaced prepared = do
+  when spaced (writeOutputHandle "")
+  publishPrepared prepared
+  when spaced (writeOutputHandle "")
+
+publishPrepared
+  :: (MonadIO m, MonadState Env m)
+  => PreparedOutput -> m ()
+publishPrepared (PreparedLines texts) =
+  mapM_ writeOutputHandle texts
+publishPrepared (PreparedDoc doc) = do
+  Env { outputHandle } <- get
+  renderDoc outputHandle doc
+publishPrepared (PreparedText text) =
+  writeOutputHandle text
 
 renderDoc
   :: MonadIO m

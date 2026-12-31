@@ -86,7 +86,8 @@ defaultCSEOptions = CSEOptions { cseMinNodes = 3 }
 -- binder name, union keys record which labels carry a payload, and
 -- doubles are identified by their bits so @+0.0@ and @-0.0@ stay distinct.
 -- Bindings are emitted in dependency order.  The rewritten term is kept
--- only when its Unicode layout is strictly smaller than the original.
+-- only when its layout in the selected character set is strictly smaller
+-- than the original.  'cse' measures the Unicode layout.
 cse :: (Eq a, Pretty a) => CSEOptions -> Expr Void a -> Expr Void a
 cse = cseUsing Unicode
 
