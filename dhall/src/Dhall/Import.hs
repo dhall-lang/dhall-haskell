@@ -532,6 +532,7 @@ loadRelativeToTypecheckAndNormalizeWithMode parentDirectory mode remoteMode flag
                 $ set semanticCacheMode mode
                 $ (makeEmptyStatus defaultNewManager defaultOriginHeaders parentDirectory)
                     { _logFlags = flags
+                    , _keepVerifiedSource = True
                     }
     ((resolved, shared), status') <-
         State.runStateT (loadWithShared expression) status

@@ -25,6 +25,7 @@ import System.Environment (getArgs)
 import Test.Tasty.Bench (defaultMain)
 
 import Bench.Common (patternFromArgs, say)
+import qualified Bench.FrozenImport as FrozenImport
 import qualified Bench.ImportOverhead as ImportOverhead
 import qualified Bench.ImportTrees as ImportTrees
 import qualified Bench.Substitutions as Substitutions
@@ -41,6 +42,7 @@ main = do
         Just pat -> say $ "Preparing benchmarks matching " <> show pat <> " (prep cache on)…"
 
     importTreeBenches <- ImportTrees.benchmarks mPattern
+    frozenImportBenches <- FrozenImport.benchmarks mPattern
     -- many_files / composer_proxy fixtures live in temp dirs that must
     -- remain until tasty-bench finishes (the timed samples import those
     -- files). Substitutions.benchmarks holds that lifetime.
@@ -50,6 +52,7 @@ main = do
 
             defaultMain $ concat
                 [ importTreeBenches
+                , frozenImportBenches
                 , substitutionBenches
                 , overheadBenches
                 ]

@@ -36,6 +36,7 @@ Extra-Source-Files:
     benchmark/evaluation/large5/**/*.dhall
     benchmark/evaluation/large6/**/*.dhall
     benchmark/evaluation/large7/**/*.dhall
+    benchmark/evaluation/frozen_import/**/*.dhall
     benchmark/evaluation/normalize/**/*.dhall
     benchmark/evaluation/prelude_import/**/*.dhall
     benchmark/parser/**/*.dhall
@@ -407,6 +408,7 @@ Library
         Dhall.Import.Fetch
         Dhall.Import.Load
         Dhall.Import.Resolve
+        Dhall.Binary.NormalForm
         Dhall.Marshal.Internal
         Dhall.Normalize
         Dhall.Parser.Combinators
@@ -475,6 +477,7 @@ Test-Suite tasty
         Dhall.Test.CacheFill
         Dhall.Test.CSE
         Dhall.Test.DelayedNormalization
+        Dhall.Test.NormalForm
         Dhall.Test.Dhall
         Dhall.Test.Diff
         Dhall.Test.DirectoryTree
@@ -587,6 +590,7 @@ Benchmark evaluation
     Main-Is: Main.hs
     Other-Modules:
         Bench.Common
+        Bench.FrozenImport
         Bench.ImportOverhead
         Bench.ImportTrees
         Bench.Substitutions
