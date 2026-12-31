@@ -29,6 +29,7 @@ import Control.Applicative        ((<|>))
 import Control.Monad              (zipWithM)
 import Control.Monad.Trans.State.Strict (StateT)
 import Data.Void                  (Void)
+import Dhall.Eval                 (Quoted (..))
 import Dhall.Import.Cache
     ( SemisemanticPayload (..)
     , encodeExpression
@@ -111,16 +112,17 @@ typecheckWithAlreadyCheckedImports
     -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void)))
 typecheckWithAlreadyCheckedImports starting parsed = do
     checked <- typecheckWithAlreadyCheckedImportsBounded Nothing starting parsed
-    return (fmap (fmap fst) checked)
+    return (fmap (fmap expectUnboundedQuote) checked)
 
 -- | Like 'typecheckWithAlreadyCheckedImports', but quote the inferred type
---   under an optional byte budget.  The 'Bool' is 'True' when quoting was
---   cut short.
+--   under an optional byte budget.  'QuotedCut' is a successful check whose
+--   quote did not fit; it does not request the inlined fallback.  Without a
+--   budget, any successful quote is 'QuotedComplete'.
 typecheckWithAlreadyCheckedImportsBounded
     :: Maybe Int
     -> Dhall.Context.Context (Expr Src Void)
     -> Expr Src Import
-    -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void, Bool)))
+    -> StateT Status IO (Maybe (Either (TypeError Src Void) (Quoted (Expr Src Void))))
 typecheckWithAlreadyCheckedImportsBounded budget starting parsed = do
     Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
@@ -150,14 +152,14 @@ typecheckSubstitutedImports
 typecheckSubstitutedImports starting substituted rawParsed = do
     checked <-
         typecheckSubstitutedImportsBounded Nothing starting substituted rawParsed
-    return (fmap (fmap fst) checked)
+    return (fmap (fmap expectUnboundedQuote) checked)
 
 typecheckSubstitutedImportsBounded
     :: Maybe Int
     -> Dhall.Context.Context (Expr Src Void)
     -> Expr Src Import
     -> Expr Src Import
-    -> StateT Status IO (Maybe (Either (TypeError Src Void) (Expr Src Void, Bool)))
+    -> StateT Status IO (Maybe (Either (TypeError Src Void) (Quoted (Expr Src Void))))
 typecheckSubstitutedImportsBounded budget starting substituted rawParsed = do
     Status { _stack } <- State.get
     let parent = NonEmpty.head _stack
@@ -188,28 +190,22 @@ typecheckSubstitutedImportsBounded budget starting substituted rawParsed = do
                                             Left err
                                         Right _ ->
                                             Right ()
-                            checked <-
-                                case budget of
-                                    Nothing ->
-                                        return
-                                            ( fmap
-                                                (\typ -> (typ, False))
-                                                ( Dhall.TypeCheck.typeWithImports
+                                checked =
+                                    case budget of
+                                        Nothing ->
+                                            QuotedComplete <$>
+                                                Dhall.TypeCheck.typeWithImports
                                                     typer
                                                     semantics
                                                     context
                                                     substituted
-                                                )
-                                            )
-                                    Just nbytes ->
-                                        return
-                                            ( Dhall.TypeCheck.typeWithImportsBounded
+                                        Just nbytes ->
+                                            Dhall.TypeCheck.typeWithImportsBounded
                                                 nbytes
                                                 typer
                                                 semantics
                                                 context
                                                 substituted
-                                            )
                             case checked of
                                 Left err -> do
                                     annotatedErr <-
@@ -293,10 +289,11 @@ typecheckLoaded
     -> StateT Status IO (Either (TypeError Src Void) (Expr Src Void))
 typecheckLoaded parsed inlined = do
     checked <- typecheckLoadedBounded Nothing parsed inlined
-    return (fmap fst checked)
+    return (fmap expectUnboundedQuote checked)
 
 -- | Like 'typecheckLoaded', but quote the inferred type under an optional
---   byte budget.  The 'Bool' is 'True' when quoting was cut short.
+--   byte budget.  'QuotedCut' means the check succeeded but the quote did not
+--   fit.  Without a budget, any successful quote is 'QuotedComplete'.
 --
 --   A compositional type error already keeps substitution parse sources.
 --   The inlined fallback type-checks the tree returned by the load, which
@@ -305,7 +302,7 @@ typecheckLoadedBounded
     :: Maybe Int
     -> Expr Src Import
     -> Expr Src Void
-    -> StateT Status IO (Either (TypeError Src Void) (Expr Src Void, Bool))
+    -> StateT Status IO (Either (TypeError Src Void) (Quoted (Expr Src Void)))
 typecheckLoadedBounded budget parsed inlined = do
     Status { _startingContext } <- State.get
     checked <-
@@ -319,9 +316,8 @@ typecheckLoadedBounded budget parsed inlined = do
             case budget of
                 Nothing ->
                     return
-                        ( fmap
-                            (\typ -> (typ, False))
-                            (Dhall.TypeCheck.typeWith _startingContext inlined)
+                        (QuotedComplete <$>
+                            Dhall.TypeCheck.typeWith _startingContext inlined
                         )
                 Just nbytes ->
                     case startingTypingContext _startingContext of
@@ -335,21 +331,25 @@ typecheckLoadedBounded budget parsed inlined = do
                                     inlined
                                 )
 
+-- A 'Nothing' budget selects unbounded quoting on every successful path.
+expectUnboundedQuote :: Quoted a -> a
+expectUnboundedQuote (QuotedComplete quoted) = quoted
+expectUnboundedQuote QuotedCut =
+    Core.internalError "Dhall.Import.Check: an unbounded type quote was cut"
+
 importFreeType
     :: Expr Src Import
     -> Maybe (Either (TypeError Src Void) (Expr Src Void))
 importFreeType typ =
-    fmap (fmap fst) (importFreeTypeBounded (typ, False))
+    Right <$> traverse (const Nothing) typ
 
 importFreeTypeBounded
-    :: (Expr Src Import, Bool)
-    -> Maybe (Either (TypeError Src Void) (Expr Src Void, Bool))
-importFreeTypeBounded (typ, cut) =
-    case traverse (const Nothing) typ of
-        Just typ' ->
-            Just (Right (typ', cut))
-        Nothing ->
-            Nothing
+    :: Quoted (Expr Src Import)
+    -> Maybe (Either (TypeError Src Void) (Quoted (Expr Src Void)))
+importFreeTypeBounded QuotedCut =
+    Just (Right QuotedCut)
+importFreeTypeBounded (QuotedComplete typ) =
+    fmap (fmap QuotedComplete) (importFreeType typ)
 
 -- | Types and import-free semantics for every 'Embed' in this file.
 importCheckEnvironment

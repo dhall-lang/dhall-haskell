@@ -1,5 +1,46 @@
 1.42.4
 
+* Formatting preserves quoted environment variables that contain `$`, and
+  quoted paths or URL authorities that the grammar cannot represent no longer
+  reprint as a different parseable expression.
+* Print-time CSE keeps a reconstructible identity for every interned shape.
+  Lambda keys include the binder name, union keys record which labels carry
+  a payload, and doubles are identified by their bits so `+0.0` and `-0.0`
+  stay distinct. Bindings are emitted in dependency order. The rewritten
+  term is kept only when its UTF-8 layout in the output character set is
+  strictly smaller.
+* `--max-output-size` counts UTF-8 bytes. A truncated rendering ends with
+  `…` and, including that marker, fits in the cap. Prettyprinter styling
+  does not consume the budget. Bounded quotation returns a `Quoted` result:
+  `QuotedCut` carries no expression. Bytes literals charge their hex digits
+  and wrapper against the quote budget; numeric and temporal literals
+  account for their printed width. CLI and REPL file output write only a
+  complete serialization; a refusal leaves an existing destination
+  unchanged.
+* REPL allocation and time limits wrap each evaluation command once,
+  including `:type`, `:let`, `:hash`, and `:save`. `--max-allocation` alone
+  covers normalization and rendering, and combining it with
+  `--max-output-size` no longer disables the allocation counter.
+* Default `dhall` applies one allocation and time budget to type-checking,
+  normalization, CSE, and layout after import resolution. Plain `dhall
+  resolve` and non-quiet `dhall decode` apply both work limits to CSE and
+  rendering. CLI publication uses the prepared output after work limits end.
+  The manual documents the resource and CSE flags.
+* The language server parenthesizes a Normalize Selection replacement when
+  CSE introduces a `let`, including when the unparenthesized splice would
+  still parse but capture a later name. Parentheses count against
+  `maxOutputSize`. A variable such as `letter` is left unparenthesized.
+  The edit is refused if the required parenthesized splice cannot parse.
+  A buffer that already fails to parse still receives the parenthesized
+  replacement. Scoped normalization runs inside the selection timeout even
+  when CSE is disabled. The server is linked with the threaded runtime so
+  the selection timeout can interrupt pure work.
+* REPL publication writes a finished document after allocation and time
+  limits return, matching the CLI.
+* A quote-cutoff marker honors `--max-output-size`, including caps smaller
+  than `…`. REPL `:save` forces serialization before replacing a file, and
+  `:load` reports a work-limit failure without keeping a partial context.
+  CLI allocation limits cover CSE and layout even when no output cap is set.
 * `Natural/fold` forces selected record fields at each step. The previous
   unit-monoid walk could skip those fields, so a mixed accumulator such as
   `{ n : Natural, xs : List Natural }` could leave a chain of deferred

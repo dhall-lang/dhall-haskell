@@ -370,12 +370,12 @@ openFrom parentPath parentId imp path bodies =
                         Nothing ->
                             return Nothing
                         Just expr -> do
-                            cfg <- liftLSP LSP.getConfig
+                            cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
                             showImported
                                 parentPath
                                 parentId
                                 imp
-                                (renderDecoded (cseOptionsFromServerConfig cfg) expr)
+                                (renderDecoded maxOutputSize (cseOptionsFromServerConfig cfg) expr)
                                 path
                                 bodies
                 _ ->
@@ -515,12 +515,12 @@ publishImport parentPath parentId imp bodyText src = do
             return ()
     return (locationOf (J.Uri ("dhall-import:///" <> Text.pack mirrorName)) src)
 
-renderDecoded :: Maybe Core.CSEOptions -> Core.Expr Void Void -> Text
-renderDecoded cseOpts expr =
+renderDecoded :: Int -> Maybe Core.CSEOptions -> Core.Expr Void Void -> Text
+renderDecoded maxOutputSize cseOpts expr =
     let noted =
             Core.prettyWithCSE cseOpts (Core.renote expr :: Expr Src Void)
         doc = Pretty.prettyCharacterSet Pretty.Unicode noted
-    in case Bounded.prettyBounded defaultOutputBytes doc of
+    in case Bounded.prettyBounded maxOutputSize doc of
         Bounded.Complete rendered ->
             rendered
         Bounded.Truncated rendered ->

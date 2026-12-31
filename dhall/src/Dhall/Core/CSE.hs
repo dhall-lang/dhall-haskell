@@ -17,6 +17,7 @@ module Dhall.Core.CSE
     , defaultCSEOptions
     , cse
     , prettyWithCSE
+    , prettyWithCSEUsing
     ) where
 
 import Control.Monad                    (foldM)
@@ -28,23 +29,35 @@ import Data.Hashable                    (Hashable (hashWithSalt))
 import Data.IntMap.Strict               (IntMap)
 import Data.List                        (find, sortBy)
 import Data.List.NonEmpty               (NonEmpty)
+import Data.Ord                         (Down (..))
 import Data.Text                        (Text)
 import Data.Void                        (Void)
-import Data.Word                        (Word8)
+import Data.Word                        (Word64, Word8)
+import GHC.Float                        (castDoubleToWord64)
 import Numeric.Natural                  (Natural)
 import Dhall.Map                        (Map)
-import Dhall.Pretty.Internal            (ChooseCharacterSet (..))
+import Dhall.Pretty.Internal
+    ( ChooseCharacterSet (..)
+    , docToStrictText
+    , layout
+    , prettyCharacterSet
+    )
 import Dhall.Syntax
+import Prettyprinter                    (Pretty)
 import Prelude
 
 import qualified Data.ByteString     as ByteString
 import qualified Data.HashMap.Strict as HashMap
 import qualified Data.HashSet        as HashSet
 import qualified Data.IntMap.Strict  as IntMap
+import qualified Data.IntSet         as IntSet
 import qualified Data.Sequence       as Seq
+import qualified Data.Set            as Set
 import qualified Data.Text           as Text
+import qualified Data.Text.Encoding  as Encoding
 import qualified Dhall.Map           as Map
 import qualified Lens.Micro          as Lens
+import qualified Prettyprinter       as Pretty
 
 -- | How large a duplicate must be before it can become a @let@.
 newtype CSEOptions = CSEOptions
@@ -67,30 +80,96 @@ defaultCSEOptions = CSEOptions { cseMinNodes = 3 }
 -- applied to a type.  Record literals and other terms are @_1@, @_2@, ….
 -- A name that already occurs anywhere in the expression is left alone,
 -- including a name that occurs only under a nested binder.
-cse :: Eq a => CSEOptions -> Expr Void a -> Expr Void a
-cse opts expression =
-    evalState go (collectNames expression `HashSet.union` reservedIdentifiers)
+--
+-- Interning keeps the first rebuild of each shape, so a shape is shared
+-- only when it can reconstruct every occurrence: lambda keys include the
+-- binder name, union keys record which labels carry a payload, and
+-- doubles are identified by their bits so @+0.0@ and @-0.0@ stay distinct.
+-- Bindings are emitted in dependency order.  The rewritten term is kept
+-- only when its layout in the selected character set is strictly smaller
+-- than the original.  'cse' measures the Unicode layout.
+cse :: (Eq a, Pretty a) => CSEOptions -> Expr Void a -> Expr Void a
+cse = cseUsing Unicode
+
+cseUsing :: (Eq a, Pretty a) => CharacterSet -> CSEOptions -> Expr Void a -> Expr Void a
+cseUsing charset opts expression =
+    let rewritten =
+            evalState go (collectNames expression `HashSet.union` reservedIdentifiers)
+    in if rewritten == expression
+        then rewritten
+        else keepIfSmaller charset expression rewritten
   where
     go = do
         (table, root) <- index opts emptyTable expression
         eliminate opts table root
 
--- | CSE a denoted term and restore the annotations the printer expects.
+-- | Keep the rewrite only when its layout in the selected charset is smaller.
+-- Measuring the original stops once it is already larger than the rewrite.
+keepIfSmaller :: Pretty a => CharacterSet -> Expr Void a -> Expr Void a -> Expr Void a
+keepIfSmaller charset original rewritten =
+    let rewrittenBytes = printedBytes charset rewritten
+    in if layoutExceeds charset rewrittenBytes original
+        then rewritten
+        else original
+
+-- | CSE for Unicode output and restore the annotations the printer expects.
+prettyWithCSE :: (Eq a, Pretty a) => Maybe CSEOptions -> Expr s a -> Expr s a
+prettyWithCSE = prettyWithCSEUsing Unicode
+
+-- | CSE a denoted term using the output charset to measure savings.
 --
 -- 'Nothing' returns the expression unchanged.  This does not normalize:
 -- a caller that wants a normal form normalizes first.
-prettyWithCSE :: Eq a => Maybe CSEOptions -> Expr s a -> Expr s a
-prettyWithCSE Nothing expr =
+prettyWithCSEUsing :: (Eq a, Pretty a) => CharacterSet -> Maybe CSEOptions -> Expr s a -> Expr s a
+prettyWithCSEUsing _ Nothing expr =
     expr
-prettyWithCSE (Just opts) expr =
-    renote (cse opts (denote expr))
+prettyWithCSEUsing charset (Just opts) expr =
+    renote (cseUsing charset opts (denote expr))
+
+-- | UTF-8 size of the layout.  Used only to decide whether CSE
+-- shrunk the printed term; the size gate that chooses candidates is still
+-- a heuristic over estimated node sizes.
+printedBytes :: Pretty a => CharacterSet -> Expr Void a -> Int
+printedBytes charset expr =
+    ByteString.length
+        (Encoding.encodeUtf8 (docToStrictText (prettyCharacterSet charset (renote expr))))
+
+-- | Whether the layout is larger than @budget@ UTF-8 bytes.
+-- Walking stops as soon as the budget is exceeded.
+layoutExceeds :: Pretty a => CharacterSet -> Int -> Expr Void a -> Bool
+layoutExceeds charset budget expr =
+    go 0 (layout (prettyCharacterSet charset (renote expr)))
+  where
+    go n _
+        | n > budget =
+            True
+    go _ Pretty.SEmpty =
+        False
+    go _ Pretty.SFail =
+        False
+    go n (Pretty.SChar c rest) =
+        go (n + utf8CharBytes c) rest
+    go n (Pretty.SText _ txt rest) =
+        go (n + ByteString.length (Encoding.encodeUtf8 txt)) rest
+    go n (Pretty.SLine indent rest) =
+        go (n + 1 + indent) rest
+    go n (Pretty.SAnnPush _ rest) =
+        go n rest
+    go n (Pretty.SAnnPop rest) =
+        go n rest
+
+    utf8CharBytes c
+        | c <= '\x7F' = 1
+        | c <= '\x7FF' = 2
+        | c <= '\xFFFF' = 3
+        | otherwise = 4
 
 data Atom
     = AText !Text
     | AInt !Integer
     | ANat !Natural
     | ABool !Bool
-    | ADouble !Double
+    | ADouble !Word64
     | ABytes !ByteString
     deriving (Eq)
 
@@ -148,10 +227,11 @@ index opts table (Lam charset functionBinding body) = do
     (table1, typeId) <- index opts table (functionBindingAnnotation functionBinding)
     body' <- nested opts body
     (table2, bodyId) <- pure (seal table1 body')
-    node table2 1 [] [typeId, bodyId] 1 1 True False \kids ->
+    let name = functionBindingVariable functionBinding
+    node table2 1 [AText name, charsetAtom charset] [typeId, bodyId] 1 1 True False \kids ->
         case kids of
             [typeExpr, bodyExpr] ->
-                Lam charset functionBinding { functionBindingAnnotation = typeExpr } bodyExpr
+                Lam charset (makeFunctionBinding name typeExpr) bodyExpr
             _ ->
                 error "Dhall.Core.CSE.index: lambda shape did not match"
 index opts table (Pi charset name type_ body) = do
@@ -249,8 +329,8 @@ index _ table IntegerToDouble =
     pure (builtin table 34 "Integer/toDouble" IntegerToDouble)
 index _ table Double =
     pure (frozen table 35 [] 6 1 False False Double)
-index _ table (DoubleLit (DhallDouble double)) =
-    pure (frozen table 36 [ADouble double] 4 1 False False (DoubleLit (DhallDouble double)))
+index _ table (DoubleLit lit@(DhallDouble double)) =
+    pure (frozen table 36 [ADouble (castDoubleToWord64 double)] 4 1 False False (DoubleLit lit))
 index _ table DoubleShow =
     pure (builtin table 37 "Double/show" DoubleShow)
 index _ table Text =
@@ -354,8 +434,16 @@ index opts table (Union alternatives) = do
                 + sum (map (Text.length . fst) pairs)
                 + 3 * max 0 (alternativeCount - 1)
                 + 3 * length payloads
+        -- Labels alone do not identify a union: @< A : Natural | B >@ and
+        -- @< A | B : Natural >@ share those labels, and the payload child
+        -- list is the same length.  Record whether each label has a payload.
+        unionAtoms =
+            concat
+                [ [ AText label, ABool (isJustPayload payload) ]
+                | (label, payload) <- pairs
+                ]
     (table1, ids) <- indexMany opts table payloads
-    node table1 67 (map (AText . fst) pairs) ids ownBytes (1 + alternativeCount) True True \kids ->
+    node table1 67 unionAtoms ids ownBytes (1 + alternativeCount) True True \kids ->
         Union (Map.fromList (fillUnion pairs kids))
 index opts table (Combine charset label left right) =
     binary opts table 68 [charsetAtom charset, maybe (AText "") AText label] left right (combineBytes label) True False
@@ -539,6 +627,10 @@ rebuildLet binding annotationIds kids =
                 } bodyExpr
         _ ->
             error "Dhall.Core.CSE.rebuildLet: binding shape did not match"
+
+isJustPayload :: Maybe a -> Bool
+isJustPayload Nothing = False
+isJustPayload (Just _) = True
 
 fillUnion
     :: [(Text, Maybe (Expr Void a))]
@@ -725,20 +817,75 @@ choose opts nodes descendants =
             else
                 go rest removed chosen
 
+-- | Emit chosen bindings so every generated name is in scope at its use.
+--
+-- A binding may mention another chosen binding only when that other node
+-- is a descendant.  Ready nodes are those whose chosen descendants have
+-- already been emitted.  Size breaks ties among ready nodes, largest
+-- first.  The ready set is updated from reverse edges, so ordering stays
+-- linear in the chosen nodes rather than rescanning every remaining node.
 orderBindings :: IntMap (Node a) -> IntMap (IntMap Int) -> [Int] -> [Int]
 orderBindings nodes descendants chosen =
-    sortBy compareBinding chosen
+    go remaining0 ready0 []
   where
-    compareBinding left right
-        | descends left right = GT
-        | descends right left = LT
-        | otherwise =
-            compare
-                (nodeBytes (nodes IntMap.! right))
-                (nodeBytes (nodes IntMap.! left))
+    chosenSet = IntSet.fromList chosen
 
-    descends parent child =
-        IntMap.member child (IntMap.findWithDefault IntMap.empty parent descendants)
+    chosenDescendants identifier =
+        IntSet.filter
+            (`IntSet.member` chosenSet)
+            (IntMap.keysSet (IntMap.findWithDefault IntMap.empty identifier descendants))
+
+    remaining0 =
+        IntMap.fromList
+            [ (identifier, IntSet.size (chosenDescendants identifier))
+            | identifier <- chosen
+            ]
+
+    users =
+        IntMap.fromListWith (++)
+            [ (descendant, [identifier])
+            | identifier <- chosen
+            , descendant <- IntSet.toList (chosenDescendants identifier)
+            ]
+
+    -- 'Set.deleteFindMax' needs the larger size to compare greater, so the
+    -- size is not wrapped in 'Down'.  'Down' on the identifier prefers the
+    -- smaller id when sizes match, matching the previous largest-first order.
+    readyKey identifier =
+        (nodeBytes (nodes IntMap.! identifier), Down identifier)
+
+    ready0 =
+        Set.fromList
+            [ (readyKey identifier, identifier)
+            | identifier <- chosen
+            , IntMap.findWithDefault 0 identifier remaining0 == 0
+            ]
+
+    go remaining ready emitted
+        | Set.null ready =
+            if IntMap.null remaining
+                then reverse emitted
+                else error "Dhall.Core.CSE.orderBindings: chosen bindings are cyclic"
+        | otherwise =
+            let ((_, next), ready') = Set.deleteFindMax ready
+                remaining' = IntMap.delete next remaining
+                dependents = IntMap.findWithDefault [] next users
+                (remaining'', ready'') =
+                    foldl' release (remaining', ready') dependents
+            in go remaining'' ready'' (next : emitted)
+
+    release (remaining, ready) identifier =
+        case IntMap.lookup identifier remaining of
+            Nothing ->
+                (remaining, ready)
+            Just count ->
+                let count' = count - 1
+                    remaining' = IntMap.insert identifier count' remaining
+                    ready' =
+                        if count' == 0
+                            then Set.insert (readyKey identifier, identifier) ready
+                            else ready
+                in (remaining', ready')
 
 -- Child ids are allocated before their parent, so folding keys in order
 -- computes each node's descendants from children that are already done.
@@ -877,7 +1024,7 @@ exprHash = go 0
     payload (IntegerLit integer) =
         hashWithSalt (7 :: Int) integer
     payload (DoubleLit (DhallDouble double)) =
-        hashWithSalt (8 :: Int) double
+        hashWithSalt (8 :: Int) (castDoubleToWord64 double)
     payload (TextLit (Chunks chunks suffix)) =
         hashWithSalt (9 :: Int) (map fst chunks, suffix)
     payload (BytesLit bytes) =

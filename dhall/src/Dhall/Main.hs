@@ -37,10 +37,12 @@ import Data.Void           (Void)
 import Dhall.Bounded
     ( Bound (..)
     , WorkLimit (..)
-    , prettyBounded
+    , boundLayout
+    , cutoffDisplay
     , runLimited
-    , withAllocationLimit
     )
+import qualified Dhall.Bounded as Bounded
+import Dhall.Eval          (Quoted (..))
 import Dhall.Freeze        (Intent (..), Scope (..))
 import Dhall.Import
     ( Depends (..)
@@ -69,7 +71,7 @@ import Dhall.TypeCheck     (Censored (..), DetailedTypeError (..), TypeError)
 import Dhall.Version       (dhallVersionString)
 import Lens.Micro          (set)
 import Options.Applicative (Parser, ParserInfo)
-import Prettyprinter       (Doc, Pretty)
+import Prettyprinter       (Doc)
 import GHC.Show            (showLitChar)
 import System.Exit         (ExitCode, exitFailure)
 import System.IO           (Handle)
@@ -100,6 +102,7 @@ import qualified Control.Exception
 import qualified Control.Monad.Trans.State.Strict   as State
 import qualified Data.Aeson
 import qualified Data.Aeson.Encode.Pretty
+import qualified Data.Text.Lazy
 import qualified Data.ByteString.Lazy
 import qualified Data.ByteString.Lazy.Char8
 import qualified Data.Map
@@ -287,12 +290,12 @@ parseOptions =
     parseMaxOutputSize =
         parseByteLimit
             "max-output-size"
-            "Truncate rendered normal forms and types after this many bytes"
+            "Truncate rendered output after this many UTF-8 bytes (dhall, type, normalize, resolve, decode, and repl). A trailing newline is written after that text and is not counted"
 
     parseMaxAllocation =
         parseByteLimit
             "max-allocation"
-            "Stop evaluation after it allocates this many bytes (also applies to dhall type and dhall repl)"
+            "Stop evaluation or rendering after this many allocated bytes (dhall, type, normalize, plain resolve, non-quiet decode, and repl). CLI import resolution and decoding are not included"
 
     parseMaxEvaluationTime =
         optional
@@ -301,7 +304,7 @@ parseOptions =
                 (   Options.Applicative.long "max-evaluation-time"
                 <>  Options.Applicative.metavar "SECONDS"
                 <>  Options.Applicative.help
-                        "Stop type-checking, normalization, and rendering after this many seconds (also applies to dhall type and dhall repl)"
+                        "Stop type-checking, normalization, and rendering after this many seconds (dhall, type, normalize, plain resolve, non-quiet decode, and repl). CLI import resolution and decoding are not included"
                 )
             )
 
@@ -936,19 +939,75 @@ command (Options {..}) = do
             Pretty.renderIO h ansiStream
             Data.Text.IO.hPutStrLn h ""
 
-    let render :: (Pretty a, Ord a) => Handle -> CharacterSet -> Expr Src a -> IO ()
-        render h characterSet expression = do
-            let displayed =
-                    Dhall.Core.prettyWithCSE cse expression
-            let doc = Dhall.Pretty.prettyCharacterSet characterSet displayed
-
-            renderDoc h doc
-
     let writeDocToFile :: FilePath -> Doc ann -> IO ()
         writeDocToFile file doc = do
             let stream = Dhall.Pretty.layout (doc <> "\n")
 
             AtomicWrite.LazyText.atomicWriteFile file (Pretty.Text.renderLazy stream)
+
+    let limitWork :: IO a -> IO a
+        limitWork work = do
+            result <-
+                runLimited maxAllocation (fmap secondsToMicros maxEvaluationTime) work
+            case result of
+                Left reason -> do
+                    let flag = case reason of
+                            AllocationExceeded -> "--max-allocation"
+                            TimeExceeded -> "--max-evaluation-time"
+                    System.IO.hPutStrLn System.IO.stderr ("Error: evaluation exceeded " <> flag)
+                    Exit.exitFailure
+                Right prepared -> return prepared
+
+    -- Prepare the bytes to publish inside the worker. Evaluating a Doc or
+    -- measuring its layout and then rendering the Doc again leaves work
+    -- outside the budget. The output cap measures the unstyled layout.
+    let display :: Output -> String -> IO (Quoted (Doc Ann)) -> IO ()
+        display target exceededMessage work =
+            case (maxAllocation, maxEvaluationTime, maxOutputSize) of
+                (Nothing, Nothing, Nothing) -> do
+                    quoted <- work
+                    case quoted of
+                        QuotedCut -> refuse (cutoffDisplay Nothing)
+                        QuotedComplete doc -> case target of
+                            StandardOutput -> renderDoc System.IO.stdout doc
+                            OutputFile path -> writeDocToFile path doc
+                _ -> do
+                    useANSI <- case target of
+                        StandardOutput | not plain ->
+                            System.Console.ANSI.hSupportsANSI System.IO.stdout
+                        _ -> return False
+                    prepared <- limitWork $ do
+                        quoted <- work
+                        let result = case quoted of
+                                QuotedCut -> Truncated (cutoffDisplay maxOutputSize)
+                                QuotedComplete doc -> prepare useANSI doc
+                            forceText text = Control.Exception.evaluate (force text)
+                        case result of
+                            Truncated text -> Truncated <$> forceText text
+                            Complete text -> Complete <$> forceText (text <> "\n")
+                    case prepared of
+                        Truncated text -> refuse text
+                        Complete text -> case target of
+                            StandardOutput -> Data.Text.IO.hPutStr System.IO.stdout text
+                            OutputFile path ->
+                                AtomicWrite.LazyText.atomicWriteFile path (Data.Text.Lazy.fromStrict text)
+          where
+            refuse text = do
+                case target of
+                    StandardOutput -> Data.Text.IO.hPutStrLn System.IO.stdout text
+                    OutputFile _ -> return ()
+                System.IO.hPutStrLn System.IO.stderr exceededMessage
+                Exit.exitFailure
+
+            prepare useANSI doc =
+                let stream = Dhall.Pretty.layout doc
+                    styled = Pretty.renderStrict (fmap annToAnsiStyle stream)
+                    unstyled = Pretty.Text.renderStrict stream
+                in case maxOutputSize of
+                    Nothing -> Complete (if useANSI then styled else unstyled)
+                    Just bytes -> case boundLayout bytes stream of
+                        Truncated text -> Truncated text
+                        Complete text -> Complete (if useANSI then styled else text)
 
     handle $ case mode of
         Version ->
@@ -966,135 +1025,25 @@ command (Options {..}) = do
             (resolvedExpression, sharedExpression, status) <-
                 resolve file semanticCacheMode expression
 
-            let reportAllocation = do
-                    System.IO.hPutStrLn System.IO.stderr
-                        "Error: evaluation exceeded --max-allocation"
-                    Exit.exitFailure
+            display output "Error: normal form exceeded --max-output-size" $ do
+                when (Dhall.Import.Types._logTypecheck logFlags) $
+                    Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
+                inferredType <-
+                    Dhall.Core.throws
+                        =<< State.evalStateT
+                            (Dhall.Import.typecheckLoaded expression resolvedExpression)
+                            status
+                when (Dhall.Import.Types._logNF logFlags) $
+                    Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
 
-                reportTime = do
-                    System.IO.hPutStrLn System.IO.stderr
-                        "Error: evaluation exceeded --max-evaluation-time"
-                    Exit.exitFailure
-
-                -- Type-checking, alpha-normalization, and rendering sit outside
-                -- 'normalizeLimited'.  A time limit has to cover them: on a
-                -- large normal form they are the slow part, and normalization
-                -- itself can finish inside the budget.
-                produce inferredType evaluated quoteCut = do
-                    let alphaNormalizedExpression =
-                            if alpha
-                            then Dhall.Core.alphaNormalize evaluated
-                            else evaluated
-
-                        annotatedExpression =
-                            if annotate
-                            then Annot alphaNormalizedExpression inferredType
-                            else alphaNormalizedExpression
-
-                        displayed =
-                            Dhall.Core.prettyWithCSE cse annotatedExpression
-
-                        doc =
-                            Dhall.Pretty.prettyCharacterSet
-                                characterSet
-                                displayed
-
-                        refuse text = do
-                            Data.Text.IO.hPutStrLn System.IO.stdout text
-                            System.IO.hPutStrLn System.IO.stderr
-                                "Error: normal form exceeded --max-output-size"
-                            Exit.exitFailure
-
-                        emit = case output of
-                            StandardOutput ->
-                                renderDoc System.IO.stdout doc
-                            OutputFile file_ ->
-                                writeDocToFile file_ doc
-
-                    case maxOutputSize of
-                        Nothing ->
-                            emit
-                        Just nbytes ->
-                            case prettyBounded nbytes doc of
-                                Truncated text ->
-                                    refuse text
-                                Complete _
-                                    | quoteCut -> do
-                                        _ <- emit
-                                        System.IO.hPutStrLn System.IO.stderr
-                                            "Error: normal form exceeded --max-output-size"
-                                        Exit.exitFailure
-                                    | otherwise ->
-                                        emit
-
-            let evalShared = do
-                    -- With CSE the byte budget applies to the final document,
-                    -- after alpha-normalization and any annotation.  Quoting
-                    -- stops early only when CSE is off, where that quote is
-                    -- the document.
-                    let quoteLimit =
-                            if isJust cse then Nothing else maxOutputSize
-                        (normalForm, quoteCut) =
-                            Dhall.Import.normalizeLoadedCapped
-                                quoteLimit
-                                status
-                                sharedExpression
-                    forced <- Control.Exception.evaluate (force normalForm)
-                    return (forced, quoteCut)
-
-            case maxEvaluationTime of
-                Nothing -> do
-                    when (Dhall.Import.Types._logTypecheck logFlags) $
-                        Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
-                    inferredType <-
-                        Dhall.Core.throws
-                            =<< State.evalStateT
-                                (Dhall.Import.typecheckLoaded
-                                    expression
-                                    resolvedExpression
-                                )
-                                status
-                    when (Dhall.Import.Types._logNF logFlags) $
-                        Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
-                    outcome <- case (maxAllocation, maxOutputSize) of
-                        (Nothing, Nothing) ->
-                            return
-                                ( Right
-                                    ( Dhall.Import.normalizeLoaded
-                                        status
-                                        sharedExpression
-                                    , False
-                                    )
-                                )
-                        _ ->
-                            runLimited maxAllocation Nothing evalShared
-                    case outcome of
-                        Left AllocationExceeded -> reportAllocation
-                        Left TimeExceeded -> reportTime
-                        Right (evaluated, quoteCut) ->
-                            produce inferredType evaluated quoteCut
-                Just seconds -> do
-                    outcome <-
-                        runLimited Nothing (Just (secondsToMicros seconds)) $ do
-                            when (Dhall.Import.Types._logTypecheck logFlags) $
-                                Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
-                            inferredType <-
-                                Dhall.Core.throws
-                                    =<< State.evalStateT
-                                        (Dhall.Import.typecheckLoaded
-                                            expression
-                                            resolvedExpression
-                                        )
-                                        status
-                            when (Dhall.Import.Types._logNF logFlags) $
-                                Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
-                            (evaluated, quoteCut) <-
-                                withAllocationLimit maxAllocation evalShared
-                            produce inferredType evaluated quoteCut
-                    case outcome of
-                        Left AllocationExceeded -> reportAllocation
-                        Left TimeExceeded -> reportTime
-                        Right () -> return ()
+                let quoteLimit = if isJust cse then Nothing else maxOutputSize
+                    quoted = Dhall.Import.normalizeLoadedCapped quoteLimit status sharedExpression
+                    prepare evaluated =
+                        let normalized = if alpha then Dhall.Core.alphaNormalize evaluated else evaluated
+                            annotated = if annotate then Annot normalized inferredType else normalized
+                        in Dhall.Pretty.prettyCharacterSet characterSet
+                            (Dhall.Core.prettyWithCSEUsing characterSet cse annotated)
+                return (fmap prepare quoted)
 
         Resolve { resolveMode = Just Dot, ..} -> do
             expression <- getExpression file
@@ -1191,29 +1140,28 @@ command (Options {..}) = do
                     )
             dieOnImportErrors (reverse (_collectedImportErrors status))
 
-            render System.IO.stdout characterSet resolvedExpression
+            display StandardOutput "Error: resolved expression exceeded --max-output-size" $
+                return (QuotedComplete (Dhall.Pretty.prettyCharacterSet characterSet
+                    (Dhall.Core.prettyWithCSEUsing characterSet cse resolvedExpression)))
 
         Normalize {..} -> do
             (expression, characterSet) <- getExpressionAndCharacterSet file
 
             resolvedExpression <- Dhall.Import.assertNoImports expression
 
-            when (Dhall.Import.Types._logTypecheck logFlags) $
-                Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
+            display StandardOutput "Error: normal form exceeded --max-output-size" $ do
+                when (Dhall.Import.Types._logTypecheck logFlags) $
+                    Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
+                _ <- Dhall.Core.throws (Dhall.TypeCheck.typeOf resolvedExpression)
+                when (Dhall.Import.Types._logNF logFlags) $
+                    Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
 
-            _ <- Dhall.Core.throws (Dhall.TypeCheck.typeOf resolvedExpression)
-
-            when (Dhall.Import.Types._logNF logFlags) $
-                Dhall.Util.printLog Dhall.Util.LogNF ("Normalizing " <> describeInput file)
-
-            let normalizedExpression = Dhall.Core.normalize resolvedExpression
-
-            let alphaNormalizedExpression =
-                    if alpha
-                    then Dhall.Core.alphaNormalize normalizedExpression
-                    else normalizedExpression
-
-            render System.IO.stdout characterSet alphaNormalizedExpression
+                let quoteLimit = if isJust cse then Nothing else maxOutputSize
+                    prepare evaluated =
+                        let normalized = if alpha then Dhall.Core.alphaNormalize evaluated else evaluated
+                        in Dhall.Pretty.prettyCharacterSet characterSet
+                            (Dhall.Core.prettyWithCSEUsing characterSet cse normalized)
+                fmap (fmap prepare) (Bounded.normalizeCapped quoteLimit resolvedExpression)
 
         Type {..} -> do
             -- Inference sees the resolved (possibly unreduced) tree, so
@@ -1224,94 +1172,24 @@ command (Options {..}) = do
             (resolvedExpression, _, status) <-
                 resolve file semanticCacheMode expression
 
-            let reportAllocation = do
-                    System.IO.hPutStrLn System.IO.stderr
-                        "Error: evaluation exceeded --max-allocation"
-                    Exit.exitFailure
-
-                reportTime = do
-                    System.IO.hPutStrLn System.IO.stderr
-                        "Error: evaluation exceeded --max-evaluation-time"
-                    Exit.exitFailure
-
-                inferType = case (maxOutputSize, cse) of
-                    (Just nbytes, Nothing) -> do
-                        when (Dhall.Import.Types._logTypecheck logFlags) $
-                            Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
-                        Dhall.Core.throws
-                            =<< State.evalStateT
-                                (Dhall.Import.typecheckLoadedBounded
-                                    (Just nbytes)
-                                    expression
-                                    resolvedExpression
-                                )
-                                status
-                    _ -> do
-                        when (Dhall.Import.Types._logTypecheck logFlags) $
-                            Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
-                        inferredType <-
-                            Dhall.Core.throws
-                                =<< State.evalStateT
-                                    (Dhall.Import.typecheckLoaded
-                                        expression
-                                        resolvedExpression
-                                    )
-                                    status
-                        return (inferredType, False)
-
-                printType (inferredType, quoteCut) = do
-                    let displayed =
-                            Dhall.Core.prettyWithCSE cse inferredType
-                        doc =
-                            Dhall.Pretty.prettyCharacterSet
-                                characterSet
-                                displayed
-                        refuse = do
-                            renderDoc System.IO.stdout doc
-                            System.IO.hPutStrLn System.IO.stderr
-                                "Error: type exceeded --max-output-size"
-                            Exit.exitFailure
-                    case maxOutputSize of
-                        Nothing ->
-                            renderDoc System.IO.stdout doc
-                        Just nbytes ->
-                            case prettyBounded nbytes doc of
-                                Truncated text -> do
-                                    Data.Text.IO.hPutStrLn System.IO.stdout text
-                                    System.IO.hPutStrLn System.IO.stderr
-                                        "Error: type exceeded --max-output-size"
-                                    Exit.exitFailure
-                                Complete _
-                                    | quoteCut ->
-                                        refuse
-                                    | otherwise ->
-                                        renderDoc System.IO.stdout doc
-
-                produce = do
-                    inferred <- inferType
-                    if quiet
-                        then return ()
-                        else printType inferred
-
-            case maxEvaluationTime of
-                Nothing ->
-                    case maxAllocation of
-                        Nothing ->
-                            produce
-                        Just _ -> do
-                            outcome <-
-                                runLimited maxAllocation Nothing produce
-                            case outcome of
-                                Left AllocationExceeded -> reportAllocation
-                                Left TimeExceeded -> reportTime
-                                Right () -> return ()
-                Just seconds -> do
-                    outcome <-
-                        runLimited maxAllocation (Just (secondsToMicros seconds)) produce
-                    case outcome of
-                        Left AllocationExceeded -> reportAllocation
-                        Left TimeExceeded -> reportTime
-                        Right () -> return ()
+            let inferType = do
+                    when (Dhall.Import.Types._logTypecheck logFlags) $
+                        Dhall.Util.printLog Dhall.Util.LogTypecheck ("Typechecking " <> describeInput file)
+                    let quoteLimit = if isJust cse then Nothing else maxOutputSize
+                    Dhall.Core.throws
+                        =<< State.evalStateT
+                            (Dhall.Import.typecheckLoadedBounded quoteLimit expression resolvedExpression)
+                            status
+                prepare typ = Dhall.Pretty.prettyCharacterSet characterSet
+                    (Dhall.Core.prettyWithCSEUsing characterSet cse typ)
+            if quiet
+                then do
+                    _ <- case (maxAllocation, maxEvaluationTime) of
+                        (Nothing, Nothing) -> inferType
+                        _ -> limitWork inferType
+                    return ()
+                else display StandardOutput "Error: type exceeded --max-output-size" $
+                    fmap (fmap prepare) inferType
 
         Repl ->
             Dhall.Repl.replWithLogFlags
@@ -1551,19 +1429,13 @@ command (Options {..}) = do
                         Dhall.Core.throws (Dhall.Binary.decodeExpression bytes)
 
 
-            if quiet
-                then return ()
-                else do
-                    let decoded =
-                            Dhall.Core.prettyWithCSE
-                                cse
-                                (Dhall.Core.renote expression :: Expr Src Import)
-                        doc =
-                            Dhall.Pretty.prettyCharacterSet
-                                (chooseCharsetOrUseDefault Unicode chosenCharacterSet) -- default to Unicode
-                                decoded
-
-                    renderDoc System.IO.stdout doc
+            when (not quiet) $ do
+                let characterSet = chooseCharsetOrUseDefault Unicode chosenCharacterSet
+                    doc = Dhall.Pretty.prettyCharacterSet characterSet
+                        (Dhall.Core.prettyWithCSEUsing characterSet cse
+                            (Dhall.Core.renote expression :: Expr Src Import))
+                display StandardOutput "Error: decoded expression exceeded --max-output-size" $
+                    return (QuotedComplete doc)
 
         Text {..} -> do
             expression <- getExpression file

@@ -3,6 +3,7 @@ module Dhall.LSP.Backend.Typing
     , annotateLetExpr
     , exprAt
     , normalizedAt
+    , normalizeScoped
     , scopedNormalize
     , splitMultiLetSrc
     , srcAt
@@ -19,6 +20,7 @@ import Dhall.Core
     , FunctionBinding (..)
     , subExpressions
     )
+import Dhall.Eval      (Quoted (..))
 import Dhall.Parser    (Src (..))
 import Dhall.TypeCheck
     ( TypeError (..)
@@ -68,15 +70,17 @@ typeAtExprWithContext
     -> Expr Src Void
     -> Either String (Maybe Src, Expr Src Void)
 typeAtExprWithContext ctx pos expr = do
-    (mSrc, typ, _) <- typeAtExprWithContextBounded Nothing ctx pos expr
-    return (mSrc, typ)
+    (mSrc, quoted) <- typeAtExprWithContextBounded Nothing ctx pos expr
+    case quoted of
+        QuotedComplete typ -> return (mSrc, typ)
+        QuotedCut -> Left "The impossible happened: quoting an unbounded type was cut short."
 
 typeAtExprWithContextBounded
     :: Maybe Int
     -> TypingContext Src
     -> Position
     -> Expr Src Void
-    -> Either String (Maybe Src, Expr Src Void, Bool)
+    -> Either String (Maybe Src, Quoted (Expr Src Void))
 typeAtExprWithContextBounded mBudget ctx pos expr = do
   expr' <- case splitMultiLetSrc expr of
              Just e -> return e
@@ -91,23 +95,23 @@ typeAt'
     -> Position
     -> TypingContext Src
     -> Expr Src Void
-    -> Either (TypeError Src Void) (Maybe Src, Expr Src Void, Bool)
+    -> Either (TypeError Src Void) (Maybe Src, Quoted (Expr Src Void))
 typeAt' mBudget pos ctx (Note src (Let (Binding { value = a }) _))
     | pos `inside` getLetIdentifier src = do
-        (typ, cut) <- inferType mBudget ctx a
-        return (Just $ getLetIdentifier src, typ, cut)
+        typ <- inferType mBudget ctx a
+        return (Just $ getLetIdentifier src, typ)
 
 -- "..." in a lambda expression
 typeAt' _mBudget pos _ctx (Note src (Lam _ FunctionBinding { functionBindingAnnotation = _A} _))
   | Just src' <- getLamIdentifier src
   , pos `inside` src' =
-  return (Just src', _A, False)
+  return (Just src', QuotedComplete _A)
 
 -- "..." in a forall expression
 typeAt' _mBudget pos _ctx (Note src (Pi _ _ _A _))
   | Just src' <- getForallIdentifier src
   , pos `inside` src' =
-  return (Just src', _A, False)
+  return (Just src', QuotedComplete _A)
 
 typeAt' mBudget pos ctx (Note src (Let (Binding { variable = x, annotation = ann, value = a }) e))
   | coversAnn pos ann = typeAt' mBudget pos ctx (annotationExpr ann)
@@ -136,8 +140,8 @@ typeAt' mBudget pos ctx expr = do
   let subExprs = toListOf subExpressions expr
   case [ (src, e) | (Note src e) <- subExprs, pos `inside` src ] of
     [] -> do
-        (typ, cut) <- inferType mBudget ctx expr
-        return (Nothing, typ, cut)
+        typ <- inferType mBudget ctx expr
+        return (Nothing, typ)
     ((src, e) : _) ->
         typeAt' mBudget pos ctx (Note src e)
 
@@ -145,10 +149,9 @@ inferType
     :: Maybe Int
     -> TypingContext Src
     -> Expr Src Void
-    -> Either (TypeError Src Void) (Expr Src Void, Bool)
-inferType Nothing ctx a = do
-    typ <- typeWithContext ctx a
-    return (typ, False)
+    -> Either (TypeError Src Void) (Quoted (Expr Src Void))
+inferType Nothing ctx a =
+    QuotedComplete <$> typeWithContext ctx a
 inferType (Just budget) ctx a =
     typeWithContextBounded budget ctx a
 
@@ -274,23 +277,33 @@ normalizedAt' pos ctx expr = do
         ((src, e) : _) ->
             normalizedAt' pos ctx (Note src e)
 
--- | Normalize a selected expression with the values of the let bindings
---   that enclose it: selecting @a + 1@ in @let a = 2 in a + 1@ gives @3@.
+-- | Find a selected expression and the values of the let bindings that
+--   enclose it.  Selecting @a + 1@ in @let a = 2 in a + 1@ returns that
+--   selection unevaluated; 'normalizeScoped' produces the normal form.
 --
 --   The selection is identified by the smallest subexpression containing
 --   @pos@ whose source text equals @selected@ up to surrounding whitespace.
---   'Nothing' for the budget quotes the whole normal form.  The returned
---   'Bool' is 'True' when quoting was cut short.  'Nothing' when the
---   selection matches no subexpression or an enclosing binding does not
---   typecheck.
+--   'Nothing' means the selection matches no subexpression or an enclosing
+--   binding does not typecheck.
 scopedNormalize
-    :: Maybe Int -> Position -> Text -> Expr Src Void -> Maybe (Expr Src Void, Bool)
-scopedNormalize budget pos selected expr = do
+    :: Position -> Text -> Expr Src Void -> Maybe (TypingContext Src, Expr Src Void)
+scopedNormalize pos selected expr = do
     expr' <- splitMultiLetSrc expr
-    (ctx, found) <- scopedAt pos selected emptyTypingContext expr'
-    return $ case budget of
+    scopedAt pos selected emptyTypingContext expr'
+
+-- | Normalize a selection found by 'scopedNormalize'.
+--
+--   'Nothing' for the budget quotes the whole normal form. A cut quote is
+--   returned as 'QuotedCut'.
+normalizeScoped
+    :: Maybe Int
+    -> TypingContext Src
+    -> Expr Src Void
+    -> Quoted (Expr Src Void)
+normalizeScoped budget ctx found =
+    case budget of
         Nothing ->
-            (normalizeWithContext ctx found, False)
+            QuotedComplete (normalizeWithContext ctx found)
         Just bytes ->
             normalizeWithContextBounded bytes ctx found
 

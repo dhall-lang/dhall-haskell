@@ -106,6 +106,7 @@ module Dhall.Import (
     , loadCollectingShared
     , normalizeLoaded
     , normalizeLoadedCapped
+    , Quoted (..)
     , localToPath
     , hashExpression
     , hashExpressionToCode
@@ -204,6 +205,7 @@ import Control.Monad.IO.Class     (MonadIO (..))
 import qualified Data.List.NonEmpty               as NonEmpty
 import Data.Text                  (Text)
 import Data.Void                  (Void)
+import Dhall.Eval                 (Quoted (..))
 import Dhall.Import.Cache
     ( decodeSemanticCache
     , hashExpression

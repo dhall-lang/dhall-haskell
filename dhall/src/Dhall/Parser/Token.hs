@@ -785,12 +785,6 @@ posixEnvironmentVariableCharacter =
         ||  ('\x3E' <= c && c <= '\x5B')
         ||  ('\x5D' <= c && c <= '\x7E')
 
-quotedPathCharacter :: Char -> Bool
-quotedPathCharacter c =
-        ('\x20' <= c && c <= '\x21')
-    ||  ('\x23' <= c && c <= '\x2E')
-    ||  ('\x30' <= c && c <= '\x10FFFF')
-
 {-| The @pathComponent@ function uses this type to distinguish whether to parse
     a URL path component or a file path component
 -}
@@ -810,7 +804,7 @@ pathComponent componentType = do
 
     let quotedPathData = do
             _ <- char '"'
-            t <- Text.Megaparsec.takeWhile1P Nothing quotedPathCharacter
+            t <- Text.Megaparsec.takeWhile1P Nothing Dhall.Syntax.quotedPathCharacter
             _ <- char '"'
             return t
 

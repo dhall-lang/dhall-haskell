@@ -6,6 +6,7 @@
 {-# LANGUAGE NamedFieldPuns    #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards   #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE ViewPatterns      #-}
 
 module Dhall.Repl
@@ -17,11 +18,14 @@ module Dhall.Repl
     ) where
 
 import Control.Exception
-    ( SomeException (SomeException)
+    ( Exception
+    , SomeException
     , displayException
+    , evaluate
+    , fromException
     , throwIO
     )
-import Control.Monad     (forM_, when)
+import Control.Monad     (forM, forM_, when)
 #if !(MIN_VERSION_base(4,13,0))
 import Control.Monad.Fail (MonadFail)
 #endif
@@ -42,10 +46,11 @@ import Data.Void                           (Void)
 import Dhall.Bounded
     ( Bound (..)
     , WorkLimit (..)
+    , cutoffDisplay
     , prettyBounded
     , runLimited
-    , withAllocationLimit
     )
+import Dhall.Eval                          (Quoted (..))
 import Dhall.Import                        (hashExpressionToCode)
 import Dhall.Parser                        (Parser (..))
 import Dhall.Pretty                        (Ann, CharacterSet (..))
@@ -61,6 +66,7 @@ import qualified Control.Monad.Trans.State.Strict    as State
 import qualified Data.HashSet
 import qualified Data.Text                           as Text
 import qualified Data.Text.IO                        as Text.IO
+import qualified Data.Text.Lazy                      as Lazy.Text
 import qualified Dhall
 import qualified Dhall.Context
 import qualified Dhall.Core
@@ -83,6 +89,7 @@ import qualified Dhall.Util                          as Util
 import qualified Dhall.Version                       as Meta
 import qualified Prettyprinter                       as Pretty
 import qualified Prettyprinter.Render.Terminal       as Pretty (renderIO)
+import qualified System.AtomicWrite.Writer.LazyText  as AtomicWrite.LazyText
 import qualified System.Console.ANSI
 import qualified System.Console.Haskeline.Completion as Haskeline
 import qualified System.IO
@@ -183,6 +190,7 @@ data Env = Env
   , envRemoteImportMode  :: Dhall.RemoteImportMode
   , envLogFlags          :: Dhall.LogFlags
   , envParserImplementation :: Dhall.ParserImplementation
+  , replaying            :: Bool
   }
 
 
@@ -217,6 +225,7 @@ emptyEnv =
     , envRemoteImportMode = Dhall.AllowRemoteImports
     , envLogFlags = Dhall.defaultLogFlags
     , envParserImplementation = Dhall.HappyParser
+    , replaying = False
     }
 
 
@@ -259,37 +268,58 @@ loadHere expression = do
     liftIO (State.evalStateT (Dhall.loadWith expression) status)
 
 
-eval :: ( MonadIO m, MonadState Env m ) => String -> m ()
-eval src = do
+-- | A work limit stopped a REPL command.  The message matches the CLI.
+data ReplWorkLimit = ReplWorkLimit WorkLimit
+  deriving (Show)
+
+instance Exception ReplWorkLimit
+
+workLimitMessage :: WorkLimit -> Text
+workLimitMessage AllocationExceeded =
+  "Error: evaluation exceeded --max-allocation"
+workLimitMessage TimeExceeded =
+  "Error: evaluation exceeded --max-evaluation-time"
+
+-- | Apply allocation and time limits once around one evaluation command.
+--
+--   The command runs as a 'State.StateT' action so the allocation counter
+--   lives on one thread.  Nested commands must not re-arm that counter:
+--   doing so would reset or disable the outer limit.  A limit failure is
+--   thrown so @:load@ can restore the previous context.
+applyWorkLimits
+  :: (MonadIO m, MonadState Env m)
+  => (Env -> IO (a, Env))
+  -> m a
+applyWorkLimits run = do
   env <- get
 
-  case replMaxEvaluationTime (replLimits env) of
-    Nothing ->
-      evalUnlimited src
+  let allocation = replMaxAllocation (replLimits env)
+      timeout = fmap secondsToMicros (replMaxEvaluationTime (replLimits env))
 
-    Just seconds -> do
-      outcome <-
-        liftIO
-          ( runLimited
-              (replMaxAllocation (replLimits env))
-              (Just (secondsToMicros seconds))
-              (State.runStateT (evalUnlimited src) env)
-          )
+  outcome <-
+    liftIO $
+      case (allocation, timeout) of
+        (Nothing, Nothing) ->
+          Right <$> run env
+        _ ->
+          runLimited allocation timeout (run env)
 
-      case outcome of
-        Left AllocationExceeded ->
-          writeOutputHandle
-            "Error: evaluation exceeded --max-allocation\n"
+  case outcome of
+    Left reason ->
+      liftIO (throwIO (ReplWorkLimit reason))
 
-        Left TimeExceeded ->
-          writeOutputHandle
-            "Error: evaluation exceeded --max-evaluation-time\n"
+    Right (value, newEnv) -> do
+      put newEnv
+      return value
 
-        Right (_, newEnv) ->
-          put newEnv
+eval :: ( MonadIO m, MonadState Env m ) => String -> m ()
+eval src = do
+  prepared <-
+    applyWorkLimits (\env -> State.runStateT (evalPrepare src) env)
+  publishOutput True prepared
 
-evalUnlimited :: ( MonadIO m, MonadState Env m ) => String -> m ()
-evalUnlimited src = do
+evalPrepare :: ( MonadIO m, MonadState Env m ) => String -> m PreparedOutput
+evalPrepare src = do
   loaded <-
     parseAndLoad src
 
@@ -310,22 +340,30 @@ evalUnlimited src = do
 
       limits = replLimits env
 
-      (normalized, quoteCut) =
+      normalized =
         case (replMaxOutputSize limits, replCSE limits) of
           (Just nbytes, Nothing) ->
             Dhall.quoteCheckedValueBounded nbytes context checked
 
           _ ->
-            (Dhall.quoteCheckedValue context checked, False)
+            QuotedComplete (Dhall.quoteCheckedValue context checked)
 
   modify ( \e -> e { envIt = Just checked } )
 
-  output quoteCut normalized
+  prepareQuoted normalized
 
 
 
 typeOf :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m ()
 typeOf src = do
+  (spaced, prepared) <-
+    applyWorkLimits (\env -> State.runStateT (typeOfPrepare src) env)
+  publishOutput spaced prepared
+
+typeOfPrepare
+  :: ( MonadFail m, MonadIO m, MonadState Env m )
+  => String -> m (Bool, PreparedOutput)
+typeOfPrepare src = do
   loaded <-
     parseAndLoad src
 
@@ -338,18 +376,20 @@ typeOf src = do
       when (Dhall._logTypecheck (envLogFlags env)) $
         Util.printLog Util.LogTypecheck "Typechecking REPL input"
 
-      (exprType, quoteCut) <-
+      exprType <-
         case Dhall.typeWithContextBounded nbytes (contextWithIt env) loaded of
           Left  e -> liftIO (wrap (throwIO e))
           Right a -> return a
 
-      outputWithoutSpacing quoteCut exprType
+      prepared <- prepareQuoted exprType
+      return (False, prepared)
 
     _ -> do
       exprType <-
         typeCheck loaded
 
-      output False exprType
+      prepared <- prepareQuoted (QuotedComplete exprType)
+      return (True, prepared)
 
 
 normalize
@@ -363,26 +403,6 @@ normalize e = do
 
   return (Dhall.normalizeWithContext (contextWithIt env) e)
 
-normalizeForOutput
-  :: ( MonadIO m, MonadState Env m )
-  => Dhall.Expr Dhall.Src Void -> m (Dhall.Expr Dhall.Src Void, Bool)
-normalizeForOutput e = do
-  env <- get
-
-  when (Dhall._logNF (envLogFlags env)) $
-      Util.printLog Util.LogNF "Normalizing REPL input"
-
-  let limits = replLimits env
-  -- CSE rewrites the printed term, so the byte budget is applied to that
-  -- text rather than to the unreduced quote.
-  case (replMaxOutputSize limits, replCSE limits) of
-    (Just nbytes, Nothing) ->
-      return (Dhall.normalizeWithContextBounded nbytes (contextWithIt env) e)
-
-    _ ->
-      return (Dhall.normalizeWithContext (contextWithIt env) e, False)
-
-
 typeCheck
   :: ( MonadIO m, MonadState Env m )
   => Dhall.Expr Dhall.Src Void -> m ( Dhall.Expr Dhall.Src Void )
@@ -394,12 +414,13 @@ typeCheck expression = do
 
   let wrap = whenExplaining (explain env)
 
-  let check =
-          case Dhall.typeWithContext (contextWithIt env) expression of
-            Left  e -> wrap (throwIO e)
-            Right a -> return a
-
-  liftIO (withAllocationLimit (replMaxAllocation (replLimits env)) check)
+  -- Allocation and time limits belong to the surrounding command, not to
+  -- this check.  Re-arming here would reset a counter the command already
+  -- started, and disarming afterwards would drop the limit for later work.
+  liftIO $
+    case Dhall.typeWithContext (contextWithIt env) expression of
+      Left  e -> wrap (throwIO e)
+      Right a -> return a
 
 -- Split on the first '=' if there is any
 parseAssignment :: String -> Either String (String, String)
@@ -411,6 +432,14 @@ parseAssignment str
 
 addBinding :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m ()
 addBinding string = do
+  prepared <-
+    applyWorkLimits (\env -> State.runStateT (addBindingPrepare string) env)
+  publishOutput True prepared
+
+addBindingPrepare
+  :: ( MonadFail m, MonadIO m, MonadState Env m )
+  => String -> m PreparedOutput
+addBindingPrepare string = do
   let parseBinding =
           Parser.Expression.letBinding
               (Parser.Expression.parsers
@@ -470,7 +499,7 @@ addBinding string = do
           }
     )
 
-  output False (Expr.Annot (Expr.Var (Dhall.V variable 0)) bindingType)
+  prepareQuoted (QuotedComplete (Expr.Annot (Expr.Var (Dhall.V variable 0)) bindingType))
 
 clearBindings :: (MonadFail m, MonadState Env m) => String -> m ()
 clearBindings _ = modify adapt
@@ -486,14 +515,26 @@ clearBindings _ = modify adapt
 
 hashBinding :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m ()
 hashBinding src = do
+  hashed <-
+    applyWorkLimits (\env -> State.runStateT (hashBindingPrepare src) env)
+  publishOutput False (PreparedText hashed)
+
+hashBindingPrepare :: ( MonadFail m, MonadIO m, MonadState Env m ) => String -> m Text
+hashBindingPrepare src = do
   loadedExpression <- parseAndLoad src
 
   _ <- typeCheck loadedExpression
 
+  -- Hashing needs the complete normal form.  The interactive output cap
+  -- does not apply, and quoting is not cut short.
   normalizedExpression <- normalize loadedExpression
 
-  writeOutputHandle
-    (hashExpressionToCode (Dhall.Core.alphaNormalize normalizedExpression))
+  let hashed =
+        hashExpressionToCode (Dhall.Core.alphaNormalize normalizedExpression)
+
+  _ <- liftIO (evaluate (Text.length hashed))
+
+  return hashed
 
 saveFilePrefix :: FilePath
 saveFilePrefix = ".dhall-repl"
@@ -558,29 +599,43 @@ loadBinding file = do
       runCommand _ = Fail.fail $
         ":load expects `" <> file <> "` to contain a command"
 
-  -- Keep current handle in scope
-  Env { outputHandle } <- get
+  env0 <- get
 
-  -- Discard output
-  modify (\e -> e { outputHandle = Nothing })
+  -- Discard successful command output, but keep the previous context if a
+  -- replayed command fails.  Work-limit errors must not be swallowed.
+  modify (\e -> e { outputHandle = Nothing, replaying = True })
 
-  -- Run all the commands
-  forM_ commands (runCommand . unlines)
+  outcome <- tryRepl (forM_ commands (runCommand . unlines))
 
-  -- Restore the previous handle
-  modify (\e -> e { outputHandle = outputHandle })
-
-  writeOutputHandle $ "Loaded `" <> Text.pack file <> "`\n"
+  case outcome of
+    Left err -> do
+      put env0
+      liftIO (throwIO (err :: SomeException))
+    Right () -> do
+      modify (\e -> e { outputHandle = outputHandle env0, replaying = False })
+      writeOutputHandle $ "Loaded `" <> Text.pack file <> "`\n"
 
 saveBinding :: ( MonadFail m, MonadIO m, MonadState Env m ) => Either String (String, String) -> m ()
+saveBinding assignment = do
+  (file, serialized, success) <-
+    applyWorkLimits (\env -> State.runStateT (serializeSave assignment) env)
+
+  liftIO (AtomicWrite.LazyText.atomicWriteFile file (Lazy.Text.fromStrict serialized))
+
+  writeOutputHandle success
+
+serializeSave
+  :: ( MonadFail m, MonadIO m, MonadState Env m )
+  => Either String (String, String)
+  -> m (FilePath, Text, Text)
 -- Save all the bindings into a context save file
-saveBinding (Left "") = do
+serializeSave (Left "") = do
   file <- nextSaveFile
 
-  saveBinding (Left file)
+  serializeSave (Left file)
 
 -- Save all the bindings into `file`
-saveBinding (Left file) = do
+serializeSave (Left file) = do
   env <- get
 
   let bindings
@@ -589,39 +644,50 @@ saveBinding (Left file) = do
         . Dhall.Context.toList
         $ envBindings env
 
-      handler handle =
-          State.evalStateT
-            (forM_ bindings $ \(name, expr) -> do
-              let doc = Dhall.Pretty.Internal.prettyLabel name
+  serialized <-
+    fmap Text.concat $
+      forM bindings $ \(name, expr) -> do
+        let doc = Dhall.Pretty.Internal.prettyLabel name
+            label = Dhall.Pretty.Internal.docToStrictText doc
+        rendered <- serializeComplete expr
+        return (":let " <> label <> " = " <> rendered <> "\n")
 
-              let label = Dhall.Pretty.Internal.docToStrictText doc
+  -- Force the whole document before the destination is opened.
+  _ <- liftIO (evaluate (Text.length serialized))
 
-              liftIO (System.IO.hPutStr handle $ ":let " <> Text.unpack label <> " = ")
-              outputWithoutSpacing False expr)
-            (env { outputHandle = Just handle })
-
-  liftIO (System.IO.withFile file System.IO.WriteMode handler)
-
-  writeOutputHandle $ "Context saved to `" <> Text.pack file <> "`\n"
+  return (file, serialized, "Context saved to `" <> Text.pack file <> "`\n")
 
 -- Save a single expression to `file`
-saveBinding (Right (file, src)) = do
+serializeSave (Right (file, src)) = do
   loadedExpression <- parseAndLoad src
 
   _ <- typeCheck loadedExpression
 
-  (normalizedExpression, quoteCut) <- normalizeForOutput loadedExpression
+  -- A save file is a complete serialization, not an interactive display.
+  -- The output cap and CSE stay off this path.
+  normalizedExpression <- normalize loadedExpression
 
-  env <- get
+  rendered <- serializeComplete normalizedExpression
 
-  let handler handle =
-          State.evalStateT
-            (output quoteCut normalizedExpression)
-            (env { outputHandle = Just handle })
+  let serialized = rendered <> "\n"
 
-  liftIO (System.IO.withFile file System.IO.WriteMode handler)
+  _ <- liftIO (evaluate (Text.length serialized))
 
-  writeOutputHandle $ "Expression saved to `" <> Text.pack file <> "`\n"
+  return (file, serialized, "Expression saved to `" <> Text.pack file <> "`\n")
+
+-- | Render a complete expression for a save file.  Display limits do not
+-- apply: a truncated or CSE-rewritten save would not reload as the same
+-- value.
+serializeComplete
+  :: (Pretty.Pretty a, Ord a, MonadIO m, MonadState Env m)
+  => Dhall.Expr Src a
+  -> m Text
+serializeComplete expr = do
+  Env { characterSet } <- get
+  let doc = Dhall.Pretty.prettyCharacterSet characterSet expr
+      rendered = Dhall.Pretty.Internal.docToStrictText doc
+  _ <- liftIO (evaluate (Text.length rendered))
+  return rendered
 
 setOption :: ( MonadIO m, MonadState Env m ) => String -> m ()
 setOption "--explain" =
@@ -830,14 +896,29 @@ finaliser = do
   pure Repline.Exit
 
 dontCrash :: Repl () -> Repl ()
-dontCrash m =
+dontCrash m = do
+  Env { replaying } <- get
+  if replaying
+    then m
+    else
+      catchAll m $ \e ->
+        case fromException e of
+          Just (ReplWorkLimit reason) ->
+            liftIO (putStrLn (Text.unpack (workLimitMessage reason)))
+          Nothing ->
+            liftIO (putStrLn (displayException e))
+
+tryRepl :: Repl a -> Repl (Either SomeException a)
+tryRepl action =
+  catchAll (Right <$> action) (return . Left)
+
+catchAll :: Repl a -> (SomeException -> Repl a) -> Repl a
+catchAll =
 #if MIN_VERSION_haskeline(0,8,0)
   Control.Monad.Catch.catch
 #else
   System.Console.Haskeline.MonadException.catch
 #endif
-    m
-    ( \ e@SomeException{} -> liftIO ( putStrLn ( displayException e ) ) )
 
 writeOutputHandle :: (MonadIO m, MonadState Env m) => Text -> m ()
 writeOutputHandle txt = do
@@ -847,41 +928,76 @@ writeOutputHandle txt = do
     Just handle -> liftIO $ Text.IO.hPutStrLn handle txt
     Nothing     -> pure ()
 
-output
+-- | A finished REPL document, forced under the work limits and written
+--   afterwards so an interrupt cannot leave a stdout prefix.
+data PreparedOutput
+  = PreparedLines [Text]
+  | PreparedDoc (Doc Ann)
+  | PreparedText Text
+
+prepareQuoted
   :: (Pretty.Pretty a, Ord a, MonadState Env m, MonadIO m)
-  => Bool -> Dhall.Expr Src a -> m ()
-output quoteCut expr = do
-  writeOutputHandle "" -- Visual spacing
+  => Quoted (Dhall.Expr Src a) -> m PreparedOutput
+prepareQuoted quoted = do
+  Env { characterSet, replLimits = ReplLimits { replMaxOutputSize, replCSE } } <- get
 
-  outputWithoutSpacing quoteCut expr
+  case quoted of
+    QuotedCut -> do
+      let marker = cutoffDisplay replMaxOutputSize <> "\n"
+      _ <- liftIO (evaluate (Text.length marker))
+      return
+        (PreparedLines
+            [ marker
+            , "Error: output exceeded --max-output-size\n"
+            ])
+    QuotedComplete expr -> do
+      let displayed = Dhall.Core.prettyWithCSEUsing characterSet replCSE expr
+          doc = Dhall.Pretty.prettyCharacterSet characterSet displayed
 
-  writeOutputHandle "" -- Visual spacing
+      case replMaxOutputSize of
+        Nothing -> do
+          liftIO (forceDoc doc)
+          return (PreparedDoc doc)
 
-outputWithoutSpacing
-  :: (Pretty.Pretty a, Ord a, MonadState Env m, MonadIO m)
-  => Bool -> Dhall.Expr Src a -> m ()
-outputWithoutSpacing quoteCut expr = do
-  Env { characterSet, outputHandle, replLimits = ReplLimits { replMaxOutputSize, replCSE } } <- get
+        Just nbytes ->
+          case prettyBounded nbytes doc of
+            Truncated text -> do
+              _ <- liftIO (evaluate (Text.length text))
+              return
+                (PreparedLines
+                    [ text
+                    , "Error: output exceeded --max-output-size\n"
+                    ])
 
-  let displayed = Dhall.Core.prettyWithCSE replCSE expr
-      doc = Dhall.Pretty.prettyCharacterSet characterSet displayed
+            Complete _ -> do
+              liftIO (forceDoc doc)
+              return (PreparedDoc doc)
 
-  case replMaxOutputSize of
-    Nothing ->
-      renderDoc outputHandle doc
+forceDoc :: Doc Ann -> IO ()
+forceDoc doc =
+  evaluate
+    (Text.length
+        (Dhall.Pretty.Internal.docToStrictText doc))
+    >> return ()
 
-    Just nbytes ->
-      case prettyBounded nbytes doc of
-        Truncated text -> do
-          writeOutputHandle text
-          writeOutputHandle "Error: output exceeded --max-output-size\n"
+publishOutput
+  :: (MonadIO m, MonadState Env m)
+  => Bool -> PreparedOutput -> m ()
+publishOutput spaced prepared = do
+  when spaced (writeOutputHandle "")
+  publishPrepared prepared
+  when spaced (writeOutputHandle "")
 
-        Complete _
-          | quoteCut -> do
-              renderDoc outputHandle doc
-              writeOutputHandle "Error: output exceeded --max-output-size\n"
-          | otherwise ->
-              renderDoc outputHandle doc
+publishPrepared
+  :: (MonadIO m, MonadState Env m)
+  => PreparedOutput -> m ()
+publishPrepared (PreparedLines texts) =
+  mapM_ writeOutputHandle texts
+publishPrepared (PreparedDoc doc) = do
+  Env { outputHandle } <- get
+  renderDoc outputHandle doc
+publishPrepared (PreparedText text) =
+  writeOutputHandle text
 
 renderDoc
   :: MonadIO m

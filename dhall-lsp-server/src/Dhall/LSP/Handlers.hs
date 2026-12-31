@@ -20,6 +20,7 @@ import Dhall.Core
     , headers
     , pretty
     )
+import Dhall.Eval   (Quoted (..))
 import Dhall.Import (chainedImport, localToPath)
 import Dhall.Parser (Header, ParserImplementation, Src (..))
 
@@ -86,6 +87,7 @@ import Dhall.LSP.Backend.Prefix
 import Dhall.LSP.Backend.Typing
     ( annotateLetExpr
     , exprAt
+    , normalizeScoped
     , scopedNormalize
     , typeAtExpr
     , typeAtExprWithContextBounded
@@ -411,31 +413,35 @@ rangesOverlap (Range left1 right1) (Range left2 right2) =
 typeToHover
     :: Int
     -> Maybe Core.CSEOptions
-    -> Bool
     -> Maybe Src
-    -> Expr Src Void
+    -> Quoted (Expr Src Void)
     -> Hover
-typeToHover maxOutputSize cseOpts quoteCut mSrc typ = Hover{ _contents, _range }
+typeToHover maxOutputSize cseOpts mSrc quoted = Hover{ _contents, _range }
   where
     _range = fmap (rangeToJSON . rangeFromDhall) mSrc
-    displayed =
-        Core.prettyWithCSE cseOpts typ
-    rendered =
-        case Bounded.prettyBounded
-                maxOutputSize
-                (Pretty.prettyCharacterSet Pretty.Unicode displayed) of
-            Bounded.Complete text
-                | quoteCut -> markCutoff text
-                | otherwise -> text
-            Bounded.Truncated text -> text
-    -- Quoting can stop on a prefix whose layout is shorter than the cap.
-    -- The ellipsis is what says the type continues.
-    markCutoff text
-        | Text.isSuffixOf "…" text = text
-        | Text.length text >= maxOutputSize =
-            Text.take (max 0 (maxOutputSize - 1)) text <> "…"
-        | otherwise = text <> "…"
+    rendered = case quoted of
+        QuotedCut ->
+            Bounded.cutoffDisplay (Just maxOutputSize)
+        QuotedComplete typ ->
+            case Bounded.prettyBounded
+                    maxOutputSize
+                    (Pretty.prettyCharacterSet Pretty.Unicode (Core.prettyWithCSE cseOpts typ)) of
+                Bounded.Complete text -> text
+                Bounded.Truncated text -> text
     _contents = InL (mkPlainText rendered)
+
+-- | Completion type details use the same output cap as hover.
+completionDetail
+    :: Int
+    -> Maybe Core.CSEOptions
+    -> Expr Src Void
+    -> Text
+completionDetail maxOutputSize cseOpts typ =
+    case Bounded.prettyBounded
+            maxOutputSize
+            (Pretty.prettyCharacterSet Pretty.Unicode (Core.prettyWithCSE cseOpts typ)) of
+        Bounded.Complete text -> text
+        Bounded.Truncated text -> text
 
 -- | The source text covered by a range.
 sliceInRange :: Text -> Range -> Text
@@ -481,12 +487,12 @@ hoverFromExpr
             Just _ -> Nothing
             Nothing -> Just maxOutputSize
     in case typeAtExprWithContextBounded quoteBudget ctx pos expr of
-        Right (Just src, typ, cut)
+        Right (Just src, quoted)
             | let range_ = rangeFromDhall src
             , sliceInRange fromText range_ == sliceInRange current range_ ->
-                Just (typeToHover maxOutputSize cseOpts cut (Just src) typ)
-        Right (Nothing, typ, cut) ->
-            Just (typeToHover maxOutputSize cseOpts cut Nothing typ)
+                Just (typeToHover maxOutputSize cseOpts (Just src) quoted)
+        Right (Nothing, quoted) ->
+            Just (typeToHover maxOutputSize cseOpts Nothing quoted)
         _ ->
             Nothing
 
@@ -610,7 +616,7 @@ hoverCachedImport maxOutputSize cseOpts pos parsed fileId cache =
         | (range_, imp) <- embedsWithRanges parsed
         , rangesOverlap range_ (Range pos pos)
         , Just (typ, _) <- [lookupCachedImport fileId cache imp]
-        , let hover = typeToHover maxOutputSize cseOpts False Nothing (Core.renote typ)
+        , let hover = typeToHover maxOutputSize cseOpts Nothing (QuotedComplete (Core.renote typ))
         ]
 
 hoverHandler :: EvaluateSettings -> Handlers HandlerM
@@ -1739,7 +1745,7 @@ completionHandler settings =
             else return []
     let completions = dotted ++ typed
 
-    cfg <- liftLSP LSP.getConfig
+    cfg@ServerConfig { maxOutputSize } <- liftLSP LSP.getConfig
     let cseOpts = cseOptionsFromServerConfig cfg
 
     let toCompletionItem (Completion {..}) = CompletionItem {..}
@@ -1748,7 +1754,7 @@ completionHandler settings =
           _labelDetails = Nothing
           _kind = Nothing
           _tags = mempty
-          _detail = fmap (pretty . Core.prettyWithCSE cseOpts) completeType
+          _detail = fmap (completionDetail maxOutputSize cseOpts) completeType
           _documentation = Nothing
           _deprecated = Nothing
           _preselect = Nothing
@@ -1898,47 +1904,52 @@ executeNormalize settings request respond = do
                      let LSP.Types.Range (Position line_ col) _ = range_
                      return
                          (scopedNormalize
-                             quoteBudget
                              (fromIntegral line_, fromIntegral col)
                              selected
                              typed))
         (\_ -> return Nothing)
     logWithSettings settings' Dhall.LogNF ("Normalizing selection in " <> getUri uri_)
-    let rendered nf cut
-            | cut =
-                Nothing
-            | otherwise =
-                let charSet =
-                        Pretty.chooseCharsetOrUseDefault
-                            (Pretty.detectCharacterSet nf)
-                            chosenCharacterSet
-                    doc =
-                        Pretty.prettyCharacterSet
-                            charSet
-                            (Core.prettyWithCSE cseOpts nf)
-                in case Bounded.prettyBounded bytes doc of
-                    Bounded.Truncated _ ->
-                        Nothing
-                    Bounded.Complete text ->
-                        Just text
+    let rendered QuotedCut =
+            Nothing
+        rendered (QuotedComplete nf) =
+            let charSet =
+                    Pretty.chooseCharsetOrUseDefault
+                        (Pretty.detectCharacterSet nf)
+                        chosenCharacterSet
+                doc =
+                    Pretty.prettyCharacterSet charSet displayed
+                displayed = Core.prettyWithCSEUsing charSet cseOpts nf
+                isLet = case Core.shallowDenote displayed of
+                    Core.Let _ _ -> True
+                    _ -> False
+            in case Bounded.prettyBounded bytes doc of
+                Bounded.Truncated _ ->
+                    Nothing
+                Bounded.Complete text ->
+                    Just (isLet, text)
+        runNormalize normalize =
+            Bounded.runLimited
+                (Just allocationBytes)
+                (Just timeoutMicros)
+                (do quoted <- normalize
+                    evaluate (force (rendered quoted)))
+    -- Finding the scoped selection happens first.  Normalization, CSE, and
+    -- rendering run inside the timer for both CSE-on and CSE-off.
     outcome <- liftIO $ case scoped of
-        Just (scopedNF, cut) ->
-            Bounded.runLimited
-                (Just allocationBytes)
-                (Just timeoutMicros)
-                (evaluate (force (rendered scopedNF cut)))
+        Just (ctx, found) ->
+            runNormalize (return (normalizeScoped quoteBudget ctx found))
         Nothing ->
-            Bounded.runLimited
-                (Just allocationBytes)
-                (Just timeoutMicros)
-                (do (nf, cut) <- Bounded.normalizeCapped quoteBudget expr
-                    evaluate (force (rendered nf cut)))
+            runNormalize (Bounded.normalizeCapped quoteBudget expr)
     case outcome of
         Left _ ->
             throwE (Warning, "Evaluation limit exceeded; the edit was refused.")
         Right Nothing ->
             throwE (Warning, "Normal form exceeded maxOutputSize; the edit was refused.")
-        Right (Just _newText) -> do
+        Right (Just (isLet, renderedText)) -> do
+            -- CSE can introduce a top-level @let@, which is not valid in
+            -- every splice context.  Parenthesize when needed and reparse
+            -- the surrounding document before applying the edit.
+            _newText <- adaptNormalizedEdit txt range_ bytes isLet renderedText
             let _range = range_
                 _edit = WorkspaceEdit
                     { _changes = Just (Map.singleton uri_ [TextEdit { _range, _newText }])
@@ -1953,6 +1964,59 @@ executeNormalize settings request respond = do
                         ApplyWorkspaceEditParams { _label, _edit }
                         nullHandler
             return ()
+
+-- | Preserve the replacement's scope and check the surrounding parse.
+adaptNormalizedEdit
+    :: Text
+    -> LSP.Types.Range
+    -> Int
+    -> Bool
+    -> Text
+    -> HandlerM Text
+adaptNormalizedEdit original range_ maxBytes isLet renderedText = do
+    originalParsed <- parseDoc original
+    let -- A CSE @let@ is parenthesized even when the unparenthesized splice
+        -- still parses: otherwise the generated binding can capture a name
+        -- to the right of the selection.
+        wrapped = "(" <> renderedText <> ")"
+        preferred = if isLet then wrapped else renderedText
+        tryCandidate candidate = parseDoc (replaceRange original range_ candidate)
+        fits candidate =
+            Bounded.utf8Bytes candidate <= maxBytes
+        refuseTooLarge =
+            throwE (Warning, "Normal form exceeded maxOutputSize; the edit was refused.")
+        refuseParse =
+            throwE
+                ( Warning
+                , "The normalized selection would not parse in context; the edit was refused."
+                )
+    chosen <- case originalParsed of
+        -- A buffer that already fails to parse cannot be used to judge the
+        -- splice.  Parenthesize a @let@ anyway so the replacement stays
+        -- capture-safe if the surrounding text is repaired later.
+        Left _ ->
+            return preferred
+        Right _ -> do
+            parsed <- tryCandidate preferred
+            case parsed of
+                Right _ -> return preferred
+                Left _ | isLet -> refuseParse
+                Left _ -> do
+                    wrappedParsed <- tryCandidate wrapped
+                    case wrappedParsed of
+                        Right _ -> return wrapped
+                        Left _ -> refuseParse
+    if fits chosen
+        then return chosen
+        else refuseTooLarge
+
+replaceRange :: Text -> LSP.Types.Range -> Text -> Text
+replaceRange source range_ replacement =
+    Text.take from source <> replacement <> Text.drop to source
+  where
+    Range start end = rangeFromJSON range_
+    from = positionToOffset source start
+    to = positionToOffset source end
 
 executeShowOriginal
     :: EvaluateSettings
