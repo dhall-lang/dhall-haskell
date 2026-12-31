@@ -50,6 +50,7 @@ import Dhall.Bounded
     , prettyBounded
     , runLimited
     )
+import Dhall.Eval                          (Quoted (..))
 import Dhall.Import                        (hashExpressionToCode)
 import Dhall.Parser                        (Parser (..))
 import Dhall.Pretty                        (Ann, CharacterSet (..))
@@ -337,17 +338,17 @@ evalUnlimited src = do
 
       limits = replLimits env
 
-      (normalized, quoteCut) =
+      normalized =
         case (replMaxOutputSize limits, replCSE limits) of
           (Just nbytes, Nothing) ->
             Dhall.quoteCheckedValueBounded nbytes context checked
 
           _ ->
-            (Dhall.quoteCheckedValue context checked, False)
+            QuotedComplete (Dhall.quoteCheckedValue context checked)
 
   modify ( \e -> e { envIt = Just checked } )
 
-  output quoteCut normalized
+  output normalized
 
 
 
@@ -369,18 +370,18 @@ typeOfUnlimited src = do
       when (Dhall._logTypecheck (envLogFlags env)) $
         Util.printLog Util.LogTypecheck "Typechecking REPL input"
 
-      (exprType, quoteCut) <-
+      exprType <-
         case Dhall.typeWithContextBounded nbytes (contextWithIt env) loaded of
           Left  e -> liftIO (wrap (throwIO e))
           Right a -> return a
 
-      outputWithoutSpacing quoteCut exprType
+      outputWithoutSpacing exprType
 
     _ -> do
       exprType <-
         typeCheck loaded
 
-      output False exprType
+      output (QuotedComplete exprType)
 
 
 normalize
@@ -486,7 +487,7 @@ addBindingUnlimited string = do
           }
     )
 
-  output False (Expr.Annot (Expr.Var (Dhall.V variable 0)) bindingType)
+  output (QuotedComplete (Expr.Annot (Expr.Var (Dhall.V variable 0)) bindingType))
 
 clearBindings :: (MonadFail m, MonadState Env m) => String -> m ()
 clearBindings _ = modify adapt
@@ -911,28 +912,26 @@ writeOutputHandle txt = do
 
 output
   :: (Pretty.Pretty a, Ord a, MonadState Env m, MonadIO m)
-  => Bool -> Dhall.Expr Src a -> m ()
-output quoteCut expr = do
+  => Quoted (Dhall.Expr Src a) -> m ()
+output quoted = do
   writeOutputHandle "" -- Visual spacing
 
-  outputWithoutSpacing quoteCut expr
+  outputWithoutSpacing quoted
 
   writeOutputHandle "" -- Visual spacing
 
 outputWithoutSpacing
   :: (Pretty.Pretty a, Ord a, MonadState Env m, MonadIO m)
-  => Bool -> Dhall.Expr Src a -> m ()
-outputWithoutSpacing quoteCut expr = do
+  => Quoted (Dhall.Expr Src a) -> m ()
+outputWithoutSpacing quoted = do
   Env { characterSet, outputHandle, replLimits = ReplLimits { replMaxOutputSize, replCSE } } <- get
 
-  -- A cut quote is incomplete syntax.  Do not print the dummy tree as if
-  -- it were the result.
-  if quoteCut
-    then do
+  case quoted of
+    QuotedCut -> do
       writeOutputHandle (cutoffDisplay replMaxOutputSize <> "\n")
       writeOutputHandle "Error: output exceeded --max-output-size\n"
-    else do
-      let displayed = Dhall.Core.prettyWithCSE replCSE expr
+    QuotedComplete expr -> do
+      let displayed = Dhall.Core.prettyWithCSEUsing characterSet replCSE expr
           doc = Dhall.Pretty.prettyCharacterSet characterSet displayed
 
       case replMaxOutputSize of

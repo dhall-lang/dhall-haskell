@@ -4,11 +4,9 @@
 
     Quote limits, the renderer, and work limits have separate contracts.
     Quoting may stop after about @--max-output-size@ UTF-8 bytes of estimated
-    syntax.  That cutoff is reported as a 'Bool'; it is not written into the
-    quoted tree as Dhall syntax.  A cut quote is not a result: callers must
-    not print it as if it were the normal form or type.  The renderer owns
-    the real output size.  Allocation and time limits cancel work and yield
-    no partial normal form.
+    syntax.  'QuotedCut' reports that cutoff without an expression.  The
+    renderer owns the real output size.  Allocation and time limits cancel
+    work and yield no partial normal form.
 
     '--max-output-size' counts UTF-8 bytes of the unstyled rendered text.
     Prettyprinter annotations do not consume the budget.  A newline is one
@@ -35,10 +33,12 @@
 
 module Dhall.Bounded
     ( Bound(..)
+    , Quoted(..)
     , WorkLimit(..)
     , normalizeCapped
     , normalizeLimited
     , prettyBounded
+    , boundLayout
     , cutoffDisplay
     , utf8Bytes
     , runLimited
@@ -64,6 +64,7 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Void (Void)
 import Dhall.Core (Expr)
+import Dhall.Eval (Quoted(..))
 import Dhall.Pretty.Internal (layout)
 import GHC.Conc
     ( disableAllocationLimit
@@ -118,29 +119,27 @@ cutoffDisplay (Just maxBytes)
 -- | Normalize @expression@ on the current thread.
 --
 --   When output bytes are given, quoting stops once its estimate of rendered
---   text reaches that size; the 'Bool' is 'True' when quoting was cut short.
---   A cut quote is incomplete and must not be printed as the result.
---   Without output bytes given, the result is an ordinary normal form and the
---   'Bool' is 'False'.  This does not apply an allocation or time limit.
+--   text reaches that size, returning 'QuotedCut' if it cannot finish.
+--   Without an output cap, the result is always 'QuotedComplete'.
+--   This does not apply an allocation or time limit.
 normalizeCapped
     :: forall a s t. (Eq a, NFData a)
     => Maybe Int
     -> Expr s a
-    -> IO (Expr t a, Bool)
-normalizeCapped outputBytes expression =
-    case outputBytes of
-        Nothing -> do
-            let normalForm :: Expr Void a
-                normalForm = Core.normalize expression
-            forced <- evaluate (force normalForm)
-            return (Core.renote forced, False)
-        Just nbytes -> do
-            let denoted = Core.denote expression
-                value = Eval.eval Eval.Empty denoted
-                (quoted, cut) =
-                    Eval.quoteBounded nbytes Eval.EmptyNames value
-            forced <- evaluate (force quoted)
-            return (Core.renote forced, cut)
+    -> IO (Quoted (Expr t a))
+normalizeCapped outputBytes expression = do
+    forced <- evaluate (force quoted)
+    return (Core.renote <$> forced)
+  where
+    quoted :: Quoted (Expr Void a)
+    quoted = case outputBytes of
+        Nothing ->
+            QuotedComplete (Core.normalize expression)
+        Just nbytes ->
+            Eval.quoteBounded
+                nbytes
+                Eval.EmptyNames
+                (Eval.eval Eval.Empty (Core.denote expression))
 
 -- | Enable the allocation limit for one action on the current thread.
 --
@@ -190,7 +189,7 @@ normalizeLimited
     -> Maybe Int
     -> Maybe Int
     -> Expr s a
-    -> IO (Either WorkLimit (Expr t a, Bool))
+    -> IO (Either WorkLimit (Quoted (Expr t a)))
 normalizeLimited allocationBytes timeoutMicros outputBytes expression
     | exceeds allocationBytes = return (Left AllocationExceeded)
     | exceeds timeoutMicros = return (Left TimeExceeded)
@@ -207,8 +206,13 @@ normalizeLimited allocationBytes timeoutMicros outputBytes expression
 --   Layout is walked only far enough to decide whether the document fits
 --   and to keep a UTF-8 prefix for the truncated form.
 prettyBounded :: Int -> Doc ann -> Bound Text
-prettyBounded maxBytes doc =
-    case collectPrefix maxBytes (layout doc) of
+prettyBounded maxBytes = boundLayout maxBytes . layout
+
+-- | Apply the unstyled byte cap to a layout that can also be used for
+-- styled output if it fits.
+boundLayout :: Int -> Pretty.SimpleDocStream ann -> Bound Text
+boundLayout maxBytes stream =
+    case collectPrefix maxBytes stream of
         (text, False) ->
             Complete text
         (text, True) ->
@@ -291,6 +295,8 @@ utf8CharBytes c
 --   watcher are stopped when this call returns, including when the caller is
 --   cancelled while waiting for the result.
 runLimited :: Maybe Int64 -> Maybe Int -> IO a -> IO (Either WorkLimit a)
+runLimited (Just bytes) _ _ | bytes <= 0 = return (Left AllocationExceeded)
+runLimited _ (Just micros) _ | micros <= 0 = return (Left TimeExceeded)
 runLimited allocation timeoutMicros action = mask $ \restore -> do
     box <- newEmptyMVar
     worker <- forkIO $ restore $ do

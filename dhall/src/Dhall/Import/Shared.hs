@@ -33,6 +33,7 @@ import Control.Monad.IO.Class     (liftIO)
 import Control.Monad.Trans.State.Strict (StateT)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Void                  (Void)
+import Dhall.Eval                 (Quoted (..))
 import Dhall.Import.Chain         (chainImportQuietly)
 import Dhall.Import.Subst
     ( graftDenotedImports
@@ -412,24 +413,23 @@ normalizeLoaded status expression =
     Core.renote (dropImportRefs (quoteShared status expression))
 
 -- | 'normalizeLoaded', or the same evaluation with quoting stopped after
---   @budget@ bytes.  'Nothing' quotes the whole normal form and the 'Bool' is
---   'False'.
+--   the estimated rendered size reaches the byte budget.  'Nothing' always
+--   returns a 'QuotedComplete' normal form.
 normalizeLoadedCapped
     :: Maybe Int
     -> Status
     -> Expr s ImportRef
-    -> (Expr t Void, Bool)
+    -> Quoted (Expr t Void)
 normalizeLoadedCapped Nothing status expression =
-    (normalizeLoaded status expression, False)
+    QuotedComplete (normalizeLoaded status expression)
 normalizeLoadedCapped (Just nbytes) status expression =
-    (Core.renote (dropImportRefs quoted), cut)
-  where
-    env = sharedEnvironment status
-    (quoted, cut) =
+    (Core.renote . dropImportRefs) <$>
         Eval.quoteBounded
             nbytes
             (Eval.envNames env)
             (Eval.eval env (Core.denote expression))
+  where
+    env = sharedEnvironment status
 
 quoteShared :: Status -> Expr s ImportRef -> Expr Void ImportRef
 quoteShared status expression =

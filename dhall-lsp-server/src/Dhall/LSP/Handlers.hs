@@ -20,6 +20,7 @@ import Dhall.Core
     , headers
     , pretty
     )
+import Dhall.Eval   (Quoted (..))
 import Dhall.Import (chainedImport, localToPath)
 import Dhall.Parser (Header, ParserImplementation, Src (..))
 
@@ -411,22 +412,19 @@ rangesOverlap (Range left1 right1) (Range left2 right2) =
 typeToHover
     :: Int
     -> Maybe Core.CSEOptions
-    -> Bool
     -> Maybe Src
-    -> Expr Src Void
+    -> Quoted (Expr Src Void)
     -> Hover
-typeToHover maxOutputSize cseOpts quoteCut mSrc typ = Hover{ _contents, _range }
+typeToHover maxOutputSize cseOpts mSrc quoted = Hover{ _contents, _range }
   where
     _range = fmap (rangeToJSON . rangeFromDhall) mSrc
-    displayed =
-        Core.prettyWithCSE cseOpts typ
-    rendered
-        | quoteCut =
+    rendered = case quoted of
+        QuotedCut ->
             Bounded.cutoffDisplay (Just maxOutputSize)
-        | otherwise =
+        QuotedComplete typ ->
             case Bounded.prettyBounded
                     maxOutputSize
-                    (Pretty.prettyCharacterSet Pretty.Unicode displayed) of
+                    (Pretty.prettyCharacterSet Pretty.Unicode (Core.prettyWithCSE cseOpts typ)) of
                 Bounded.Complete text -> text
                 Bounded.Truncated text -> text
     _contents = InL (mkPlainText rendered)
@@ -488,12 +486,12 @@ hoverFromExpr
             Just _ -> Nothing
             Nothing -> Just maxOutputSize
     in case typeAtExprWithContextBounded quoteBudget ctx pos expr of
-        Right (Just src, typ, cut)
+        Right (Just src, quoted)
             | let range_ = rangeFromDhall src
             , sliceInRange fromText range_ == sliceInRange current range_ ->
-                Just (typeToHover maxOutputSize cseOpts cut (Just src) typ)
-        Right (Nothing, typ, cut) ->
-            Just (typeToHover maxOutputSize cseOpts cut Nothing typ)
+                Just (typeToHover maxOutputSize cseOpts (Just src) quoted)
+        Right (Nothing, quoted) ->
+            Just (typeToHover maxOutputSize cseOpts Nothing quoted)
         _ ->
             Nothing
 
@@ -617,7 +615,7 @@ hoverCachedImport maxOutputSize cseOpts pos parsed fileId cache =
         | (range_, imp) <- embedsWithRanges parsed
         , rangesOverlap range_ (Range pos pos)
         , Just (typ, _) <- [lookupCachedImport fileId cache imp]
-        , let hover = typeToHover maxOutputSize cseOpts False Nothing (Core.renote typ)
+        , let hover = typeToHover maxOutputSize cseOpts Nothing (QuotedComplete (Core.renote typ))
         ]
 
 hoverHandler :: EvaluateSettings -> Handlers HandlerM
@@ -1911,45 +1909,47 @@ executeNormalize settings request respond = do
                              typed))
         (\_ -> return Nothing)
     logWithSettings settings' Dhall.LogNF ("Normalizing selection in " <> getUri uri_)
-    let rendered nf cut
-            | cut =
-                Nothing
-            | otherwise =
-                let charSet =
-                        Pretty.chooseCharsetOrUseDefault
-                            (Pretty.detectCharacterSet nf)
-                            chosenCharacterSet
-                    doc =
-                        Pretty.prettyCharacterSet
-                            charSet
-                            (Core.prettyWithCSE cseOpts nf)
-                in case Bounded.prettyBounded bytes doc of
-                    Bounded.Truncated _ ->
-                        Nothing
-                    Bounded.Complete text ->
-                        Just text
+    let rendered QuotedCut =
+            Nothing
+        rendered (QuotedComplete nf) =
+            let charSet =
+                    Pretty.chooseCharsetOrUseDefault
+                        (Pretty.detectCharacterSet nf)
+                        chosenCharacterSet
+                doc =
+                    Pretty.prettyCharacterSet charSet displayed
+                displayed = Core.prettyWithCSEUsing charSet cseOpts nf
+                isLet = case Core.shallowDenote displayed of
+                    Core.Let _ _ -> True
+                    _ -> False
+            in case Bounded.prettyBounded bytes doc of
+                Bounded.Truncated _ ->
+                    Nothing
+                Bounded.Complete text ->
+                    Just (isLet, text)
+        runNormalize normalize =
+            Bounded.runLimited
+                (Just allocationBytes)
+                (Just timeoutMicros)
+                (do quoted <- normalize
+                    evaluate (force (rendered quoted)))
+    -- Decide whether the scoped path exists before starting the timer, but
+    -- force its quote only inside runLimited.
     outcome <- liftIO $ case scoped of
-        Just (scopedNF, cut) ->
-            Bounded.runLimited
-                (Just allocationBytes)
-                (Just timeoutMicros)
-                (evaluate (force (rendered scopedNF cut)))
+        Just quoted ->
+            runNormalize (return quoted)
         Nothing ->
-            Bounded.runLimited
-                (Just allocationBytes)
-                (Just timeoutMicros)
-                (do (nf, cut) <- Bounded.normalizeCapped quoteBudget expr
-                    evaluate (force (rendered nf cut)))
+            runNormalize (Bounded.normalizeCapped quoteBudget expr)
     case outcome of
         Left _ ->
             throwE (Warning, "Evaluation limit exceeded; the edit was refused.")
         Right Nothing ->
             throwE (Warning, "Normal form exceeded maxOutputSize; the edit was refused.")
-        Right (Just renderedText) -> do
+        Right (Just (isLet, renderedText)) -> do
             -- CSE can introduce a top-level @let@, which is not valid in
             -- every splice context.  Parenthesize when needed and reparse
             -- the surrounding document before applying the edit.
-            _newText <- adaptNormalizedEdit txt range_ bytes renderedText
+            _newText <- adaptNormalizedEdit txt range_ bytes isLet renderedText
             let _range = range_
                 _edit = WorkspaceEdit
                     { _changes = Just (Map.singleton uri_ [TextEdit { _range, _newText }])
@@ -1965,30 +1965,22 @@ executeNormalize settings request respond = do
                         nullHandler
             return ()
 
--- | The timeout covers normalization, CSE, and rendering of the selection.
--- Import loading and locating the scoped path happen first and are not
--- included.  The watchdog needs the threaded runtime; see "Dhall.Bounded".
+-- | Preserve the replacement's scope and check the surrounding parse.
 adaptNormalizedEdit
     :: Text
     -> LSP.Types.Range
     -> Int
+    -> Bool
     -> Text
     -> HandlerM Text
-adaptNormalizedEdit original range_ maxBytes renderedText = do
+adaptNormalizedEdit original range_ maxBytes isLet renderedText = do
     originalParsed <- parseDoc original
-    let wrapLet text
-            | startsWithLet text =
-                "(" <> text <> ")"
-            | otherwise =
-                text
-        -- A CSE @let@ is parenthesized even when the unparenthesized splice
+    let -- A CSE @let@ is parenthesized even when the unparenthesized splice
         -- still parses: otherwise the generated binding can capture a name
         -- to the right of the selection.
-        preferred = wrapLet renderedText
-        tryCandidate candidate = do
-            let spliced = replaceRange original range_ candidate
-            parsed <- parseDoc spliced
-            return (candidate, parsed)
+        wrapped = "(" <> renderedText <> ")"
+        preferred = if isLet then wrapped else renderedText
+        tryCandidate candidate = parseDoc (replaceRange original range_ candidate)
         fits candidate =
             Bounded.utf8Bytes candidate <= maxBytes
         refuseTooLarge =
@@ -1998,35 +1990,21 @@ adaptNormalizedEdit original range_ maxBytes renderedText = do
                 ( Warning
                 , "The normalized selection would not parse in context; the edit was refused."
                 )
-    (candidate, candidateParsed) <- tryCandidate preferred
-    chosen <- case (originalParsed, candidateParsed) of
-        (Right _, Right _) ->
-            return candidate
-        (Right _, Left _)
-            | preferred /= renderedText -> do
-                (_, plainParsed) <- tryCandidate renderedText
-                case plainParsed of
-                    Right _ ->
-                        return renderedText
-                    Left _ ->
-                        refuseParse
-            | otherwise -> do
-                let wrapped = "(" <> renderedText <> ")"
-                (_, wrappedParsed) <- tryCandidate wrapped
-                case wrappedParsed of
-                    Right _ ->
-                        return wrapped
-                    Left _ ->
-                        refuseParse
-        (Left _, _) ->
-            return preferred
+    chosen <- case originalParsed of
+        Left _ | not isLet -> return preferred
+        _ -> do
+            parsed <- tryCandidate preferred
+            case parsed of
+                Right _ -> return preferred
+                Left _ | isLet -> refuseParse
+                Left _ -> do
+                    wrappedParsed <- tryCandidate wrapped
+                    case wrappedParsed of
+                        Right _ -> return wrapped
+                        Left _ -> refuseParse
     if fits chosen
         then return chosen
         else refuseTooLarge
-
-startsWithLet :: Text -> Bool
-startsWithLet text =
-    "let" `Text.isPrefixOf` Text.stripStart text
 
 replaceRange :: Text -> LSP.Types.Range -> Text -> Text
 replaceRange source range_ replacement =

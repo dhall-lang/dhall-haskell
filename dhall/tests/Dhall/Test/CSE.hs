@@ -18,6 +18,7 @@ import qualified Dhall.TypeCheck           as TypeCheck
 import qualified Prettyprinter.Render.Text as Doc.Render.Text
 import qualified Test.Tasty                as Tasty
 import qualified Test.Tasty.HUnit          as Tasty.HUnit
+import qualified Test.Tasty.QuickCheck     as QuickCheck
 import qualified Turtle
 
 cseDirectory :: FilePath
@@ -54,9 +55,12 @@ thresholdTests =
             (format input) (format (Core.cse opts input))
 
 format :: Core.Expr s Core.Import -> Text
-format expr =
+format = formatUsing Pretty.Unicode
+
+formatUsing :: Pretty.CharacterSet -> Core.Expr s Core.Import -> Text
+formatUsing charset expr =
     let renotedExpr = Core.renote (Core.denote expr) :: Core.Expr Parser.Src Core.Import
-        doc         = Pretty.prettyCharacterSet Pretty.Unicode renotedExpr <> "\n"
+        doc         = Pretty.prettyCharacterSet charset renotedExpr <> "\n"
         docStream   = Pretty.layout doc
     in
         Doc.Render.Text.renderStrict docStream
@@ -124,7 +128,9 @@ behaviorTests =
         , Tasty.HUnit.testCase "signed zeros stay distinct" signedZeroIdentity
         , Tasty.HUnit.testCase "nested bindings stay in dependency order" nestedBindingOrder
         , Tasty.HUnit.testCase "CSE does not grow the printed term" cseDoesNotGrow
+        , Tasty.HUnit.testCase "the size gate uses the printed charset" charsetSizeGate
         , Tasty.HUnit.testCase "CSE output reparses and keeps its meaning" reparseMeaning
+        , roundTripProperty
         ]
 
 unionName :: IO ()
@@ -462,12 +468,62 @@ cseDoesNotGrow = do
     Tasty.HUnit.assertBool "CSE grew the printed term"
         (Text.length (format after) <= Text.length (format before))
 
+charsetSizeGate :: IO ()
+charsetSizeGate = do
+    let source = "\\(abcdefghij : { a : Natural }) -> \\(xyz : { b : Bool }) -> "
+            <> "[ abcdefghij /\\ xyz, abcdefghij /\\ xyz ]"
+    (_, before) <- Core.throws (Parser.exprAndHeaderFromText mempty source)
+    let options = Just Core.defaultCSEOptions
+        unicode = Core.prettyWithCSEUsing Pretty.Unicode options before
+        ascii = Core.prettyWithCSEUsing Pretty.ASCII options before
+        size charset = Bounded.utf8Bytes . formatUsing charset
+    -- The rewrite saves a UTF-8 byte in Unicode, but is a tie in ASCII.
+    Tasty.HUnit.assertBool "the rewrite should save bytes in Unicode"
+        (size Pretty.Unicode unicode < size Pretty.Unicode before)
+    Tasty.HUnit.assertEqual "the rewrite should tie in ASCII"
+        (size Pretty.ASCII before) (size Pretty.ASCII unicode)
+    Tasty.HUnit.assertEqual "a tie should keep the original ASCII output"
+        (formatUsing Pretty.ASCII before) (formatUsing Pretty.ASCII ascii)
+    assertReparses unicode
+
 reparseMeaning :: IO ()
 reparseMeaning = do
     let source =
             "λ(x : Bool) → { a = λ(x : Natural) → x, b = λ(y : Natural) → x, z = [ +0.0, -0.0 ] }"
     (_, after) <- csePair source
     assertReparses after
+
+roundTripProperty :: TestTree
+roundTripProperty =
+    QuickCheck.testProperty "rendered CSE retains type and meaning in either charset" $
+        QuickCheck.forAll sources $ \source -> QuickCheck.ioProperty $ do
+            (_, before) <- Core.throws (Parser.exprAndHeaderFromText mempty source)
+            mapM_ (check before) [Pretty.ASCII, Pretty.Unicode]
+            return True
+  where
+    sources = do
+        n <- QuickCheck.chooseInt (2, 6)
+        width <- QuickCheck.chooseInt (8, 40)
+        letter <- QuickCheck.elements ["a", "é", "界"]
+        let chunk = "\"" <> Text.replicate width letter <> "\""
+            row = "{ chunk = " <> chunk <> ", outer = x }"
+        return
+            ( "λ(x : Bool) → { scope = λ(x : Natural) → x, outer = λ(y : Natural) → x"
+            <> ", rows = [ " <> Text.intercalate ", " (replicate n row) <> " ]"
+            <> ", chunk = " <> chunk
+            <> ", left = < A : Natural | B >, right = < A | B : Natural >"
+            <> ", zeros = [ +0.0, -0.0 ] }"
+            )
+
+    check before charset = do
+        let after = Core.prettyWithCSEUsing charset (Just Core.defaultCSEOptions) before
+            rendered = formatUsing charset after
+        (_, reparsed) <- Core.throws (Parser.exprAndHeaderFromText mempty rendered)
+        assertSameType before reparsed
+        Tasty.HUnit.assertBool ("CSE changed the meaning of:\n" <> Text.unpack rendered)
+            (Core.judgmentallyEqual (Core.denote before) (Core.denote reparsed))
+        Tasty.HUnit.assertBool "CSE grew the output in the selected charset"
+            (Bounded.utf8Bytes rendered <= Bounded.utf8Bytes (formatUsing charset before))
 
 assertReparses :: Core.Expr s Core.Import -> IO ()
 assertReparses expr = do

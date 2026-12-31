@@ -449,11 +449,10 @@ never uses is not simplified. This evaluator does not call a custom
 simplifier. An ill-typed starting context is ignored here; type-checking
 reports that error.
 
-`normalizeLoadedCapped` is the same, but it can stop once the simplified text
-would exceed a size limit. The `dhall` command uses that for
-`--max-output-size`. A quote cutoff is a work limit, not a result: the
-incomplete tree is not printed as Dhall. The renderer then enforces the
-exact UTF-8 byte cap.
+`normalizeLoadedCapped` is the same, with an estimated byte budget for
+turning the value into syntax. The `dhall` command uses that for
+`--max-output-size` when CSE is off. A cutoff returns `QuotedCut` without
+any expression. Only the renderer measures the actual UTF-8 layout.
 
 `--cse` (and the same flags on `dhall repl`) rewrites text as it is printed.
 The command first builds the term it will show. `dhall`, `dhall normalize`,
@@ -476,19 +475,22 @@ rewrites the printed document, so the byte budget still applies after CSE,
 matching the normalize path.
 
 `--max-allocation` and `--max-evaluation-time` cancel work and yield no
-partial normal form. They apply to `dhall`, `dhall type`, `dhall normalize`,
-and `dhall repl`. `--max-output-size` also applies to `dhall resolve` and
-`dhall decode`. Import resolution is not part of the time limit. Other
-utility commands ignore these flags.
+partial normal form. They cover type-checking, normalization, and rendering
+where applicable in `dhall`, `dhall type`, `dhall normalize`, and `dhall repl`.
+Plain `dhall resolve` and non-quiet `dhall decode` apply both work limits to
+CSE and rendering and honor `--max-output-size`. CLI import resolution and
+binary decoding happen before these work limits start. Other utility
+commands ignore these flags.
 
 A duplicate is hoisted only when it is large enough and the `let` makes the
 printed term smaller. `--cse-min-size` sets that minimum (default 3), counting
 each expression node and each union alternative. A text or bytes literal is
 measured by its printed length instead, so a long literal is hoisted when the
 `let` is shorter than the copies. The candidate gate is a heuristic over
-estimated sizes; the rewritten term is kept only when its Unicode layout is
-strictly smaller than the original. An extracted type is bound as `_T1`, `_T2`,
-and so on: unions, record types, function types, record-type combination, and
+estimated sizes; the rewritten term is kept only when its UTF-8 layout in
+the selected character set is strictly smaller than the original. An
+extracted type is bound as `_T1`, `_T2`, and so on: unions, record types,
+function types, record-type combination, and
 `List`/`Optional` applied to a type. Other extracted terms are `_1`, `_2`, ….
 Each `let`, λ, Π, and `?` arm is its own scope, so a binding is not used
 outside the scope it was found in. Generated bindings are emitted after the

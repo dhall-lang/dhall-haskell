@@ -105,8 +105,40 @@ dhall - a programmable configuration language
 **-\-ascii**
 :   Format code using only ASCII syntax
 
+**-\-max-output-size** *BYTES*
+:   Cap the unstyled rendering in UTF-8 bytes for `dhall`, `type`, `normalize`,
+    plain `resolve`, non-quiet `decode`, and `repl`. A truncation marker
+    consumes three bytes and is omitted if it cannot fit. The trailing CLI
+    newline is outside the cap. A refused CLI `--output` write leaves the
+    destination unchanged. REPL `:save` serializes the complete result.
+
+**-\-max-allocation** *BYTES*
+:   Stop work after allocating this many bytes.
+
+**-\-max-evaluation-time** *SECONDS*
+:   Stop work after this many seconds. Both work limits cover type-checking,
+    normalization, and rendering where applicable for `dhall`, `type`,
+    `normalize`, and `repl`. For plain `resolve` and non-quiet `decode`, they
+    cover rendering, including CSE. CLI import resolution and binary decoding
+    happen before work limits apply.
+
+**-\-cse**
+:   Hoist repeated expressions into `let` bindings in generated output,
+    when that shortens the UTF-8 rendering in the selected character set.
+    Applies to `dhall`, `type`, `normalize`, plain `resolve`, non-quiet
+    `decode`, and interactive `repl` output.
+
+**-\-cse-min-size** *NODES*
+:   Minimum size of a duplicate to hoist with `--cse` (default 3). The
+    threshold counts expression nodes and union alternatives. For text and
+    bytes literals it uses estimated printed length.
+
 **-\-censor**
 :   Hide source code from error messages
+
+**-\-megaparsec**
+:   Parse the input and every imported file with the legacy Megaparsec
+    parser, bypassing the Alex lexer and Happy parser.
 
 # EDITOR INTEGRATION
 

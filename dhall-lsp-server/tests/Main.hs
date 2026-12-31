@@ -42,6 +42,7 @@ import Language.LSP.Protocol.Types
     , Position (..)
     , Range (..)
     , SetTraceParams (SetTraceParams)
+    , ShowMessageParams (ShowMessageParams)
 #if MIN_VERSION_lsp_types(2,2,0)
     , TraceValue (..)
 #else
@@ -1115,6 +1116,9 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
   it "falls back to the plain selection when the document does not typecheck" $
     expectNormalize fixtureDir "TypeError.dhall" (Range (Position 0 19) (Position 0 24))
       "let x = \"s\" + 1 in 2\n"
+  it "keeps a variable beginning with let unparenthesized" $
+    expectNormalize fixtureDir "LetPrefix.dhall" (Range (Position 0 22) (Position 0 32))
+      "λ(letter : Natural) → letter\n"
   it "normalizes a second file after reusing a cached child" $
     runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
       _ <- openDoc "FirstImport.dhall" "dhall"
@@ -1181,6 +1185,28 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
         after <- Dhall.inputExpr normalized
         after `shouldBe` before
         T.isInfixOf "(let " normalized `shouldBe` True
+  it "refuses a CSE let when the parenthesized splice cannot parse" $
+    runSessionWithConfig (defaultConfig { ignoreLogNotifications = False, messageTimeout = 5 })
+        "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
+      docId <- openDoc "LetChain.dhall" "dhall"
+      original <- documentContents docId
+      let TextDocumentIdentifier uri_ = docId
+          start = T.length "let x = 1 "
+          end = T.length (T.dropWhileEnd (== '\n') original)
+          range = Range (Position 0 (fromIntegral start)) (Position 0 (fromIntegral end))
+      -- Only the unparenthesized replacement can continue the outer let chain.
+      _ <- sendRequest LSP.SMethod_WorkspaceExecuteCommand
+            (ExecuteCommandParams Nothing "dhall.server.normalize"
+                (Just [Aeson.toJSON uri_, Aeson.toJSON range]))
+      warning <- skipManyTill anyMessage $
+        (do notification <- message LSP.SMethod_WindowShowMessage
+            let ShowMessageParams _ text = notification ^. LSP.Lens.params
+            return (Just text))
+        <|> (Nothing <$ message LSP.SMethod_WorkspaceApplyEdit)
+      refused <- documentContents docId
+      liftIO $ do
+        warning `shouldBe` Just "The normalized selection would not parse in context; the edit was refused."
+        refused `shouldBe` original
   it "counts parentheses added around a CSE let against the output cap" $
     runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
       docId <- openDoc "Argument.dhall" "dhall"

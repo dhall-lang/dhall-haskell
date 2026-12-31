@@ -17,6 +17,7 @@ module Dhall.Core.CSE
     , defaultCSEOptions
     , cse
     , prettyWithCSE
+    , prettyWithCSEUsing
     ) where
 
 import Control.Monad                    (foldM)
@@ -87,49 +88,56 @@ defaultCSEOptions = CSEOptions { cseMinNodes = 3 }
 -- Bindings are emitted in dependency order.  The rewritten term is kept
 -- only when its Unicode layout is strictly smaller than the original.
 cse :: (Eq a, Pretty a) => CSEOptions -> Expr Void a -> Expr Void a
-cse opts expression =
+cse = cseUsing Unicode
+
+cseUsing :: (Eq a, Pretty a) => CharacterSet -> CSEOptions -> Expr Void a -> Expr Void a
+cseUsing charset opts expression =
     let rewritten =
             evalState go (collectNames expression `HashSet.union` reservedIdentifiers)
     in if rewritten == expression
         then rewritten
-        else keepIfSmaller expression rewritten
+        else keepIfSmaller charset expression rewritten
   where
     go = do
         (table, root) <- index opts emptyTable expression
         eliminate opts table root
 
--- | Keep the rewrite only when its Unicode layout is strictly smaller.
+-- | Keep the rewrite only when its layout in the selected charset is smaller.
 -- Measuring the original stops once it is already larger than the rewrite.
-keepIfSmaller :: Pretty a => Expr Void a -> Expr Void a -> Expr Void a
-keepIfSmaller original rewritten =
-    let rewrittenBytes = printedBytes rewritten
-    in if layoutExceeds rewrittenBytes original
+keepIfSmaller :: Pretty a => CharacterSet -> Expr Void a -> Expr Void a -> Expr Void a
+keepIfSmaller charset original rewritten =
+    let rewrittenBytes = printedBytes charset rewritten
+    in if layoutExceeds charset rewrittenBytes original
         then rewritten
         else original
 
--- | CSE a denoted term and restore the annotations the printer expects.
+-- | CSE for Unicode output and restore the annotations the printer expects.
+prettyWithCSE :: (Eq a, Pretty a) => Maybe CSEOptions -> Expr s a -> Expr s a
+prettyWithCSE = prettyWithCSEUsing Unicode
+
+-- | CSE a denoted term using the output charset to measure savings.
 --
 -- 'Nothing' returns the expression unchanged.  This does not normalize:
 -- a caller that wants a normal form normalizes first.
-prettyWithCSE :: (Eq a, Pretty a) => Maybe CSEOptions -> Expr s a -> Expr s a
-prettyWithCSE Nothing expr =
+prettyWithCSEUsing :: (Eq a, Pretty a) => CharacterSet -> Maybe CSEOptions -> Expr s a -> Expr s a
+prettyWithCSEUsing _ Nothing expr =
     expr
-prettyWithCSE (Just opts) expr =
-    renote (cse opts (denote expr))
+prettyWithCSEUsing charset (Just opts) expr =
+    renote (cseUsing charset opts (denote expr))
 
--- | UTF-8 size of the Unicode layout.  Used only to decide whether CSE
+-- | UTF-8 size of the layout.  Used only to decide whether CSE
 -- shrunk the printed term; the size gate that chooses candidates is still
 -- a heuristic over estimated node sizes.
-printedBytes :: Pretty a => Expr Void a -> Int
-printedBytes expr =
+printedBytes :: Pretty a => CharacterSet -> Expr Void a -> Int
+printedBytes charset expr =
     ByteString.length
-        (Encoding.encodeUtf8 (docToStrictText (prettyCharacterSet Unicode (renote expr))))
+        (Encoding.encodeUtf8 (docToStrictText (prettyCharacterSet charset (renote expr))))
 
--- | Whether the Unicode layout is larger than @budget@ UTF-8 bytes.
+-- | Whether the layout is larger than @budget@ UTF-8 bytes.
 -- Walking stops as soon as the budget is exceeded.
-layoutExceeds :: Pretty a => Int -> Expr Void a -> Bool
-layoutExceeds budget expr =
-    go 0 (layout (prettyCharacterSet Unicode (renote expr)))
+layoutExceeds :: Pretty a => CharacterSet -> Int -> Expr Void a -> Bool
+layoutExceeds charset budget expr =
+    go 0 (layout (prettyCharacterSet charset (renote expr)))
   where
     go n _
         | n > budget =

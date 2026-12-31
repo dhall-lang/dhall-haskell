@@ -4,24 +4,31 @@
   Lambda keys include the binder name, union keys record which labels carry
   a payload, and doubles are identified by their bits so `+0.0` and `-0.0`
   stay distinct. Bindings are emitted in dependency order. The rewritten
-  term is kept only when its Unicode layout is strictly smaller.
+  term is kept only when its UTF-8 layout in the output character set is
+  strictly smaller.
 * `--max-output-size` counts UTF-8 bytes. A truncated rendering ends with
   `…` and, including that marker, fits in the cap. Prettyprinter styling
-  does not consume the budget. A quote cutoff is reported separately and is
-  not printed as Dhall syntax. CLI and REPL file output write only a
+  does not consume the budget. Bounded quotation returns a `Quoted` result:
+  `QuotedCut` carries no expression. Bytes literals charge their hex digits
+  and wrapper against the quote budget; numeric and temporal literals
+  account for their printed width. CLI and REPL file output write only a
   complete serialization; a refusal leaves an existing destination
   unchanged.
 * REPL allocation and time limits wrap each evaluation command once,
   including `:type`, `:let`, `:hash`, and `:save`. `--max-allocation` alone
   covers normalization and rendering, and combining it with
   `--max-output-size` no longer disables the allocation counter.
-* `dhall`, `dhall type`, `dhall normalize`, `dhall resolve`, `dhall decode`,
-  and `dhall repl` honor the resource flags that apply to the text they
-  print. Publication happens after the work limits have finished.
+* Default `dhall` applies one allocation and time budget to type-checking,
+  normalization, CSE, and layout after import resolution. Plain `dhall
+  resolve` and non-quiet `dhall decode` apply both work limits to CSE and
+  rendering. CLI publication uses the prepared output after work limits end.
+  The manual documents the resource and CSE flags.
 * The language server parenthesizes a Normalize Selection replacement when
   CSE introduces a `let`, including when the unparenthesized splice would
   still parse but capture a later name. Parentheses count against
-  `maxOutputSize`. The server is linked with the threaded runtime so the
+  `maxOutputSize`. A variable such as `letter` is left unparenthesized.
+  The edit is refused if the required parenthesized splice cannot parse.
+  The server is linked with the threaded runtime so the
   selection timeout can interrupt pure work.
 * A quote-cutoff marker honors `--max-output-size`, including caps smaller
   than `…`. REPL `:save` forces serialization before replacing a file, and

@@ -36,6 +36,7 @@ module Dhall.TypeCheck (
     , messageExpressions
 
     -- * Types
+    , Quoted(..)
     , Typer
     , X
     , absurd
@@ -62,6 +63,7 @@ import Dhall.Context                     (Context)
 import Dhall.Eval
     ( Environment (..)
     , Names (..)
+    , Quoted (..)
     , Val (..)
     , (~>)
     )
@@ -180,8 +182,8 @@ typeWithImports typer semantics context expression =
     ctx = installImports semantics (contextToCtx context)
 
 -- | Like 'typeWithImports', but stop quoting the inferred type once the
---   estimated rendered size reaches @budget@ bytes.  The 'Bool' is 'True'
---   when quoting was cut short.
+--   estimated rendered size reaches @budget@ bytes.  'QuotedCut' means
+--   type-checking succeeded, but the quote did not fit.
 typeWithImportsBounded
     :: (Eq a, Ord a, Pretty a)
     => Int
@@ -189,10 +191,9 @@ typeWithImportsBounded
     -> Data.Map.Map a (Expr Void a)
     -> Context (Expr s a)
     -> Expr s a
-    -> Either (TypeError s a) (Expr s a, Bool)
-typeWithImportsBounded budget typer semantics context expression = do
-    typeVal <- infer typer ctx expression
-    return (quoteTypeBounded budget ctx typeVal)
+    -> Either (TypeError s a) (Quoted (Expr s a))
+typeWithImportsBounded budget typer semantics context expression =
+    quoteInContextBounded budget ctx <$> infer typer ctx expression
   where
     ctx = installImports semantics (contextToCtx context)
 
@@ -381,18 +382,15 @@ quoteCheckedValue (TypingContext ctx) (CheckedBinding _ valueVal) =
     Dhall.Core.renote (Eval.quote (Eval.envNames (values ctx)) valueVal)
 
 -- | Like 'quoteCheckedValue', but stop once the estimated rendered size
---   reaches @budget@ bytes. The 'Bool' is 'True' when quoting was cut
---   short. The stored value is unchanged.
+--   reaches @budget@ bytes, returning 'QuotedCut' if it cannot finish.
+--   Quoting does not replace the stored value.
 quoteCheckedValueBounded
     :: Int
     -> TypingContext s
     -> CheckedBinding
-    -> (Expr u X, Bool)
+    -> Quoted (Expr u X)
 quoteCheckedValueBounded budget (TypingContext ctx) (CheckedBinding _ valueVal) =
-    (Dhall.Core.renote quoted, cut)
-  where
-    (quoted, cut) =
-        Eval.quoteBounded budget (Eval.envNames (values ctx)) valueVal
+    quoteInContextBounded budget ctx valueVal
 
 -- | Type-check an expression in a 'TypingContext'.
 --
@@ -407,16 +405,15 @@ typeWithContext (TypingContext ctx) expression =
     quoteType ctx <$> infer absurd ctx expression
 
 -- | Like 'typeWithContext', but stop quoting the inferred type once the
---   estimated rendered size reaches @budget@ bytes.  The 'Bool' is 'True'
---   when quoting was cut short.
+--   estimated rendered size reaches @budget@ bytes.  'QuotedCut' means
+--   type-checking succeeded, but the quote did not fit.
 typeWithContextBounded
     :: Int
     -> TypingContext s
     -> Expr s X
-    -> Either (TypeError s X) (Expr s X, Bool)
-typeWithContextBounded budget (TypingContext ctx) expression = do
-    typeVal <- infer absurd ctx expression
-    return (quoteTypeBounded budget ctx typeVal)
+    -> Either (TypeError s X) (Quoted (Expr s X))
+typeWithContextBounded budget (TypingContext ctx) expression =
+    quoteInContextBounded budget ctx <$> infer absurd ctx expression
 
 -- | Normalize an expression using values already stored in the context.
 --
@@ -430,23 +427,16 @@ normalizeWithContext (TypingContext ctx) expression =
     env = values ctx
 
 -- | Like 'normalizeWithContext', but stop quoting once the estimated rendered
---   size reaches @budget@ bytes.  The 'Bool' is 'True' when quoting was cut
---   short.  Parts that were not quoted are not forced.
+--   size reaches @budget@ bytes, returning 'QuotedCut' if it cannot finish.
+--   Parts that were not quoted are not forced.
 normalizeWithContextBounded
     :: Int
     -> TypingContext s
     -> Expr t X
-    -> (Expr u X, Bool)
+    -> Quoted (Expr u X)
 normalizeWithContextBounded budget (TypingContext ctx) expression =
-    (Dhall.Core.renote quoted, cut)
-  where
-    env = values ctx
-
-    (quoted, cut) =
-        Eval.quoteBounded
-            budget
-            (Eval.envNames env)
-            (Eval.eval env (Dhall.Core.denote expression))
+    quoteInContextBounded budget ctx
+        (Eval.eval (values ctx) (Dhall.Core.denote expression))
 
 contextToCtx :: Eq a => Context (Expr s a) -> Ctx a
 contextToCtx context = loop (Dhall.Context.toList context)
@@ -481,10 +471,9 @@ typesToNames TypesEmpty = EmptyNames
 quoteType :: Eq a => Ctx a -> Val a -> Expr s a
 quoteType ctx = Dhall.Core.renote . Eval.quote (Eval.envNames (values ctx))
 
-quoteTypeBounded :: Eq a => Int -> Ctx a -> Val a -> (Expr s a, Bool)
-quoteTypeBounded budget ctx typeVal =
-    let (quoted, cut) = Eval.quoteBounded budget (Eval.envNames (values ctx)) typeVal
-    in  (Dhall.Core.renote quoted, cut)
+quoteInContextBounded :: Eq a => Int -> Ctx a -> Val a -> Quoted (Expr s a)
+quoteInContextBounded budget ctx val =
+    Dhall.Core.renote <$> Eval.quoteBounded budget (Eval.envNames (values ctx)) val
 
 -- | Rebuild an import-free typing context at another embed type.
 --

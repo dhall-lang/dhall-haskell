@@ -1,11 +1,12 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module Dhall.Test.Bounded (tests) where
+module Dhall.Test.Bounded (tests, runAsCliWorker) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (evaluate, try)
 import Control.Monad (void)
 import Data.Foldable (for_)
+import Data.List (isInfixOf)
 import Data.Void (Void)
 import Dhall.Bounded (Bound (..))
 import GHC.Clock (getMonotonicTime)
@@ -14,8 +15,10 @@ import qualified Control.Monad.Trans.State.Strict
 import qualified Dhall.Context
 import qualified Dhall.Import
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, renderFailure)
+import System.Environment (getArgs, getExecutablePath, withArgs)
 import System.Exit (ExitCode (..))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Process (readProcessWithExitCode)
 import Test.Tasty (TestTree)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
@@ -24,9 +27,9 @@ import qualified Data.Text.IO as Text.IO
 import qualified Dhall.Bounded as Bounded
 import qualified Dhall.Core as Core
 import qualified Dhall.Eval as Eval
+import qualified Dhall.Main as Main
 import qualified Dhall.Parser as Parser
 import qualified Dhall.Pretty as Pretty
-import qualified Lens.Micro as Lens
 import qualified Prettyprinter as Prettyprinter
 import qualified System.Directory as Directory
 import qualified Test.Tasty
@@ -44,11 +47,16 @@ tests =
         , truncatedMarkerFitsInBudget
         , exactFitNewlineIsComplete
         , quoteCutoffIsNotPrintedSyntax
+        , bytesQuoteBudget
+        , primitiveQuoteBudgets
         , quoteCutoffHonorsBudget
         , cancelledLimitCleansUp
         , cliOutputFileUnchangedOnRefusal
         , cliAllocationAndTimeLimits
         , cliUncappedRenderHonorsAllocation
+        , cliAllocationCoversTypecheck
+        , cliResolveDecodeLimits
+        , cliQuoteCutoffStdout
         ]
 
 limitsAreIndependentFlags :: TestTree
@@ -114,13 +122,13 @@ allocationLimitStopsNormalization = testCase "allocation cap applies with or wit
         Left err -> assertFailure (show err)
         Right parsed -> return (Core.denote parsed :: Core.Expr Void Core.Import)
     over <- Bounded.normalizeLimited (Just 1) Nothing Nothing expr
-        :: IO (Either Bounded.WorkLimit (Core.Expr Void Core.Import, Bool))
+        :: IO (Either Bounded.WorkLimit (Eval.Quoted (Core.Expr Void Core.Import)))
     case over of
         Left Bounded.AllocationExceeded -> return ()
         Left other -> assertFailure (show other)
         Right _ -> assertFailure "normalization finished within the allocation cap"
     combined <- Bounded.normalizeLimited (Just 1) Nothing (Just 1000000) expr
-        :: IO (Either Bounded.WorkLimit (Core.Expr Void Core.Import, Bool))
+        :: IO (Either Bounded.WorkLimit (Eval.Quoted (Core.Expr Void Core.Import)))
     case combined of
         Left Bounded.AllocationExceeded -> return ()
         Left other -> assertFailure (show other)
@@ -162,19 +170,11 @@ outputBudgetStopsQuoting = testCase "output bytes stop quoting a large record ea
         Left err -> assertFailure (show err)
         Right parsed -> return (Core.denote parsed :: Core.Expr Void Core.Import)
     quoted <- Bounded.normalizeLimited Nothing Nothing (Just 80) expr
-        :: IO (Either Bounded.WorkLimit (Core.Expr Parser.Src Core.Import, Bool))
+        :: IO (Either Bounded.WorkLimit (Eval.Quoted (Core.Expr Parser.Src Core.Import)))
     case quoted of
         Left reason -> assertFailure (show reason)
-        Right (_, False) -> assertFailure "expected quoting to stop"
-        Right (partial, True) -> do
-            let doc = Pretty.prettyCharacterSet Pretty.ASCII partial
-            case Bounded.prettyBounded (maxBound :: Int) doc of
-                Complete text ->
-                    assertBool
-                        ("quoted form is still too large: " <> show (Text.length text))
-                        (Text.length text < 400)
-                Truncated text ->
-                    assertFailure ("prettyBounded unexpectedly truncated " <> Text.unpack text)
+        Right (Eval.QuotedComplete _) -> assertFailure "expected quoting to stop"
+        Right Eval.QuotedCut -> return ()
 
 -- | Compositional type-checking used to quote the full inferred type even
 --   when @--max-output-size@ was set.  A large record type should still stop
@@ -204,17 +204,8 @@ compositionalTypeHonorsOutputBudget =
                 )
                 status
         case checked of
-            Just (Right (quoted, True)) -> do
-                let doc = Pretty.prettyCharacterSet Pretty.ASCII quoted
-                case Bounded.prettyBounded (maxBound :: Int) doc of
-                    Complete text ->
-                        assertBool
-                            ("quoted type is still too large: " <> show (Text.length text))
-                            (Text.length text < 400)
-                    Truncated text ->
-                        assertFailure
-                            ("prettyBounded unexpectedly truncated " <> Text.unpack text)
-            Just (Right (_, False)) ->
+            Just (Right Eval.QuotedCut) -> return ()
+            Just (Right (Eval.QuotedComplete _)) ->
                 assertFailure "compositional type quoting should stop at the budget"
             Just (Left err) ->
                 assertFailure (show err)
@@ -225,9 +216,9 @@ compositionalTypeHonorsOutputBudget =
                 (Dhall.Import.typecheckLoadedBounded (Just 80) parsed resolved)
                 status
         case loaded of
-            Right (_, True) ->
+            Right Eval.QuotedCut ->
                 return ()
-            Right (_, False) ->
+            Right (Eval.QuotedComplete _) ->
                 assertFailure "typecheckLoadedBounded should report a cut quote"
             Left err ->
                 assertFailure (show err)
@@ -322,26 +313,34 @@ quoteCutoffHonorsBudget = testCase "a quote cutoff marker fits in the UTF-8 cap"
     Bounded.cutoffDisplay Nothing @?= "…"
 
 quoteCutoffIsNotPrintedSyntax :: TestTree
-quoteCutoffIsNotPrintedSyntax = testCase "a quote cutoff is not Dhall syntax" $ do
+quoteCutoffIsNotPrintedSyntax = testCase "a quote cutoff contains no Dhall syntax" $ do
     expr <- parseExpr "{ a = 1 }"
-    let denoted = Core.denote expr
-        value = Eval.eval Eval.Empty denoted
-        (quoted, cut) = Eval.quoteBounded 8 Eval.EmptyNames value
-    assertBool "budget 8 should cut quoting of { a = 1 }" cut
-    -- The incomplete tree is not a result.  Callers look at the cutoff flag
-    -- and must not print the quoted expression.
-    assertBool
-        "a quote cutoff must not insert the display marker into the tree"
-        (not (containsEllipsis quoted))
-  where
-    containsEllipsis expr =
-        isEllipsis expr
-            || any containsEllipsis (Lens.toListOf Core.subExpressions expr)
+    let value = Eval.eval Eval.Empty (Core.denote expr)
+    Eval.quoteBounded 8 Eval.EmptyNames value @?= Eval.QuotedCut
+    Eval.quoteBounded 100 Eval.EmptyNames value @?=
+        Eval.QuotedComplete (Eval.quote Eval.EmptyNames value)
 
-    isEllipsis (Core.TextLit (Core.Chunks _ "…")) =
-        True
-    isEllipsis _ =
-        False
+bytesQuoteBudget :: TestTree
+bytesQuoteBudget = testCase "bytes quotation accounts for two hex digits per byte" $ do
+    expr <- parseExpr ("0x\"" <> Text.replicate 40 "ff" <> "\"")
+    let value = Eval.eval Eval.Empty (Core.denote expr)
+    Eval.quoteBounded 10 Eval.EmptyNames value @?= Eval.QuotedCut
+    Eval.quoteBounded 83 Eval.EmptyNames value @?= Eval.QuotedCut
+    Eval.quoteBounded 84 Eval.EmptyNames value @?=
+        Eval.QuotedComplete (Eval.quote Eval.EmptyNames value)
+
+primitiveQuoteBudgets :: TestTree
+primitiveQuoteBudgets =
+    Test.Tasty.testGroup "primitive literal quote budgets"
+        (map atPrintedSize ["2026-12-31", "23:59:59", "23:59:59.000000000001", "+01:30", "1.23456789012345"])
+  where
+    atPrintedSize source = testCase (Text.unpack source) $ do
+        expr <- parseExpr source
+        let value = Eval.eval Eval.Empty (Core.denote expr)
+            literal = Eval.quote Eval.EmptyNames value
+            width = Bounded.utf8Bytes source
+        Eval.quoteBounded (width - 1) Eval.EmptyNames value @?= Eval.QuotedCut
+        Eval.quoteBounded width Eval.EmptyNames value @?= Eval.QuotedComplete literal
 
 cancelledLimitCleansUp :: TestTree
 cancelledLimitCleansUp = testCase "cancelling a limited action stops its workers" $ do
@@ -443,6 +442,57 @@ cliUncappedRenderHonorsAllocation =
                 return ()
             other ->
                 assertFailure (show args <> " should hit a work limit, got " <> show other)
+
+cliAllocationCoversTypecheck :: TestTree
+cliAllocationCoversTypecheck =
+    testCase "default CLI arms allocation before type-checking or progress logs" $ do
+        let input = "List/length Natural [ 1, 2, 3 ]\n"
+            args = ["--log-typecheck", "--log-nf"]
+        (success, full, logs) <- invokeCli args input
+        success @?= ExitSuccess
+        full @?= "3\n"
+        assertBool logs ("Typechecking" `isInfixOf` logs && "Normalizing" `isInfixOf` logs)
+        for_ [[], ["--max-evaluation-time=10"]] $ \timeArgs -> do
+            result <- invokeCli (args <> ["--max-allocation=0"] <> timeArgs) input
+            result @?= (ExitFailure 1, "", "Error: evaluation exceeded --max-allocation\n")
+
+cliResolveDecodeLimits :: TestTree
+cliResolveDecodeLimits =
+    testCase "resolve and decode guard their rendered output" $ do
+        let input = "[ \"abcdefghijklmnopqrstuvwxyz\", \"abcdefghijklmnopqrstuvwxyz\" ]\n"
+            compact = "let _1 = \"abcdefghijklmnopqrstuvwxyz\" in [ _1, _1 ]\n"
+        (encoded, cborJson, err) <- invokeCli ["encode", "--json"] input
+        assertBool err (encoded == ExitSuccess)
+        for_ [ (["resolve"], input), (["decode", "--json"], cborJson) ] $ \(subcommand, source) -> do
+            result <- invokeCli (["--cse"] <> subcommand) source
+            result @?= (ExitSuccess, compact, "")
+            for_ [ (["--max-allocation=0"], "--max-allocation")
+                 , (["--max-evaluation-time=0"], "--max-evaluation-time")
+                 , (["--max-allocation=0", "--max-evaluation-time=10"], "--max-allocation")
+                 ] $ \(limits, flag) -> do
+                refused <- invokeCli (["--cse"] <> limits <> subcommand) source
+                refused @?= (ExitFailure 1, "", "Error: evaluation exceeded " <> flag <> "\n")
+        quiet <- invokeCli ["--max-allocation=0", "decode", "--json", "--quiet"] cborJson
+        quiet @?= (ExitSuccess, "", "")
+
+cliQuoteCutoffStdout :: TestTree
+cliQuoteCutoffStdout = testCase "CLI publishes only the cutoff marker and newline" $ do
+    result <- invokeCli ["--max-output-size=8"] "{ a = 1 }\n"
+    result @?= (ExitFailure 1, "…\n", "Error: normal form exceeded --max-output-size\n")
+
+-- Re-execute the test binary to capture the real CLI streams without
+-- changing the standard handles used by other tests.
+invokeCli :: [String] -> String -> IO (ExitCode, String, String)
+invokeCli args input = do
+    executable <- getExecutablePath
+    readProcessWithExitCode executable ("--dhall-cli-test-worker" : args) input
+
+runAsCliWorker :: IO Bool
+runAsCliWorker = do
+    args <- getArgs
+    case args of
+        "--dhall-cli-test-worker" : cliArgs -> withArgs cliArgs Main.main >> return True
+        _ -> return False
 
 runCli :: [String] -> IO (Either ExitCode ())
 runCli args =

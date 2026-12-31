@@ -1,5 +1,8 @@
 {-# LANGUAGE AllowAmbiguousTypes  #-}
 {-# LANGUAGE BangPatterns         #-}
+{-# LANGUAGE DeriveFoldable        #-}
+{-# LANGUAGE DeriveFunctor         #-}
+{-# LANGUAGE DeriveTraversable     #-}
 {-# LANGUAGE FlexibleContexts     #-}
 {-# LANGUAGE LambdaCase           #-}
 {-# LANGUAGE OverloadedStrings    #-}
@@ -47,6 +50,7 @@ module Dhall.Eval (
   , eval
   , quote
   , quoteBounded
+  , Quoted(..)
   , forceAccWHNF
   , envNames
   , countNames
@@ -66,6 +70,9 @@ module Dhall.Eval (
   , timezoneShow
   ) where
 
+import Control.DeepSeq    (NFData (..))
+import Control.Monad      (foldM, when)
+import Control.Monad.Trans.Maybe (MaybeT (..))
 import Data.Bifunctor     (first)
 import Data.ByteString    (ByteString)
 import Data.Foldable      (foldl', foldr', toList)
@@ -1700,27 +1707,33 @@ quote !env !t0 =
     quoteRecordField = Syntax.makeRecordField . quote env
     {-# INLINE quoteRecordField #-}
 
+-- | Bounded quotation produces a complete expression or a cutoff without syntax.
+data Quoted a = QuotedComplete a | QuotedCut
+    deriving (Eq, Show, Functor, Foldable, Traversable)
+
+instance NFData a => NFData (Quoted a) where
+    rnf (QuotedComplete a) = rnf a
+    rnf QuotedCut = ()
+
 -- | Quote a value, stopping after about @budget@ UTF-8 bytes of rendered text.
 --
 --   This is a different function from 'quote'.  @--max-output-size@ passes its
 --   byte count here.  The count is not a syntax-node count: each node spends
 --   a few bytes of syntax plus the UTF-8 length of any name or literal it
---   prints.  A long text literal therefore spends many bytes in one node, and
---   quoting stops once the estimate reaches @budget@.
+--   prints.  Long text or bytes literals therefore spend many bytes in one
+--   node, and quoting stops before the estimate exceeds @budget@.
 --   'Dhall.Bounded.prettyBounded' still cuts the real rendering at that same
 --   count, because layout (indentation and line breaks) is not known yet.
 --
---   Returns the expression and whether it was cut short.  The 'Bool' is the
---   cutoff status.  A cut-off tree is incomplete: omitted parts are filled
---   with a dummy node that is not Dhall output, and callers must not print
---   the tree as a result.  Quoting does not force the parts that were not
---   quoted: lambda bodies, the tail of a list, later record fields, and the
+--   'QuotedCut' carries no partial syntax. Quoting does not force the parts
+--   that were not quoted: lambda bodies, the tail of a list, later record fields, and the
 --   payload of @Some@.  Strict fields are already evaluated; this only limits
 --   how much of them is turned into syntax.
 quoteBounded
-    :: forall a. Eq a => Int -> Names -> Val a -> (Expr Void a, Bool)
+    :: forall a. Eq a => Int -> Names -> Val a -> Quoted (Expr Void a)
 quoteBounded budget env0 val0 =
-    State.evalState (go env0 val0) budget
+    maybe QuotedCut QuotedComplete
+        (State.evalState (runMaybeT (child env0 val0)) budget)
   where
     -- Punctuation, spaces, and a typical bit of indentation.  Payload length
     -- is charged separately, so this is not a guess at the size of a literal.
@@ -1730,156 +1743,87 @@ quoteBounded budget env0 val0 =
     utf8Len :: Text -> Int
     utf8Len = ByteString.length . Encoding.encodeUtf8
 
-    -- Dummy filler for an omitted child.  Not valid output; the 'Bool'
-    -- reports the cutoff.
-    cutDummy :: Expr Void a
-    cutDummy = BoolLit False
-
-    -- | Pay @cost@ bytes.  'False' means this node does not fit and must not
-    --   be forced.
-    charge :: Int -> State.State Int Bool
-    charge cost = do
+    -- Check the budget before forcing the value at this node.
+    charge :: Int -> MaybeT (State.State Int) ()
+    charge cost = MaybeT $ do
         left <- State.get
-        if left <= 0 || cost > left
-            then return False
+        if cost > left
+            then return Nothing
             else do
                 State.put (left - cost)
-                return True
+                return (Just ())
 
-    go :: Names -> Val a -> State.State Int (Expr Void a, Bool)
-    go env val = do
-        paid <- charge syntacticBytes
-        if not paid
-            then return (cutDummy, True)
-            else step env val
-
-    child :: Names -> Val a -> State.State Int (Expr Void a, Bool)
-    child = go
+    child :: Names -> Val a -> MaybeT (State.State Int) (Expr Void a)
+    child env val = charge syntacticBytes >> step env val
 
     both
         :: Names
         -> Val a
         -> Val a
         -> (Expr Void a -> Expr Void a -> Expr Void a)
-        -> State.State Int (Expr Void a, Bool)
-    both env t u k = do
-        (t', cutT) <- child env t
-        if cutT
-            then return (k t' cutDummy, True)
-            else do
-                (u', cutU) <- child env u
-                return (k t' u', cutU)
+        -> MaybeT (State.State Int) (Expr Void a)
+    both env t u k = k <$> child env t <*> child env u
 
-    one :: Names -> Val a -> (Expr Void a -> Expr Void a) -> State.State Int (Expr Void a, Bool)
-    one env t k = do
-        (t', cut) <- child env t
-        return (k t', cut)
+    one :: Names -> Val a -> (Expr Void a -> Expr Void a) -> MaybeT (State.State Int) (Expr Void a)
+    one env t k = k <$> child env t
 
-    qAppE :: Names -> Expr Void a -> Val a -> State.State Int (Expr Void a, Bool)
-    qAppE _ t VPrimVar = return (t, False)
-    qAppE env t u = do
-        (u', cut) <- child env u
-        return (App t u', cut)
+    qAppE :: Names -> Expr Void a -> Val a -> MaybeT (State.State Int) (Expr Void a)
+    qAppE _ t VPrimVar = return t
+    qAppE env t u = App t <$> child env u
 
-    apps :: Names -> Expr Void a -> [Val a] -> State.State Int (Expr Void a, Bool)
-    apps _ t [] = return (t, False)
-    apps env t (u : us) = do
-        (t', cut) <- qAppE env t u
-        if cut
-            then return (t', True)
-            else do
-                (t'', cut') <- apps env t' us
-                return (t'', cut')
+    apps :: Names -> Expr Void a -> [Val a] -> MaybeT (State.State Int) (Expr Void a)
+    apps env = foldM (qAppE env)
 
-    quoteSeq :: Names -> Seq (Val a) -> State.State Int (Seq (Expr Void a), Bool)
-    quoteSeq env ts = case Sequence.viewl ts of
-        EmptyL -> return (Sequence.empty, False)
-        x :< xs -> do
-            left <- State.get
-            if left <= 0
-                then return (Sequence.singleton cutDummy, True)
-                else do
-                    (x', cut) <- child env x
-                    if cut
-                        then return (Sequence.singleton x', True)
-                        else do
-                            (xs', cut') <- quoteSeq env xs
-                            return (x' Sequence.<| xs', cut')
+    fresh :: Names -> Text -> Val a
+    fresh env x = VVar x (countNames x env)
 
-    freshName :: Names -> Text -> (Text, Val a)
-    freshName env x = (x, VVar x (countNames x env))
-
-    step :: Names -> Val a -> State.State Int (Expr Void a, Bool)
+    step :: Names -> Val a -> MaybeT (State.State Int) (Expr Void a)
     step env val = case val of
-        VConst k -> return (Const k, False)
+        VConst k -> return (Const k)
         VVar x i -> do
-            paid <- charge (utf8Len x)
-            if paid
-                then return (Var (V x (countNames x env - i - 1)), False)
-                else return (cutDummy, True)
-        VPrimVar -> return (cutDummy, True)
-        VApp t u -> do
-            (t', cut) <- child env t
-            if cut then return (t', True) else qAppE env t' u
+            charge (utf8Len x)
+            return (Var (V x (countNames x env - i - 1)))
+        VPrimVar -> MaybeT (return Nothing)
+        VApp t u -> child env t >>= \t' -> qAppE env t' u
         VLam a closure@(Closure x _ _) -> do
-            (a', cut) <- child env a
-            if cut
-                then return (Lam mempty (Syntax.makeFunctionBinding x a') cutDummy, True)
-                else do
-                    let v = snd (freshName env x)
-                    (b', cut') <- child (Bind env x) (instantiate closure v)
-                    return (Lam mempty (Syntax.makeFunctionBinding x a') b', cut')
+            a' <- child env a
+            Lam mempty (Syntax.makeFunctionBinding x a')
+                <$> child (Bind env x) (instantiate closure (fresh env x))
         VHLam i t -> case i of
             Typed x a -> do
-                (a', cut) <- child env a
-                if cut
-                    then return (Lam mempty (Syntax.makeFunctionBinding x a') cutDummy, True)
-                    else do
-                        let v = snd (freshName env x)
-                        (b', cut') <- child (Bind env x) (t v)
-                        return (Lam mempty (Syntax.makeFunctionBinding x a') b', cut')
+                a' <- child env a
+                Lam mempty (Syntax.makeFunctionBinding x a')
+                    <$> child (Bind env x) (t (fresh env x))
             Prim -> child env (t VPrimVar)
             NaturalSubtractZero ->
-                return (App NaturalSubtract (NaturalLit 0), False)
+                return (App NaturalSubtract (NaturalLit 0))
             TextReplaceEmpty ->
-                return (App TextReplace (TextLit (Chunks [] "")), False)
+                return (App TextReplace (TextLit (Chunks [] "")))
             TextReplaceEmptyArgument replacement ->
                 qAppE env (App TextReplace (TextLit (Chunks [] ""))) replacement
-        VPi a closure@(Closure x _ _) -> do
-            (a', cut) <- child env a
-            if cut
-                then return (Pi mempty x a' cutDummy, True)
-                else do
-                    let v = snd (freshName env x)
-                    (b', cut') <- child (Bind env x) (instantiate closure v)
-                    return (Pi mempty x a' b', cut')
-        VHPi x a b -> do
-            (a', cut) <- child env a
-            if cut
-                then return (Pi mempty x a' cutDummy, True)
-                else do
-                    let v = snd (freshName env x)
-                    (b', cut') <- child (Bind env x) (b v)
-                    return (Pi mempty x a' b', cut')
-        VBool -> return (Bool, False)
-        VBoolLit b -> return (BoolLit b, False)
+        VPi a closure@(Closure x _ _) ->
+            Pi mempty x <$> child env a
+                <*> child (Bind env x) (instantiate closure (fresh env x))
+        VHPi x a b ->
+            Pi mempty x <$> child env a <*> child (Bind env x) (b (fresh env x))
+        VBool -> return Bool
+        VBoolLit b -> return (BoolLit b)
         VBoolAnd t u -> both env t u BoolAnd
         VBoolOr t u -> both env t u BoolOr
         VBoolEQ t u -> both env t u BoolEQ
         VBoolNE t u -> both env t u BoolNE
-        VBoolIf t u v -> do
-            (t', c1) <- child env t
-            (u', c2) <- child env u
-            (v', c3) <- child env v
-            return (BoolIf t' u' v', c1 || c2 || c3)
-        VBytes -> return (Bytes, False)
-        VBytesLit b -> return (BytesLit b, False)
-        VNatural -> return (Natural, False)
-        VNaturalLit n -> do
-            paid <- charge (decimalDigits (fromIntegral n :: Integer))
-            if paid
-                then return (NaturalLit n, False)
-                else return (cutDummy, True)
+        VBoolIf t u v -> BoolIf <$> child env t <*> child env u <*> child env v
+        VBytes -> return Bytes
+        VBytesLit b -> do
+            -- The node charge covers the four bytes of @0x""@.
+            -- Each byte adds two hex digits.
+            let len = ByteString.length b
+            if len > maxBound `quot` 2
+                then MaybeT (return Nothing)
+                else charge (2 * len) >> return (BytesLit b)
+        VNatural -> return Natural
+        VNaturalLit n ->
+            charge (decimalDigits (toInteger n)) >> return (NaturalLit n)
         VNaturalFold a t u v -> apps env NaturalFold [a, t, u, v]
         VNaturalBuild t -> apps env NaturalBuild [t]
         VNaturalIsZero t -> apps env NaturalIsZero [t]
@@ -1890,50 +1834,45 @@ quoteBounded budget env0 val0 =
         VNaturalSubtract x y -> apps env NaturalSubtract [x, y]
         VNaturalPlus t u -> both env t u NaturalPlus
         VNaturalTimes t u -> both env t u NaturalTimes
-        VInteger -> return (Integer, False)
-        VIntegerLit n -> do
-            paid <- charge (decimalDigits n)
-            if paid
-                then return (IntegerLit n, False)
-                else return (cutDummy, True)
+        VInteger -> return Integer
+        VIntegerLit n -> charge (decimalDigits n) >> return (IntegerLit n)
         VIntegerClamp t -> apps env IntegerClamp [t]
         VIntegerNegate t -> apps env IntegerNegate [t]
         VIntegerShow t -> apps env IntegerShow [t]
         VIntegerToDouble t -> apps env IntegerToDouble [t]
-        VDouble -> return (Double, False)
-        VDoubleLit n -> return (DoubleLit n, False)
+        VDouble -> return Double
+        VDoubleLit n@(DhallDouble d) ->
+            charge (max 0 (length (show d) - syntacticBytes)) >> return (DoubleLit n)
         VDoubleShow t -> apps env DoubleShow [t]
-        VText -> return (Text, False)
+        VText -> return Text
         VTextLit (VChunks xys z) -> do
             let payload =
                     2 + utf8Len z + sum [ utf8Len txt | (txt, _) <- xys ]
-            paid <- charge payload
-            if not paid
-                then return (cutDummy, True)
-                else do
-                    (pieces, cut) <- quoteChunks env xys
-                    return (TextLit (Chunks pieces z), cut)
+            charge payload
+            pieces <- traverse (\(txt, bit) -> (,) txt <$> child env bit) xys
+            return (TextLit (Chunks pieces z))
         VTextAppend t u -> both env t u TextAppend
         VTextShow t -> apps env TextShow [t]
         VTextReplace a b c -> apps env TextReplace [a, b, c]
-        VDate -> return (Date, False)
-        VDateLiteral d -> return (DateLiteral d, False)
+        VDate -> return Date
+        VDateLiteral d ->
+            charge (10 - syntacticBytes) >> return (DateLiteral d)
         VDateShow t -> apps env DateShow [t]
-        VTime -> return (Time, False)
-        VTimeLiteral hh mm ss frac p -> return (TimeLiteral hh mm ss frac p, False)
+        VTime -> return Time
+        VTimeLiteral hh mm ss frac p -> do
+            charge (8 - syntacticBytes)
+            -- The fractional part is padded to the original precision.
+            -- Charge the dot and digits separately to avoid overflowing Int.
+            when (p > 0) (charge 1 >> charge p)
+            return (TimeLiteral hh mm ss frac p)
         VTimeShow t -> apps env TimeShow [t]
-        VTimeZone -> return (TimeZone, False)
-        VTimeZoneLiteral z -> return (TimeZoneLiteral z, False)
+        VTimeZone -> return TimeZone
+        VTimeZoneLiteral z ->
+            charge (6 - syntacticBytes) >> return (TimeZoneLiteral z)
         VTimeZoneShow t -> apps env TimeZoneShow [t]
         VList t -> apps env List [t]
-        VListLit ma ts -> do
-            (ma', cutA) <- case ma of
-                Nothing -> return (Nothing, False)
-                Just a -> do
-                    (a', c) <- child env a
-                    return (Just a', c)
-            (ts', cutS) <- quoteSeq env ts
-            return (ListLit ma' ts', cutA || cutS)
+        VListLit ma ts ->
+            ListLit <$> traverse (child env) ma <*> traverse (child env) ts
         VListAppend t u -> both env t u ListAppend
         VListBuild a t -> apps env ListBuild [a, t]
         VListFold a l t u v -> apps env ListFold [a, l, t, u, v]
@@ -1945,113 +1884,31 @@ quoteBounded budget env0 val0 =
         VOptional a -> apps env Optional [a]
         VSome t -> one env t Some
         VNone t -> apps env None [t]
-        VRecord m -> do
-            (m', cut) <- quoteMap env m
-            return (Record m', cut)
-        VRecordLit m -> do
-            (m', cut) <- quoteMap env m
-            return (RecordLit m', cut)
-        VUnion m -> do
-            (m', cut) <- quoteMaybeMap env m
-            return (Union m', cut)
-        VCombine mk t u -> do
-            (t', c1) <- child env t
-            (u', c2) <- child env u
-            return (Combine mempty mk t' u', c1 || c2)
-        VCombineTypes t u -> do
-            (t', c1) <- child env t
-            (u', c2) <- child env u
-            return (CombineTypes mempty t' u', c1 || c2)
-        VPrefer t u -> do
-            (t', c1) <- child env t
-            (u', c2) <- child env u
-            return (Prefer mempty PreferFromSource t' u', c1 || c2)
-        VMerge t u ma -> do
-            (t', c1) <- child env t
-            (u', c2) <- child env u
-            (ma', c3) <- case ma of
-                Nothing -> return (Nothing, False)
-                Just a -> do
-                    (a', c) <- child env a
-                    return (Just a', c)
-            return (Merge t' u' ma', c1 || c2 || c3)
-        VToMap t ma -> do
-            (t', c1) <- child env t
-            (ma', c2) <- case ma of
-                Nothing -> return (Nothing, False)
-                Just a -> do
-                    (a', c) <- child env a
-                    return (Just a', c)
-            return (ToMap t' ma', c1 || c2)
+        VRecord m -> Record <$> quoteFields (fmap Syntax.makeRecordField . child env) m
+        VRecordLit m -> RecordLit <$> quoteFields (fmap Syntax.makeRecordField . child env) m
+        VUnion m -> Union <$> quoteFields (traverse (child env)) m
+        VCombine mk t u -> both env t u (Combine mempty mk)
+        VCombineTypes t u -> both env t u (CombineTypes mempty)
+        VPrefer t u -> both env t u (Prefer mempty PreferFromSource)
+        VMerge t u ma -> Merge <$> child env t <*> child env u <*> traverse (child env) ma
+        VToMap t ma -> ToMap <$> child env t <*> traverse (child env) ma
         VShowConstructor t -> one env t ShowConstructor
         VField t k -> one env t (\e -> Field e (Syntax.makeFieldSelection k))
-        VInject m k Nothing -> do
-            (m', cut) <- quoteMaybeMap env m
-            return (Field (Union m') (Syntax.makeFieldSelection k), cut)
-        VInject m k (Just t) -> do
-            (m', cut) <- quoteMaybeMap env m
-            if cut
-                then return (Field (Union m') (Syntax.makeFieldSelection k), True)
-                else qAppE env (Field (Union m') (Syntax.makeFieldSelection k)) t
-        VProject t p -> do
-            (t', c1) <- child env t
-            case p of
-                Left s -> return (Project t' (Left (Dhall.Set.toList s)), c1)
-                Right u -> do
-                    (u', c2) <- child env u
-                    return (Project t' (Right u'), c1 || c2)
+        VInject m k mt -> do
+            m' <- quoteFields (traverse (child env)) m
+            let constructor = Field (Union m') (Syntax.makeFieldSelection k)
+            maybe (return constructor) (qAppE env constructor) mt
+        VProject t p -> Project <$> child env t <*> traverse (child env) (first Dhall.Set.toList p)
         VAssert t -> one env t Assert
-        VEquivalent t u -> do
-            (t', c1) <- child env t
-            (u', c2) <- child env u
-            return (Equivalent mempty t' u', c1 || c2)
-        VWith e ks v -> do
-            (e', c1) <- child env e
-            (v', c2) <- child env v
-            return (With e' ks v', c1 || c2)
-        VEmbed a -> return (Embed a, False)
+        VEquivalent t u -> both env t u (Equivalent mempty)
+        VWith e ks v -> both env e v (\e' v' -> With e' ks v')
+        VEmbed a -> return (Embed a)
 
-    quoteChunks _ [] = return ([], False)
-    quoteChunks env ((txt, bit) : rest) = do
-        (e, cut) <- child env bit
-        if cut
-            then return ([(txt, e)], True)
-            else do
-                (rest', cut') <- quoteChunks env rest
-                return ((txt, e) : rest', cut')
-
-    -- A record field prints at least the label and a separator.
-    fieldCost k = utf8Len k + 4
-
-    quoteMap env m = goPairs [] (Map.toList m)
+    quoteFields f m = Map.fromList <$> traverse quoteField (Map.toList m)
       where
-        goPairs acc [] = return (Map.fromList (reverse acc), False)
-        goPairs acc ((k, v) : rest) = do
-            paid <- charge (fieldCost k)
-            if not paid
-                then return (Map.fromList (reverse acc), True)
-                else do
-                    (e, cut) <- child env v
-                    let acc' = (k, Syntax.makeRecordField e) : acc
-                    if cut
-                        then return (Map.fromList (reverse acc'), True)
-                        else goPairs acc' rest
-
-    quoteMaybeMap env m = goPairs [] (Map.toList m)
-      where
-        goPairs acc [] = return (Map.fromList (reverse acc), False)
-        goPairs acc ((k, mv) : rest) = do
-            paid <- charge (fieldCost k)
-            if not paid
-                then return (Map.fromList (reverse acc), True)
-                else case mv of
-                    Nothing -> goPairs ((k, Nothing) : acc) rest
-                    Just v -> do
-                        (e, cut) <- child env v
-                        let acc' = (k, Just e) : acc
-                        if cut
-                            then return (Map.fromList (reverse acc'), True)
-                            else goPairs acc' rest
+        quoteField (k, v) = do
+            charge (utf8Len k + 4)
+            (,) k <$> f v
 
 decimalDigits :: Integer -> Int
 decimalDigits n

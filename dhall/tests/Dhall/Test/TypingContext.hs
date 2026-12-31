@@ -16,7 +16,8 @@ import Dhall.Core
 import Test.Tasty.HUnit ((@?=))
 import Data.Void (Void)
 import Dhall.TypeCheck
-    ( TypeError
+    ( Quoted (..)
+    , TypeError
     , TypingContext
     , absurd
     , emptyTypingContext
@@ -27,7 +28,9 @@ import Dhall.TypeCheck
     , bindAlreadyChecked
     , extendAlreadyChecked
     , normalizeWithContext
+    , normalizeWithContextBounded
     , quoteCheckedValue
+    , quoteCheckedValueBounded
     , typeWith
     , typeWithA
     , typeWithContext
@@ -60,6 +63,7 @@ tests =
         , Tasty.HUnit.testCase "shadowed neutral binders keep the inner index" shadowedNeutralQuote
         , Tasty.HUnit.testCase "typeWith quotes dependent context binders" typeWithDependentQuote
         , Tasty.HUnit.testCase "bounded context quoting uses context names" boundedDependentQuote
+        , Tasty.HUnit.testCase "a quote cutoff does not hide type errors" cutoffStillChecksTypes
         , Tasty.HUnit.testCase "infer App checks an unused argument" unusedArgumentStillChecked
         , Tasty.HUnit.testCase "dependent and non-dependent applications under repeated names" repeatedBinderApplications
         , Tasty.HUnit.testCase "typeWithA quotes dependent context binders" typeWithADependentQuote
@@ -181,9 +185,20 @@ boundedDependentQuote = do
                     ctxA <- extendBinder "A" (Const Type) emptyTypingContext
                     extendBinder "x" (var "A" 0) ctxA
                 )
-    (inferred, cut) <- mustIO (typeWithContextBounded 1000 ctx (var "x" 0))
-    Tasty.HUnit.assertBool "small type should not be cut" (not cut)
-    inferred @?= var "A" 0
+    inferred <- mustIO (typeWithContextBounded 1000 ctx (var "x" 0))
+    inferred @?= QuotedComplete (var "A" 0)
+    cut <- mustIO (typeWithContextBounded 0 ctx (var "x" 0))
+    cut @?= QuotedCut
+    normalizeWithContextBounded 1000 ctx (var "x" 0)
+        @?= QuotedComplete (var "x" 0 :: Expr () Void)
+    normalizeWithContextBounded 0 ctx (var "x" 0)
+        @?= (QuotedCut :: Quoted (Expr () Void))
+
+cutoffStillChecksTypes :: Tasty.HUnit.Assertion
+cutoffStillChecksTypes =
+    case typeWithContextBounded 0 dependentContext (var "unbound" 0) of
+        Left _ -> return ()
+        Right _ -> Tasty.HUnit.assertFailure "a zero quote budget hid an unbound variable"
 
 unusedArgumentStillChecked :: Tasty.HUnit.Assertion
 unusedArgumentStillChecked =
@@ -310,17 +325,17 @@ typeWithImportsDependentQuote = do
 
 typeWithImportsBoundedDependentQuote :: Tasty.HUnit.Assertion
 typeWithImportsBoundedDependentQuote = do
-    (inferred, cut) <-
-        mustIO
-            ( typeWithImportsBounded
-                1000
+    let check budget =
+            typeWithImportsBounded
+                budget
                 absurd
                 Data.Map.empty
                 dependentSyntaxContext
                 (var "x" 0)
-            )
-    Tasty.HUnit.assertBool "small type should not be cut" (not cut)
-    inferred @?= var "A" 0
+    inferred <- mustIO (check 1000)
+    inferred @?= QuotedComplete (var "A" 0)
+    cut <- mustIO (check 0)
+    cut @?= QuotedCut
 
 typeWithImportsContextDependentQuote :: Tasty.HUnit.Assertion
 typeWithImportsContextDependentQuote = do
@@ -414,14 +429,33 @@ loadedContextBinderQuote = do
                 "quoted type must use a non-negative index"
                 (nonNegativeIndices typ)
             Core.denote typ @?= (var "A" 0 :: Expr () Void)
+    let check budget = do
+            checked <-
+                evalStateT (Import.typecheckLoadedBounded budget parsed resolved) status'
+            either (Tasty.HUnit.assertFailure . show) return checked
+    uncapped <- check Nothing
+    uncapped @?= QuotedComplete (var "A" 0)
+    cut <- check (Just 0)
+    cut @?= QuotedCut
+    compositional <- evalStateT
+        (Import.typecheckWithAlreadyCheckedImportsBounded (Just 0) starting parsed)
+        status'
+    case compositional of
+        Just (Right QuotedCut) -> return ()
+        _ -> Tasty.HUnit.assertFailure "a compositional cutoff must not request the inlined fallback"
 
 checkedBindingQuote :: Tasty.HUnit.Assertion
 checkedBindingQuote = do
     let typ = must (typeWith Dhall.Context.empty one)
         checked = evaluateAlreadyChecked emptyTypingContext typ (NaturalPlus one one)
         ctx = extendCheckedBinding "x" checked emptyTypingContext
+        quoted :: Expr () Void
         quoted = quoteCheckedValue emptyTypingContext checked
-    quoted @?= (NaturalLit 2 :: Expr () Void)
+    quoted @?= NaturalLit 2
+    quoteCheckedValueBounded 1000 emptyTypingContext checked
+        @?= QuotedComplete quoted
+    quoteCheckedValueBounded 0 emptyTypingContext checked
+        @?= (QuotedCut :: Quoted (Expr () Void))
     fromChecked <- mustIO (typeWithContext ctx (var "x" 0))
     fromChecked @?= Natural
 
