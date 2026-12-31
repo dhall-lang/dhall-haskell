@@ -351,7 +351,8 @@ loadWithHoles expression = do
 --   The reference is stable for that import, so every use site shares one
 --   thunk.  'normalizeLoaded' evaluates the twin.  'loadWith' keeps only the
 --   inlined expression, which is what 'load' and @dhall resolve@ return, and
---   does not build the twin.
+--   does not build the twin.  Hashed imports stay β-normal here unless
+--   '_keepVerifiedSource' is set on the evaluation path.
 loadWithShared
     :: Expr Src Import -> StateT Status IO (Expr Src Void, Expr Src ImportRef)
 loadWithShared expression = do

@@ -391,6 +391,13 @@ data Status = Status
     --   semantic hash differs.  The language server leaves this 'False'
     --   during ordinary loads and checks a hash only when asked.
 
+    , _keepVerifiedSource :: Bool
+    -- ^ When 'True', a verified hashed miss on the shared evaluation path
+    --   keeps the resolved source as 'TypecheckedOnly'.  The cache still
+    --   stores the αβ-normal CBOR.  The default is 'False', so 'load',
+    --   'loadWithShared', and callers that return the resolved tree still
+    --   inline the β-normal form.
+
     , _resolvedAlts :: Map (Chained, ResolvedAltKey) ResolvedAltArm
     -- ^ Arm of @?@ that resolution kept, keyed by the file that contains the
     --   alternative and that alternative's path, source span, or syntax.
@@ -591,6 +598,8 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
     _sharedEvaluation = False
 
     _verifySemanticHash = True
+
+    _keepVerifiedSource = False
 
     _resolvedAlts = Map.empty
 

@@ -382,7 +382,7 @@ annotateWithType expression type_ =
 -}
 resolveWithSettings :: InputSettings -> Expr Src Import -> IO (Expr Src Void)
 resolveWithSettings settings expression = do
-    (resolved, _, _) <- resolveKeeping settings False False expression
+    (resolved, _, _) <- resolveKeeping settings False False False expression
     pure resolved
 
 -- | A version of 'resolveWithSettings' that also returns the import 'Status'
@@ -410,7 +410,7 @@ resolveSharedWithSettings
     -> Expr Src Import
     -> IO (Expr Src Void, Expr Src ImportRef, Status)
 resolveSharedWithSettings settings expression =
-    resolveKeeping settings True True expression
+    resolveKeeping settings True True False expression
 
 -- | Resolve like 'resolveSharedWithSettings', optionally dropping data that
 --   the caller does not return.
@@ -424,15 +424,17 @@ resolveKeeping
     :: InputSettings
     -> Bool
     -> Bool
+    -> Bool
     -> Expr Src Import
     -> IO (Expr Src Void, Expr Src ImportRef, Status)
-resolveKeeping settings retainBodies retainSources expression = do
+resolveKeeping settings retainBodies retainSources keepVerifiedSource expression = do
     let InputSettings{..} = settings
 
     let status =
             (emptyStatusWithSettings _evaluateSettings _rootDirectory)
                 { Dhall.Import._keepImportBodies = retainBodies
                 , Dhall.Import._keepImportSources = retainSources
+                , Dhall.Import._keepVerifiedSource = keepVerifiedSource
                 }
 
     ((resolved, shared), status') <-
@@ -453,7 +455,7 @@ resolveAndTypecheckWithSettings
     -> Expr Src Import
     -> IO (Expr Src Void, Either (TypeError Src Void) (Expr Src Void))
 resolveAndTypecheckWithSettings settings expression = do
-    (resolved, _, status) <- resolveKeeping settings False False expression
+    (resolved, _, status) <- resolveKeeping settings False False False expression
 
     logTypecheckIfEnabled settings
 
@@ -549,7 +551,13 @@ inputWithSettings
 inputWithSettings settings decoder@Decoder{..} text = do
     parsed <- parseWithSettings settings text
 
-    (resolved, shared, status) <- resolveKeeping settings (retainSharedBodies settings) False parsed
+    (resolved, shared, status) <-
+        resolveKeeping
+            settings
+            (retainSharedBodies settings)
+            False
+            (retainSharedBodies settings)
+            parsed
 
     expectLoaded decoder parsed resolved status
 
@@ -630,7 +638,13 @@ inputExprWithSettings
 inputExprWithSettings settings text = do
     parsed <- parseWithSettings settings text
 
-    (resolved, shared, status) <- resolveKeeping settings (retainSharedBodies settings) False parsed
+    (resolved, shared, status) <-
+        resolveKeeping
+            settings
+            (retainSharedBodies settings)
+            False
+            (retainSharedBodies settings)
+            parsed
 
     typecheckLoadedSettings parsed resolved status
 
@@ -651,7 +665,13 @@ interpretExpr = interpretExprWithSettings defaultInputSettings
 interpretExprWithSettings
     :: InputSettings -> Expr Src Import -> IO (Expr Src Void)
 interpretExprWithSettings settings parsed = do
-    (resolved, shared, status) <- resolveKeeping settings (retainSharedBodies settings) False parsed
+    (resolved, shared, status) <-
+        resolveKeeping
+            settings
+            (retainSharedBodies settings)
+            False
+            (retainSharedBodies settings)
+            parsed
 
     typecheckLoadedSettings parsed resolved status
 
@@ -671,7 +691,13 @@ fromExpr = fromExprWithSettings defaultInputSettings
 -- | Like `fromExpr`, but customizable using `InputSettings`
 fromExprWithSettings :: InputSettings -> Decoder a -> Expr Src Import -> IO a
 fromExprWithSettings settings decoder@Decoder{..} expression = do
-    (resolved, shared, status) <- resolveKeeping settings (retainSharedBodies settings) False expression
+    (resolved, shared, status) <-
+        resolveKeeping
+            settings
+            (retainSharedBodies settings)
+            False
+            (retainSharedBodies settings)
+            expression
 
     expectLoaded decoder expression resolved status
 

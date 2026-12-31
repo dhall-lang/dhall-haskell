@@ -52,7 +52,10 @@ module Dhall.Eval (
   , countNames
   , conv
   , toVHPi
+  , instantiate
   , Closure(..)
+  , HLamInfo(..)
+  , VChunks(..)
   , Names(..)
   , Environment(..)
   , Val(..)

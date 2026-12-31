@@ -15,6 +15,7 @@
 module Dhall.Binary
     ( -- * Encoding and decoding
       encodeExpression
+    , encodeNormalForm
     , decodeExpression
 
       -- * Exceptions
@@ -68,6 +69,7 @@ import qualified Data.Foldable         as Foldable
 import qualified Data.List.NonEmpty    as NonEmpty
 import qualified Data.Sequence
 import qualified Data.Time             as Time
+import qualified Dhall.Binary.NormalForm as NormalForm
 import qualified Dhall.Crypto
 import qualified Dhall.Map
 import qualified Dhall.Syntax          as Syntax
@@ -1355,6 +1357,15 @@ instance Serialise (Expr Void Import) where
 -- | Encode a Dhall expression as a CBOR-encoded `ByteString`
 encodeExpression :: Serialise (Expr Void a) => Expr Void a -> ByteString
 encodeExpression = Serialise.serialise
+
+-- | Encode the αβ-normal form of a resolved expression as CBOR.
+--
+-- The result is byte-for-byte identical to encoding
+-- @'Dhall.Core.alphaNormalize' ('Dhall.Core.normalize' expression)@, but the
+-- encoder quotes evaluated values directly instead of building that
+-- normal-form syntax tree.
+encodeNormalForm :: Expr s Void -> ByteString
+encodeNormalForm = NormalForm.encodeNormalFormLazy
 
 -- | Decode a Dhall expression from a CBOR `Codec.CBOR.Term.Term`
 decodeExpression

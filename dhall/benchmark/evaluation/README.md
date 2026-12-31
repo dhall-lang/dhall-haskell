@@ -209,6 +209,7 @@ read `evaluation` (or cold `dhall hash`).
 | `diamond_import` | `diamond_import/` | D | One unhashed shared import at several import sites. |
 | `diamond_import_transitive` | `diamond_import_transitive/` | D | Same shared unhashed import, but reached through different files (similar to importing a prelude) instead of direct references in one file |
 | `prelude_import.*` | `prelude_import/` | B | Full Prelude package, Code vs Source |
+| `frozen_import.*` | `frozen_import/` | focused | Hashed library whose unused field has a large normal form. `verify` compares the current encoder with fused quoting. `cold` uses `loadRelativeTo`. `cold_eval` is the shared evaluation path that keeps verified source. `warm` is a semantic-cache hit. |
 | `substitutions.*` | `substitutions/` | B | Nested-let identity-path probe (100 closed keys) |
 | `substitutions.many_files.*` | generated at prep | B | 200 imports × 200 colliding Haskell-API keys (as-code regression) |
 | `substitutions.composer_proxy.*` | generated at prep | D | Flat wide-record imports + large sub map; cold resolve→typecheck→NF (Mode D) |

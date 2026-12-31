@@ -7,6 +7,7 @@ import Test.Tasty      (TestTree)
 import qualified Dhall.Test.Bounded
 import qualified Dhall.Test.CacheFill
 import qualified Dhall.Test.DelayedNormalization
+import qualified Dhall.Test.NormalForm
 import qualified Dhall.Test.Dhall
 import qualified Dhall.Test.Diff
 import qualified Dhall.Test.DirectoryTree
@@ -55,6 +56,8 @@ getAllTests = do
 
     delayedNormalizationTests <- Dhall.Test.DelayedNormalization.getTests
 
+    normalFormTests <- Dhall.Test.NormalForm.getTests
+
     semisemanticCacheTests <- Dhall.Test.SemisemanticCache.getTests
 
     lintTests <- Dhall.Test.Lint.getTests
@@ -78,6 +81,7 @@ getAllTests = do
                 , importingTests
                 , cacheFillTests
                 , delayedNormalizationTests
+                , normalFormTests
                 , semisemanticCacheTests
                 , typeinferenceTests
                 , formattingTests

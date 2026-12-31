@@ -16,6 +16,7 @@ import Control.Monad              (when)
 import Control.Monad.Catch        (finally, throwM)
 import Control.Monad.IO.Class     (MonadIO (..))
 import Control.Monad.Trans.State.Strict (StateT)
+import Data.Maybe                 (isNothing)
 import Data.Void                  (Void)
 import Dhall.Import.Cache
     ( SemisemanticPayload (..)
@@ -55,6 +56,7 @@ import Dhall.Import.Shared
     ( LoadResult (..)
     , ensureImportRef
     , ensureNormalized
+    , normalizeImportForHash
     , rememberImportBody
     , replaceImportBody
     , retwin
@@ -107,8 +109,10 @@ import qualified Dhall.TypeCheck
 import qualified System.Directory                 as Directory
 
 -- | Load an import, resulting in a fully resolved, type-checked expression.
---   Unhashed Code imports may still be unnormalized ('TypecheckedOnly');
---   hashed Code imports are beta-normal ('AlreadyNormalized').
+--   Unhashed Code imports may still be unnormalized ('TypecheckedOnly').
+--   Hashed Code imports are beta-normal ('AlreadyNormalized') unless
+--   '_keepVerifiedSource' is set, in which case a verified miss keeps the
+--   resolved source.
 --   @loadImport@ handles the \"hot\" cache in @Status@ and defers to
 --   @loadImportWithSemanticCache@ for imports that aren't in the @Status@
 --   cache already.
@@ -231,13 +235,59 @@ loadImportWithSemanticCache
                     -- defers until the user asks.
                     if _verifySemanticHash
                         then do
-                            ImportSemantics{ importSemantics } <-
-                                ensureNormalized import_ sem0'
-                            finishHashed importSemantics
+                            Status
+                                { _sharedEvaluation
+                                , _normalizer
+                                , _keepVerifiedSource
+                                } <- State.get
+                            -- Evaluation callers can keep the resolved source
+                            -- after the hash is checked.  The cache product is
+                            -- still the encoded αβ-normal form.  Callers that
+                            -- return the resolved tree leave this off.
+                            if _keepVerifiedSource
+                                && _sharedEvaluation
+                                && isNothing _normalizer
+                                then verifyHashedKeepingSource sem0'
+                                else do
+                                    ImportSemantics{ importSemantics } <-
+                                        ensureNormalized import_ sem0'
+                                    finishHashed importSemantics
                         else return (LoadOk sem0')
+        verifyHashedKeepingSource sem0'@ImportSemantics{ importSemantics } = do
+            status@Status { _normalizer, _importRefs, _importBodies } <- State.get
+            let maybeTwin = do
+                    ref <- Dhall.Map.lookup import_ _importRefs
+                    Dhall.Map.lookup ref _importBodies
+            normalized <-
+                liftIO
+                    ( normalizeImportForHash
+                        status
+                        _normalizer
+                        maybeTwin
+                        importSemantics
+                    )
+            finishHashedBytes (Core.alphaNormalize normalized)
+            return (LoadOk sem0')
         finishHashed importSemantics = do
+            finishHashedBytes (Core.alphaNormalize importSemantics)
+
+            -- The inlined result is the normal form.  Bind that, rather than
+            -- the unnormalized twin recorded while resolving the file.
+            Status { _sharedEvaluation } <- State.get
+            when _sharedEvaluation $ do
+                ref <- ensureImportRef import_
+                replaceImportBody ref (retwin (Core.renote importSemantics))
+
+            return
+                ( LoadOk ImportSemantics
+                    { importSemantics
+                    , importNormalizationStatus = AlreadyNormalized
+                    , importEdgeHash = Nothing
+                    }
+                )
+        finishHashedBytes alphaNormalized = do
             Status{ _reportWarning } <- State.get
-            let bytes = encodeExpression (Core.alphaNormalize importSemantics)
+            let bytes = encodeExpression alphaNormalized
 
             let actualHash = Dhall.Crypto.sha256Hash bytes
 
@@ -255,21 +305,6 @@ loadImportWithSemanticCache
                     Status{ _stack } <- State.get
 
                     throwMissingImport (Imported _stack HashMismatch{..})
-
-            -- The inlined result is the normal form.  Bind that, rather than
-            -- the unnormalized twin recorded while resolving the file.
-            Status { _sharedEvaluation } <- State.get
-            when _sharedEvaluation $ do
-                ref <- ensureImportRef import_
-                replaceImportBody ref (retwin (Core.renote importSemantics))
-
-            return
-                ( LoadOk ImportSemantics
-                    { importSemantics
-                    , importNormalizationStatus = AlreadyNormalized
-                    , importEdgeHash = Nothing
-                    }
-                )
 
 
 -- Check the "semi-semantic" disk cache, otherwise typecheck from scratch.

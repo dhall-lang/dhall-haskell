@@ -51,6 +51,7 @@ import Dhall.Import
     , _logFlags
     , _parserImplementation
     , _importErrorMode
+    , _keepVerifiedSource
     , _collectedImportErrors
     , CollectedImportError (..)
     , ImportErrorMode (..)
@@ -840,6 +841,7 @@ command (Options {..}) = do
                         { _importErrorMode = CollectErrors
                         , _logFlags = logFlags
                         , _parserImplementation = parserImplementation
+                        , _keepVerifiedSource = True
                         }
                     )
             dieOnImportErrors (reverse (_collectedImportErrors status))
@@ -1171,10 +1173,23 @@ command (Options {..}) = do
         Resolve { resolveMode = Nothing, ..} -> do
             -- Unhashed Code imports are not β-normalized; this prints the
             -- import-free typechecked tree, which may still contain lets.
+            -- Hashed Code imports stay β-normal here.  Shared evaluation
+            -- keeps the resolved source after a verified miss, so this
+            -- command uses 'loadWith' rather than the shared loader.
             (expression, characterSet) <- getExpressionAndCharacterSet file
 
-            (resolvedExpression, _, _) <-
-                resolve file semanticCacheMode expression
+            (resolvedExpression, status) <-
+                State.runStateT
+                    (Dhall.Import.loadWith expression)
+                    ( set Dhall.Import.remoteImportMode remoteImportMode
+                    $ set Dhall.Import.semanticCacheMode semanticCacheMode
+                    $ (toStatus file)
+                        { _importErrorMode = CollectErrors
+                        , _logFlags = logFlags
+                        , _parserImplementation = parserImplementation
+                        }
+                    )
+            dieOnImportErrors (reverse (_collectedImportErrors status))
 
             render System.IO.stdout characterSet resolvedExpression
 
