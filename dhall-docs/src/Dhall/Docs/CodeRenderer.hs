@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP               #-}
 {-# LANGUAGE LambdaCase        #-}
 {-# LANGUAGE NamedFieldPuns    #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -59,6 +60,9 @@ import qualified Dhall.Pretty
 import qualified Prettyprinter                     as Pretty
 import qualified Prettyprinter.Render.Text         as Pretty.Text
 import qualified Text.Megaparsec.Pos               as SourcePos
+#if MIN_VERSION_megaparsec(9,7,0)
+import qualified Text.Megaparsec.Unicode           as Unicode
+#endif
 
 -- $setup
 -- >>> :set -XOverloadedStrings
@@ -68,6 +72,33 @@ import qualified Text.Megaparsec.Pos               as SourcePos
 getSourceLine, getSourceColumn :: SourcePos -> Int
 getSourceLine = SourcePos.unPos . SourcePos.sourceLine
 getSourceColumn = SourcePos.unPos . SourcePos.sourceColumn
+
+-- | Convert a parser column on the original line to a 1-based character
+--   index.  Parser columns expand tabs and count wide characters as two.
+--   The renderer slices the remaining suffix by characters, so this
+--   conversion must use the original line, not that suffix.
+characterColumn :: Text -> Int -> Int
+characterColumn line parserCol = go 1 1 (Text.unpack line)
+  where
+    go chars expanded remaining
+        | expanded >= parserCol = chars
+        | otherwise =
+            case remaining of
+                [] ->
+                    chars
+                '\t' : rest ->
+                    let next = ((expanded - 1) `div` 8 + 1) * 8 + 1
+                    in go (chars + 1) next rest
+                c : rest ->
+                    go (chars + 1) (expanded + columnWidth c) rest
+
+    -- Megaparsec 9.7 counts a wide character as two columns.
+#if MIN_VERSION_megaparsec(9,7,0)
+    columnWidth c =
+        if Unicode.isWideChar c then 2 else 1
+#else
+    columnWidth _ = 1
+#endif
 
 makeHtmlId :: NameDecl -> Text
 makeHtmlId (NameDecl Src{srcStart} _ _) =
@@ -225,14 +256,15 @@ renderCodeWithHyperLinks contents expr = pre_ $ go (1, 1) lines_ imports
         let importStartLine = getSourceLine srcStart
         let importEndLine = getSourceLine srcEnd
 
-        let importStartCol = getSourceColumn srcStart
-        let importEndCol = getSourceColumn srcEnd
-
         let (importLines, suffixLines) = splitAt (importEndLine - importStartLine + 1) currentLines
 
         -- calls to `head` and `last` here should never fail since `importLines`
         -- have at least one element
         let (firstImportLine, lastImportLine) = (head importLines, last importLines)
+        let originalStartLine = lines_ !! (importStartLine - 1)
+        let originalEndLine = lines_ !! (importEndLine - 1)
+        let importStartCol = characterColumn originalStartLine (getSourceColumn srcStart)
+        let importEndCol = characterColumn originalEndLine (getSourceColumn srcEnd)
         let prefixCols = Text.take (importStartCol - currCol) firstImportLine
         let suffixCols = Text.drop (importEndCol - currCol) lastImportLine
 

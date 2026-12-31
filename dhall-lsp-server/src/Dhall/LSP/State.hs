@@ -37,6 +37,7 @@ import Dhall.LSP.Backend.Dhall
     , emptyCache
     , identifierChained
     , invalidate
+    , mergeCache
     )
 import Dhall.LSP.Backend.Prefix         (BindingKey)
 import Dhall.Parser                     (ParserImplementation (..), Src)
@@ -164,7 +165,7 @@ commitShared CacheCheckout{..} cache' shared
   | otherwise =
       shared
         { sharedContents =
-            foldr invalidate cache'
+            foldr invalidate (mergeCache cache' (sharedContents shared))
               [ file
               | (revision, file) <- Map.elems (sharedInvalidated shared)
               , revision > checkoutRevision
@@ -318,16 +319,43 @@ closeDocument documents uri_ publish =
     publish
     return current { openDocuments = Map.delete uri_ openDocuments }
 
--- | Drop what earlier analyses left for later ones to reuse.
+-- | Drop what earlier analyses left for later ones to reuse, and revoke
+--   those analyses so a worker that is still running cannot publish them.
 forgetAnalyses :: MVar Documents -> IO ()
 forgetAnalyses documents =
-  modifyMVar_ documents $ \current@Documents{..} ->
-    return current
-      { openDocuments =
-          Map.map
-            (\snap -> snap { snapPrefix = [], snapResolved = Nothing })
-            openDocuments
-      }
+  modifyMVar_ documents $ \Documents{..} ->
+    let bump snap =
+            snap
+                { snapGeneration = analysisClock + 1
+                , snapPrefix = []
+                , snapResolved = Nothing
+                , snapDependenciesUnknown = True
+                }
+        revoked = Map.map bump openDocuments
+        clock' = analysisClock + Map.size openDocuments
+    in  return (Documents revoked clock')
+
+-- | Revoke in-flight analyses of the given documents.
+revokeAnalyses :: MVar Documents -> [J.Uri] -> IO ()
+revokeAnalyses documents uris =
+  modifyMVar_ documents $ \Documents{..} ->
+    let bump uri_ (clock, docs) =
+            case Map.lookup uri_ docs of
+                Nothing ->
+                    (clock, docs)
+                Just snap ->
+                    ( clock + 1
+                    , Map.insert
+                        uri_
+                        snap
+                            { snapGeneration = clock + 1
+                            , snapResolved = Nothing
+                            , snapDependenciesUnknown = True
+                            }
+                        docs
+                    )
+        (clock', docs') = foldr bump (analysisClock, openDocuments) uris
+    in  return (Documents docs' clock')
 
 makeLenses ''ServerState
 

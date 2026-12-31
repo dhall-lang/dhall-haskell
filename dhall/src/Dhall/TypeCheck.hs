@@ -21,6 +21,7 @@ module Dhall.TypeCheck (
     , emptyTypingContext
     , extendLet
     , extendBinder
+    , extendSlot
     , checkLetAnnotation
     , extendAlreadyChecked
     , bindAlreadyChecked
@@ -288,6 +289,18 @@ extendBinder name typeExpr (TypingContext ctx) = do
         _        -> Left (TypeError (ctxToContext ctx) typeExpr (InvalidInputType typeExpr))
     let typeVal = Eval.eval (values ctx) (Dhall.Core.denote typeExpr)
     return (TypingContext (addType name typeVal ctx))
+
+-- | Keep @name@ in scope without a usable value.
+--
+--   Later de Bruijn indices still count this binder.  Uses of the name stay
+--   neutral, so a selection that needs the missing value cannot be evaluated
+--   as if an outer binder of the same name were in scope.
+extendSlot
+    :: Text
+    -> TypingContext s
+    -> TypingContext s
+extendSlot name (TypingContext ctx) =
+    TypingContext (addType name (Eval.VConst Type) ctx)
 
 -- | Check the annotation of a @let@ binding whose value has already been
 --   type-checked, raising the same errors as type-checking the @let@ would.

@@ -45,20 +45,35 @@
   close has overtaken it, so a slow load no longer replaces newer diagnostics
   or restores invalidated imports. Saving a file or changing it on disk
   rechecks the open files that import it, and changing `noRemote` or
-  `megaparsec` rechecks all of them.
+  `megaparsec` rechecks all of them. A settings change or a dependency
+  refresh revokes analyses that are still running. Concurrent loads merge
+  into the shared import cache instead of replacing it. Creating a file that
+  a missing import or a preferred `?` arm tried to read rechecks the open
+  files that depend on it.
 * The language server checks `let` annotations, rechecks the bindings after
   one that changed, and refuses to normalize or annotate a selection that
-  depends on an import that did not resolve.
+  depends on an import that did not resolve. Normalize Selection keeps a
+  lexical slot for every binder, so `x@1` still refers to the same binding
+  when an inner `x` has no type. A selection that contains an unresolved
+  import is refused even when the buffer does not parse.
 * Rename in the language server adds or removes `@n` indices so that other
   variables keep their meaning, handles `forall` binders, and refuses a field
-  rename that could change the meaning of the file. `dhall-docs` links
-  `forall` names.
+  rename that could change the meaning of the file, including a rename
+  through `//` or a record type. Rename ranges use the token as written, so a
+  dashed name and a name after a non-BMP character stay intact. `dhall-docs`
+  links `forall` names, including when a tab precedes the binder.
 * Go to definition follows shadowed and imported bindings, and Show Original
   Source says whether the text shown matches the hash. Navigation positions
-  stay correct while the file has a syntax error.
+  stay correct while the file has a syntax error, and a jump is refused when
+  the token under the cursor has changed. Document links use the import as
+  written, including after a later syntax error. A hashed import opens the
+  source that was loaded, not a later edit of the live file. Go to
+  definition returns when a local import cycle is reached.
 * Loading that collects every import error, as the language server and
   `dhall type` do, now reports file, decoding, and HTTP failures against the
-  import that raised them and continues with the remaining imports.
+  import that raised them and continues with the remaining imports. A
+  decoding failure is not recovered by `?`. A file that fails to decode as
+  Text can still be imported as Bytes.
 * `Natural/fold` forces selected record fields at each step. The previous
   unit-monoid walk could skip those fields, so a mixed accumulator such as
   `{ n : Natural, xs : List Natural }` could leave a chain of deferred

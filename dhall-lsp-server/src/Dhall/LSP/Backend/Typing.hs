@@ -6,6 +6,7 @@ module Dhall.LSP.Backend.Typing
     , contextOf
     , exprAt
     , needsImport
+    , needsUnavailable
     , normalizedAt
     , normalizeScoped
     , scopedNormalize
@@ -35,6 +36,7 @@ import Dhall.TypeCheck
     , emptyTypingContext
     , extendBinder
     , extendLet
+    , extendSlot
     , normalizeWithContext
     , normalizeWithContextBounded
     , typeWithContext
@@ -441,7 +443,7 @@ coversAnn _ Nothing = False
 coversAnn pos (Just (_, expr)) = covers pos expr
 
 -- Bind a let even when the value is ill-typed: use the annotation if
--- present, otherwise skip the binding so later names still resolve.
+-- present, otherwise keep the name in scope so later indices still count it.
 extendLetLenient
     :: Text
     -> Expr Src Void
@@ -456,8 +458,22 @@ extendLetLenient x a ann ctx =
                 Just (_, typ) ->
                     case extendBinder x typ ctx of
                         Right ctx' -> ctx'
-                        Left _ -> ctx
-                Nothing -> ctx
+                        Left _ -> extendSlot x ctx
+                Nothing -> extendSlot x ctx
+
+-- | Whether @target@ refers to a binder whose value could not be typed and
+--   has no annotation to stand in for it.
+needsUnavailable :: [Binder Void] -> Expr Src Void -> Bool
+needsUnavailable binders target =
+    or
+        [ freeIn (V name index) target
+        | (inner, LetBinder name ann value) <- zip [0 :: Int ..] innermost
+        , Left _ <- [extendLet name value emptyTypingContext]
+        , Nothing <- [ann]
+        , let index = length (filter ((== name) . binderName) (take inner innermost))
+        ]
+  where
+    innermost = reverse binders
 
 annotationExpr :: Maybe (Maybe Src, Expr Src Void) -> Expr Src Void
 annotationExpr (Just (_, expr)) = expr

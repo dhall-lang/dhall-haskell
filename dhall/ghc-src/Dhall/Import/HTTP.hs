@@ -294,7 +294,8 @@ corsCompliant (Remote parentURL) childURL responseHeaders = liftIO $ do
         _   | actualOrigin == childOrigin ->
                 return ()
             | otherwise ->
-                Control.Exception.throwIO (NotCORSCompliant {..})
+                Control.Exception.throwIO
+                    (PrettyHttpException (show (NotCORSCompliant {..})) (toDyn NotCORSCompliant {..}))
 corsCompliant _ _ _ = return ()
 
 addHeaders :: OriginHeaders -> Maybe [HTTPHeader] -> HTTP.Request -> HTTP.Request
@@ -324,7 +325,10 @@ fetchFromHttpUrlBytes childURL mheaders = do
 
     let childURLString = Text.unpack (renderURL childURL)
 
-    baseRequest <- liftIO (HTTP.parseUrlThrow childURLString)
+    let parseHandler e = do
+            let _ = e :: HttpException
+            Control.Exception.throwIO (mkPrettyHttpException childURLString e)
+    baseRequest <- liftIO (Control.Exception.handle parseHandler (HTTP.parseUrlThrow childURLString))
 
     let requestWithHeaders = addHeaders originHeaders mheaders baseRequest
 

@@ -38,8 +38,8 @@ import Text.Megaparsec   (SourcePos)
 import Dhall.LSP.Backend.Dhall       (parse)
 import Dhall.LSP.Backend.Diagnostics
     ( Range (..)
+    , exactRangeFromDhall
     , positionToOffset
-    , rangeFromDhall
     )
 
 import qualified Data.List.NonEmpty as NonEmpty
@@ -80,15 +80,16 @@ renameEdits backend document declaration@(NameDecl declared oldName _) requested
                     (variableEdits target newName original)
             else fieldEdits declaration newName original
 
-    let ranged = [ (rangeFromDhall src, text) | (src, text) <- edits ]
+    let ranged = [ (exactRangeFromDhall document src, text) | (src, text) <- edits ]
 
     renamed <- reparse (applyEdits document ranged)
 
     let meaningKept
             | isVariable = canonical renamed == canonical original
             | otherwise =
-                    shape renamed == shape original
+                    shape (expandPuns renamed) == shape (expandPuns original)
                 &&  fieldCounts renamed == fieldCounts original
+                &&  not (unsafeFieldRename oldName newName original)
 
     if meaningKept
         then return ranged
@@ -218,6 +219,11 @@ variableEdits target newName = walk []
 --   the rename.
 fieldEdits :: NameDecl -> Text -> Expr Src Import -> Either Text [Edit]
 fieldEdits declaration@(NameDecl _ oldName _) newName expr
+    | unsafeFieldRename oldName newName expr =
+        Left
+            (   "Renaming " <> oldName <> " to " <> newName
+            <>  " would change what other names refer to."
+            )
     | any mightSelect (universeOf Core.subExpressions expr) =
         Left
             (   "The field " <> oldName
@@ -286,6 +292,25 @@ shape expr =
 
     isDeclaration (NameDeclaration _) = True
     isDeclaration _ = False
+
+-- | Record operations whose field identity is not a single declaration.
+unsafeFieldRename :: Text -> Text -> Expr Src Import -> Bool
+unsafeFieldRename oldName newName expr =
+    any unsafe (universeOf Core.subExpressions expr)
+  where
+    unsafe Prefer{} = True
+    unsafe Combine{} = True
+    unsafe (Record fields) =
+        Dhall.Map.member oldName fields || Dhall.Map.member newName fields
+    unsafe (RecordLit fields) =
+        Dhall.Map.member newName fields
+    unsafe _ =
+        False
+
+-- | Rewrite @{ x }@ as @{ x = x }@ so a field rename that expands a pun
+--   still compares equal to the original shape.
+expandPuns :: Expr Src Import -> Expr Src Import
+expandPuns = Core.shallowDenote
 
 fieldCounts :: Expr Src Import -> [Int]
 fieldCounts expr =

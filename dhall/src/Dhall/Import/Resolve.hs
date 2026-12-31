@@ -25,6 +25,7 @@ module Dhall.Import.Resolve
 import Control.Applicative        (Alternative (..))
 import Control.Exception
     ( Exception
+    , IOException
     , SomeException
     )
 import Control.Monad              (when)
@@ -32,26 +33,34 @@ import Control.Monad.Catch        (MonadCatch (catch), finally, handle, throwM)
 import Control.Monad.IO.Class     (MonadIO (..))
 import Control.Monad.Trans.State.Strict (StateT)
 import Data.IORef                 (modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List.NonEmpty         (NonEmpty (..), nonEmpty)
+import Data.List.NonEmpty         (NonEmpty (..), nonEmpty, toList)
 import Data.Maybe                 (fromMaybe)
 import Data.Text                  (Text)
+import Data.Text.Encoding.Error   (UnicodeException)
 import Data.Void                  (Void, absurd)
+import Dhall.Binary               (DecodingFailure)
 import Dhall.Import.Cache
     ( encodeExpression
     , writeToSemanticCache
     )
 import Dhall.Import.Chain
     ( chainImport
+    , chainImportQuietly
     , localToPathWith
     )
 import Dhall.Import.Check         (exprHasImportAlt, recordResolvedAlt)
 import Dhall.Import.Errors
-    ( Cycle (..)
+    ( CannotImportHTTPURL (..)
+    , Cycle (..)
     , EnclosingImportFailed (..)
     , HashMismatch (..)
+    , ImportResolutionDisabled (..)
     , Imported (..)
+    , MissingEnvironmentVariable (..)
+    , MissingFile (..)
     , MissingImports (..)
     , ReferentiallyOpaque (..)
+    , RemoteImportsDisabled (..)
     , isInputError
     , throwMissingImport
     )
@@ -88,6 +97,7 @@ import Dhall.Import.Types
     , ImportSemantics (..)
     , KnownImportType (..)
     , OriginHeaders
+    , PrettyHttpException
     , ResolvedAltArm (..)
     , Status (..)
     , cacheWarning
@@ -144,6 +154,7 @@ substitutePlaceholder src inner es = do
             _                                     -> Nothing
     hole <- nextPlaceholder
     noteEmbeddedHole
+    Status { _rootImportSrc } <- State.get
     State.modify' $ \s ->
         s { _collectedImportErrors =
                 CollectedImportError
@@ -153,6 +164,7 @@ substitutePlaceholder src inner es = do
                     , collectedErrors = es
                     , collectedKnownType = known
                     , collectedHole = hole
+                    , collectedRootSrc = _rootImportSrc
                     }
                     : _collectedImportErrors s
           }
@@ -419,6 +431,86 @@ resolveChild index expression = do
             resolveImports expression
                 `finally` State.modify' (\s -> s { _altPath = saved })
 
+-- | Remember a local import that resolution tried.  'StateT' restores the
+--   previous state when an import throws, so a failed attempt has to be
+--   recorded again by the handler that catches it.
+rememberAttempted :: Chained -> StateT Status IO ()
+rememberAttempted child =
+    State.modify' $ \status@Status { _attemptedImports = tried } ->
+        status { _attemptedImports = child : tried }
+
+-- | Re-record every import named by a collected resolution failure.
+rememberMissingAttempts :: [SomeException] -> StateT Status IO ()
+rememberMissingAttempts =
+    mapM_ (mapM_ rememberAttempted . attemptedFromException)
+
+-- | Imports named by a resolution exception, including nested alternatives.
+attemptedFromException :: SomeException -> [Chained]
+attemptedFromException exception =
+    missing <> sourcedMissing <> imported
+  where
+    missing =
+        case Exception.fromException @MissingImports exception of
+            Just (MissingImports es) ->
+                concatMap attemptedFromException es
+            Nothing ->
+                []
+
+    sourcedMissing =
+        case Exception.fromException @(SourcedException MissingImports) exception of
+            Just (SourcedException _ (MissingImports es)) ->
+                concatMap attemptedFromException es
+            Nothing ->
+                []
+
+    imported =
+        concat
+            [ stackOf @MissingFile exception
+            , stackOf @MissingEnvironmentVariable exception
+            , stackOf @Cycle exception
+            , stackOf @ReferentiallyOpaque exception
+            , stackOf @HashMismatch exception
+            , stackOf @ParseError exception
+            , stackOf @(TypeError Src Void) exception
+            , stackOf @CannotImportHTTPURL exception
+            , stackOf @RemoteImportsDisabled exception
+            , stackOf @ImportResolutionDisabled exception
+            , stackOf @PrettyHttpException exception
+            , stackOf @UnicodeException exception
+            , stackOf @IOException exception
+            , stackOf @DecodingFailure exception
+            , stackOf @EnclosingImportFailed exception
+            , stackOf @SomeException exception
+            ]
+
+    stackOf
+        :: forall e. Exception e
+        => SomeException
+        -> [Chained]
+    stackOf failure =
+        case Exception.fromException @(Imported e) failure of
+            Just (Imported importStack _) ->
+                toList importStack
+            Nothing ->
+                case Exception.fromException @(SourcedException (Imported e)) failure of
+                    Just (SourcedException _ (Imported importStack _)) ->
+                        toList importStack
+                    Nothing ->
+                        []
+
+rememberNotedImport :: Expr Src Import -> StateT Status IO ()
+rememberNotedImport expr =
+    case Core.shallowDenote expr of
+        Embed imp -> do
+            Status { _stack } <- State.get
+            child <- chainImportQuietly (NonEmpty.head _stack) imp
+            rememberAttempted child
+        ImportAlt left right -> do
+            rememberNotedImport left
+            rememberNotedImport right
+        _ ->
+            return ()
+
 -- | Record whether this tree needs @?@ path tracking, then resolve it.
 resolveTracked
     :: Expr Src Import
@@ -464,6 +556,8 @@ resolveImports expr₀ = case expr₀ of
     zoom graph . State.modify' $
         -- Add the edge `parent -> child` to the import graph (strict to prevent space leaks)
         \edges -> Depends parent child : edges
+
+    rememberAttempted child
 
     let stackWithChild = NonEmpty.cons child _stack
 
@@ -557,6 +651,11 @@ In any expression `p ? q` the opportunistic caching rule says:
           | any isNotResolutionError es₀ =
               throwM exception₀
           | otherwise = do
+              -- 'catch' on 'StateT' restores the state from before the left
+              -- arm, so a missing preferred file would otherwise leave no
+              -- record that creating it can change the result.
+              rememberMissingAttempts es₀
+              rememberNotedImport a
               Status { _embeddedHoleCount = holesBefore } <- State.get
               (inlined, shared, copied) <- resolveChild 1 b `catch` handler₁
               recordResolvedAlt KeptRightArm
@@ -628,7 +727,12 @@ In any expression `p ? q` the opportunistic caching rule says:
           handler₁ exception₁@(SourcedException (Src _ end text₁) (MissingImports es₁))
               | any isNotResolutionError es₁ =
                   throwM exception₁
-              | otherwise =
+              | otherwise = do
+                  -- 'catch' restored the state from before the right arm, so
+                  -- record that arm's attempts before the combined failure
+                  -- leaves this alternative.
+                  rememberMissingAttempts es₁
+                  rememberNotedImport b
                   -- Fix the source span for the error message to encompass both
                   -- alternatives, since both are equally to blame for the
                   -- failure if neither succeeds.
@@ -641,7 +745,10 @@ In any expression `p ? q` the opportunistic caching rule says:
       let finish (MissingImports es) = do
               Status { _importErrorMode, _insideImportAlt } <- State.get
               if _importErrorMode == CollectErrors && not _insideImportAlt
-                  then substitutePlaceholder a b es >>= both
+                  then do
+                      rememberMissingAttempts es
+                      rememberNotedImport b
+                      substitutePlaceholder a b es >>= both
                   else throwM (SourcedException a (MissingImports es))
       -- Reading, fetching and decoding failures are not 'MissingImports',
       -- so outside 'CollectErrors' they propagate unchanged.
@@ -649,21 +756,35 @@ In any expression `p ? q` the opportunistic caching rule says:
               Status { _importErrorMode, _insideImportAlt } <- State.get
               if _importErrorMode == CollectErrors && not _insideImportAlt
                       && isInputError failure
-                  then substitutePlaceholder a b [failure] >>= both
+                  then do
+                      rememberMissingAttempts [failure]
+                      rememberNotedImport b
+                      substitutePlaceholder a b [failure] >>= both
                   else throwM failure
 
       -- A handler written after a lambda becomes part of the lambda's body,
       -- so this one is applied from the outside to cover the whole resolution.
       handle collectInputError $ (do
-          Status { _resolvingAltSrc = savedAltSrc } <- State.get
+          Status { _resolvingAltSrc = savedAltSrc, _stack, _rootImportSrc = savedRoot } <- State.get
           case Core.shallowDenote b of
               ImportAlt _ _ ->
                   State.modify' (\s -> s { _resolvingAltSrc = Just a })
               _ ->
                   return ()
+          case (NonEmpty.tail _stack, Core.shallowDenote b) of
+              ([], Embed _) ->
+                  State.modify' (\s -> s { _rootImportSrc = Just a })
+              _ ->
+                  return ()
           resolved <-
               resolveImports b
-                  `finally` State.modify' (\s -> s { _resolvingAltSrc = savedAltSrc })
+                  `finally` State.modify'
+                      ( \s ->
+                          s
+                            { _resolvingAltSrc = savedAltSrc
+                            , _rootImportSrc = savedRoot
+                            }
+                      )
           let (inlined, shared, copied) = resolved
           let noted = Note a inlined
           return $
@@ -675,7 +796,9 @@ In any expression `p ? q` the opportunistic caching rule says:
               Status { _importErrorMode, _insideImportAlt } <- State.get
               if _importErrorMode == CollectErrors && not _insideImportAlt
                   then case sourced of
-                      SourcedException _ (MissingImports es) ->
+                      SourcedException _ (MissingImports es) -> do
+                          rememberMissingAttempts es
+                          rememberNotedImport b
                           substitutePlaceholder a b es >>= both
                   else throwM sourced
           `catch` \EnclosingImportFailed -> do

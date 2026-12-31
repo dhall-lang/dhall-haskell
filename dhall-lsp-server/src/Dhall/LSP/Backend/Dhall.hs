@@ -14,9 +14,13 @@ module Dhall.LSP.Backend.Dhall (
   Cache,
   cachedImportTypes,
   cachedSemantics,
+  cacheAttempted,
   sharedStatus,
   emptyCache,
   invalidate,
+  invalidatePath,
+  mergeCache,
+  canonicalLocalPath,
   childImport,
   importDigest,
   localDependencies,
@@ -42,7 +46,6 @@ import Control.Exception
     , catch
     , fromException
     , throwIO
-    , toException
     , tryJust
     )
 import Control.Lens                     (Lens', set, view)
@@ -58,11 +61,17 @@ import Data.Time.Clock                  (UTCTime, diffUTCTime, getCurrentTime)
 import Data.Void                        (Void)
 import Dhall                            (EvaluateSettings)
 import Network.URI                      (URI)
-import System.Directory                 (canonicalizePath)
+import System.Directory
+    ( canonicalizePath
+    , doesDirectoryExist
+    , doesFileExist
+    , makeAbsolute
+    )
 import System.FilePath
     ( splitDirectories
     , takeDirectory
     , takeFileName
+    , (</>)
     )
 
 import qualified Data.Graph                  as Graph
@@ -170,6 +179,10 @@ data Cache =
         -- ^ Shared twin from the last load that did not use a custom
         --   normalizer.  'normalize' evaluates this instead of the inlined
         --   tree.  Invalidated imports clear it.
+        , cacheAttempted :: [Import.Chained]
+        -- ^ Local imports a load tried, including a failed preferred arm of
+        --   @?@.  A later create or save of one of these files can change
+        --   the result even when the graph has no edge for it.
         }
 
 cachedSemantics :: Cache -> Dhall.Map.Map Import.Chained Import.ImportSemantics
@@ -201,6 +214,7 @@ emptyCache =
         Import.AllowRemoteImports
         Import.UseSemanticCache
         Nothing
+        []
 
 -- | Invalidate imports of the given file.
 --
@@ -227,6 +241,7 @@ invalidate (FileIdentifier chained) Cache
     , cacheVerifySemanticHash = verifySemanticHash
     , cacheRemoteImportMode = remoteImportMode
     , cacheSemanticCacheMode = semanticCacheMode
+    , cacheAttempted = attempted
     } =
   Cache
       { cacheGraph = dependencies'
@@ -260,6 +275,11 @@ invalidate (FileIdentifier chained) Cache
       , cacheRemoteImportMode = remoteImportMode
       , cacheSemanticCacheMode = semanticCacheMode
       , cacheEval = Nothing
+      , cacheAttempted =
+            [ child
+            | child <- attempted
+            , Set.notMember child invalidImports
+            ]
       }
   where
     imports =
@@ -310,6 +330,55 @@ invalidate (FileIdentifier chained) Cache
     refs' = Dhall.Map.withoutKeys refs invalidImports
 
     keptRefs = Set.fromList (Dhall.Map.elems refs')
+
+-- | Drop imports of @path@, matching local files by canonical path so a
+--   @~/@ import and a save of the same file are the same dependency.
+invalidatePath :: FilePath -> Cache -> IO Cache
+invalidatePath path cache = do
+    canonical <- canonicalLocalPath path
+    ids <- fmap concat $ mapM canonicalIds (cacheImports cache)
+    let matched =
+            [ fileIdentifierFromChained chained
+            | (chained, resolved) <- ids
+            , resolved == canonical
+            ]
+    return (foldr invalidate cache (fileIdentifierFromFilePath path : matched))
+  where
+
+    cacheImports Cache { cacheGraph = dependencies, cacheSemantics = sem, cacheAttempted = attempted } =
+        Set.toList
+            ( Set.fromList
+                ( map Import.parent dependencies
+                    ++ map Import.child dependencies
+                    ++ Dhall.Map.keys sem
+                    ++ attempted
+                )
+            )
+
+    canonicalIds chained =
+        case localImportPath chained of
+            Nothing ->
+                return []
+            Just getPath -> do
+                resolved <- getPath >>= canonicalLocalPath
+                return [(chained, resolved)]
+
+-- | Combine the cache an analysis built with entries another analysis stored
+--   after this one checked the cache out.  Keys already in @newer@ win.
+mergeCache :: Cache -> Cache -> Cache
+mergeCache newer older =
+    newer
+        { cacheGraph = cacheGraph newer ++ cacheGraph older
+        , cacheSemantics = Dhall.Map.union (cacheSemantics newer) (cacheSemantics older)
+        , cacheImportTypes = Dhall.Map.union (cacheImportTypes newer) (cacheImportTypes older)
+        , cacheImportRefs = Dhall.Map.union (cacheImportRefs newer) (cacheImportRefs older)
+        , cacheImportBodies = Dhall.Map.union (cacheImportBodies newer) (cacheImportBodies older)
+        , cacheImportRefCount = max (cacheImportRefCount newer) (cacheImportRefCount older)
+        , cacheMerkleHashCache = Dhall.Map.union (cacheMerkleHashCache newer) (cacheMerkleHashCache older)
+        , cacheResolvedAlts = Dhall.Map.union (cacheResolvedAlts newer) (cacheResolvedAlts older)
+        , cacheImportChainAliases = Dhall.Map.union (cacheImportChainAliases newer) (cacheImportChainAliases older)
+        , cacheAttempted = cacheAttempted newer ++ cacheAttempted older
+        }
 
 -- | A Dhall error. Covers parsing, resolving of imports, typechecking and
 --   normalisation.
@@ -456,6 +525,21 @@ importDigest
 importDigest file cache imp =
     Dhall.Map.lookup (childImport file cache imp) (cacheMerkleHashCache cache)
 
+-- | Canonical path of a local file.  A missing file still has an identity:
+--   the canonical parent directory plus the file name, so creating the file
+--   later matches the same dependency.
+canonicalLocalPath :: FilePath -> IO FilePath
+canonicalLocalPath path = do
+    exists <- doesFileExist path
+    if exists
+        then canonicalizePath path
+        else do
+            let parent = takeDirectory path
+            parentExists <- doesDirectoryExist parent
+            if parentExists
+                then (</> takeFileName path) <$> canonicalizePath parent
+                else makeAbsolute path
+
 -- | The file a local import names.
 localImportPath :: Import.Chained -> Maybe (IO FilePath)
 localImportPath chained =
@@ -471,10 +555,17 @@ localDependencies
     -> [Import.CollectedImportError]
     -> IO (Set FilePath)
 localDependencies (FileIdentifier root) cache failures = do
-    paths <- mapM (>>= canonicalizePath) (mapMaybe localImportPath (Set.toList imports))
+    paths <- mapM (>>= canonicalLocalPath) (mapMaybe localImportPath (Set.toList imports))
     return (Set.fromList paths)
   where
-    imports = Set.delete root (Set.union (reach Set.empty [root]) failed)
+    imports =
+        Set.delete root
+            ( Set.unions
+                [ reach Set.empty [root]
+                , failed
+                , Set.fromList (cacheAttempted cache)
+                ]
+            )
 
     children =
         Map.fromListWith (++)
@@ -503,10 +594,9 @@ localDependencies (FileIdentifier root) cache failures = do
 
 -- | Skip a remote that failed in the last 30 seconds.
 --
---   Failures are re-thrown as 'Import.MissingImports' so that
---   'Import.CollectErrors' mode records them at the import site.  A raw
---   exception (such as a HTTP 404) would otherwise escape import resolution
---   entirely and could kill the server.
+--   The original exception is rethrown so @?@ recovers only from the
+--   failures the library treats as missing imports.  Collection still
+--   records an input error at the import site.
 rememberFailure
     :: IORef (Map Text (UTCTime, SomeException))
     -> Text
@@ -521,8 +611,10 @@ rememberFailure ref kind fetcher remote url = do
     now <- liftIO getCurrentTime
     table <- liftIO (readIORef ref)
     st <- get
-    let rethrow ex =
-            liftIO (throwIO (Import.MissingImports [toException (Import.Imported (view Import.stack st) ex)]))
+    -- Keep the original exception.  Wrapping a decoding failure as
+    -- 'MissingImports' would let @?@ recover from it, which the library
+    -- does not do.  Collection still records an input error at the import.
+    let rethrow = liftIO . throwIO
     case Map.lookup key table of
         Just (failedAt, ex)
             | diffUTCTime now failedAt < 30 ->
@@ -556,6 +648,7 @@ restoreSharedCache Cache
     , cacheMerkleHashCache = merkle
     , cacheResolvedAlts = alts
     , cacheImportChainAliases = aliases
+    , cacheAttempted = attempted
     , cacheStartingContext = startingContext
     , cacheSubstitutions = substitutions
     , cacheVerifySemanticHash = verifySemanticHash
@@ -595,6 +688,7 @@ restoreSharedCache Cache
                         else Dhall.Map.empty
                 , Import._resolvedAlts = alts
                 , Import._importChainAliases = aliases
+                , Import._attemptedImports = attempted
                 }
 
 -- | Record the import maps and shared twin produced by a load.
@@ -619,6 +713,7 @@ cacheFromStatus status twin =
         , cacheRemoteImportMode = Import._remoteImportMode status
         , cacheSemanticCacheMode = Import._semanticCacheMode status
         , cacheEval = fmap (\shared -> (status, shared)) twin
+        , cacheAttempted = Import._attemptedImports status
         }
 
 -- | Typecheck a parsed expression, using the types stored while it was loaded.

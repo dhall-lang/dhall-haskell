@@ -524,7 +524,11 @@ lookupResolvedAlt parent path src alt = do
         byExpr =
             alt >>= \expr ->
                 Dhall.Map.lookup (parent, ResolvedAltExpr expr) _resolvedAlts
-    return (byPath <|> bySrc <|> byExpr)
+    -- Prefer the source span when the alternative has one.  A detached
+    -- fragment, such as one @let@ right-hand side, restarts path numbering
+    -- at @[]@, so a path recorded for a different @?@ in the same file
+    -- would otherwise win.
+    return (bySrc <|> byPath <|> byExpr)
 
 -- | Cache membership after resolution, without chaining again.
 --

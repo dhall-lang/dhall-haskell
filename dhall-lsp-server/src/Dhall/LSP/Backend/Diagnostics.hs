@@ -12,6 +12,9 @@ module Dhall.LSP.Backend.Diagnostics
   , positionToOffset
   , Range(..)
   , rangeFromDhall
+  , exactRangeFromDhall
+  , characterRangeToUtf16
+  , utf16PositionToCharacter
   , stripTrailingComments
   , subtractPosition
   , clipUserText
@@ -25,6 +28,7 @@ import Dhall.Core
     , subExpressions
     )
 import Dhall.Parser    (SourcedException (..), Src (..), unwrap)
+import Text.Megaparsec.Pos (SourcePos (..), unPos)
 import Dhall.TypeCheck
     ( DetailedTypeError (..)
     , ErrorMessages (..)
@@ -311,6 +315,85 @@ positionToOffset txt (line, col) = if line < length ls
 offsetToPosition :: Text -> Int -> Position
 offsetToPosition txt off = (length ls - 1, Text.length (NonEmpty.last ls))
   where ls = lines' (Text.take off txt)
+
+-- | Range of @src@ using the token text as written, including @--@ inside a
+--   dashed name.  Columns are character offsets, not tab-expanded parser
+--   columns.
+exactRangeFromDhall :: Text -> Src -> Range
+exactRangeFromDhall text Src{..} =
+    Range (offsetToPosition text start) (offsetToPosition text end)
+  where
+    start = sourcePosToOffset text srcStart
+    end = start + Text.length srcText
+
+-- | Offset of a Megaparsec position, counting a tab as one character.
+sourcePosToOffset :: Text -> SourcePos -> Int
+sourcePosToOffset text pos =
+    positionToOffset text (line, charCol)
+  where
+    line = unPos (sourceLine pos) - 1
+    parserCol = unPos (sourceColumn pos)
+    row = case drop line (Text.splitOn "\n" text) of
+        current : _ -> current
+        [] -> ""
+    charCol = parserColumnToChar row parserCol
+
+parserColumnToChar :: Text -> Int -> Int
+parserColumnToChar row parserCol = go 0 1 (Text.unpack row)
+  where
+    go chars expanded remaining
+        | expanded >= parserCol = chars
+        | otherwise =
+            case remaining of
+                [] ->
+                    chars
+                '\t' : rest ->
+                    let next = ((expanded - 1) `div` 8 + 1) * 8 + 1
+                    in go (chars + 1) next rest
+                _ : rest ->
+                    go (chars + 1) (expanded + 1) rest
+
+-- | Convert a character range to LSP UTF-16 positions.
+characterRangeToUtf16 :: Text -> Range -> Range
+characterRangeToUtf16 text (Range start end) =
+    Range (characterToUtf16 text start) (characterToUtf16 text end)
+
+characterToUtf16 :: Text -> Position -> Position
+characterToUtf16 text (line, col) =
+    (line, utf16Length (Text.take col row))
+  where
+    row = case drop line (Text.splitOn "\n" text) of
+        current : _ -> current
+        [] -> ""
+
+-- | Convert an LSP UTF-16 position to a character position.
+utf16PositionToCharacter :: Text -> Position -> Position
+utf16PositionToCharacter text (line, utf16Col) =
+    (line, utf16ToChars row utf16Col)
+  where
+    row = case drop line (Text.splitOn "\n" text) of
+        current : _ -> current
+        [] -> ""
+
+utf16Length :: Text -> Int
+utf16Length = Text.foldl' (\n c -> n + charUtf16Width c) 0
+
+utf16ToChars :: Text -> Int -> Int
+utf16ToChars text target = go 0 0 (Text.unpack text)
+  where
+    go chars units remaining
+        | units >= target = chars
+        | otherwise =
+            case remaining of
+                [] ->
+                    chars
+                c : rest ->
+                    go (chars + 1) (units + charUtf16Width c) rest
+
+charUtf16Width :: Char -> Int
+charUtf16Width c
+    | fromEnum c > 0xFFFF = 2
+    | otherwise = 1
 
 -- | Collect all `Embed` constructors (i.e. imports if the expression has type
 --   `Expr Src Import`) wrapped in a Note constructor and return them together
