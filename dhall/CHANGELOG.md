@@ -28,8 +28,10 @@
   still parse but capture a later name. Parentheses count against
   `maxOutputSize`. A variable such as `letter` is left unparenthesized.
   The edit is refused if the required parenthesized splice cannot parse.
-  The server is linked with the threaded runtime so the
-  selection timeout can interrupt pure work.
+  A buffer that already fails to parse still receives the parenthesized
+  replacement. Scoped normalization runs inside the selection timeout even
+  when CSE is disabled. The server is linked with the threaded runtime so
+  the selection timeout can interrupt pure work.
 * A quote-cutoff marker honors `--max-output-size`, including caps smaller
   than `…`. REPL `:save` forces serialization before replacing a file, and
   `:load` reports a work-limit failure without keeping a partial context.

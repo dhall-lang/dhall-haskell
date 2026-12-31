@@ -84,6 +84,7 @@ import qualified Data.Aeson         as Aeson
 import qualified Data.Map.Strict    as Map
 import Data.Default               (def)
 import Dhall.LSP.Backend.Diagnostics (clipUserText, stripTrailingComments)
+import Dhall.LSP.Backend.Typing (scopedNormalize)
 import Dhall.LSP.State
     ( ServerConfig (..)
     , parserImplementationFromConfig
@@ -91,6 +92,7 @@ import Dhall.LSP.State
 import Dhall.Parser
     ( ParserImplementation (HappyParser, MegaparsecParser)
     , Src
+    , exprFromText
     )
 import qualified Dhall
 import Dhall.Core (Expr)
@@ -1119,6 +1121,46 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
   it "keeps a variable beginning with let unparenthesized" $
     expectNormalize fixtureDir "LetPrefix.dhall" (Range (Position 0 22) (Position 0 32))
       "λ(letter : Natural) → letter\n"
+  it "leaves a scoped selection unevaluated until normalization" $ do
+    parsedImport <-
+      either (fail . show) return
+        (exprFromText "(test)" "let a = 2 in a + 1\n")
+    parsed <- Import.assertNoImports parsedImport
+    case scopedNormalize (0, 13) "a + 1" parsed of
+      Nothing ->
+        expectationFailure "scoped selection was not found"
+      Just (_, found) ->
+        T.unpack (Dhall.Core.pretty found) `shouldContain` "a + 1"
+  it "normalizes a scoped selection when CSE is disabled" $
+    let settingsVal = Aeson.object
+          [ "vscode-dhall-lsp-server" Aeson..= Aeson.object
+              [ "cseEnabled" Aeson..= False ]
+          ]
+        settingsObj = case settingsVal of
+          Aeson.Object obj -> obj
+          _ -> mempty
+        cfg = defaultConfig
+#if MIN_VERSION_lsp_test(0,17,0)
+          { lspConfig = settingsObj
+          }
+#else
+          { lspConfig = Just settingsVal
+          }
+#endif
+    in runSessionWithConfig cfg "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
+      docId <- openDoc "Scoped.dhall" "dhall"
+      let TextDocumentIdentifier uri_ = docId
+          normalize = Command
+            { _title = "Normalize selection"
+            , _command = "dhall.server.normalize"
+            , _arguments =
+                Just
+                    [ Aeson.toJSON uri_
+                    , Aeson.toJSON (Range (Position 0 13) (Position 0 18))
+                    ]
+            }
+      normalized <- applyCommand docId normalize
+      liftIO $ normalized `shouldBe` "let a = 2 in 3\n"
   it "normalizes a second file after reusing a cached child" $
     runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
       _ <- openDoc "FirstImport.dhall" "dhall"
@@ -1160,8 +1202,9 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
           Left err ->
             expectationFailure
               ("normalized argument did not parse:\n" <> T.unpack normalized <> "\n" <> show err)
-          Right _ ->
+          Right _ -> do
             T.isInfixOf "List/length Text" normalized `shouldBe` True
+            T.isInfixOf "(let " normalized `shouldBe` True
   it "does not let a CSE binding capture a name after the selection" $
     runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
       docId <- openDoc "Capture.dhall" "dhall"
@@ -1185,6 +1228,28 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
         after <- Dhall.inputExpr normalized
         after `shouldBe` before
         T.isInfixOf "(let " normalized `shouldBe` True
+  it "applies a parenthesized CSE let when the buffer already fails to parse" $
+    runSession "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do
+      docId <- openDoc "ParseError.dhall" "dhall"
+      original <- documentContents docId
+      let TextDocumentIdentifier uri_ = docId
+          selected = "[ \"abcdefghijklmnopqrstuvwxyz\", \"abcdefghijklmnopqrstuvwxyz\" ]"
+          start = 0 :: Int
+          end = T.length selected
+          normalize = Command
+            { _title = "Normalize selection"
+            , _command = "dhall.server.normalize"
+            , _arguments =
+                Just
+                    [ Aeson.toJSON uri_
+                    , Aeson.toJSON (Range (Position 0 (fromIntegral start)) (Position 0 (fromIntegral end)))
+                    ]
+            }
+      normalized <- applyCommand docId normalize
+      liftIO $ do
+        T.isInfixOf "(let " normalized `shouldBe` True
+        T.isInfixOf " +" normalized `shouldBe` True
+        original `shouldNotBe` normalized
   it "refuses a CSE let when the parenthesized splice cannot parse" $
     runSessionWithConfig (defaultConfig { ignoreLogNotifications = False, messageTimeout = 5 })
         "dhall-lsp-server" fullLatestClientCaps fixtureDir $ do

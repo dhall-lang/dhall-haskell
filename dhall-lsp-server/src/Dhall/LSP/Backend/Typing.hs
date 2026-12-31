@@ -3,6 +3,7 @@ module Dhall.LSP.Backend.Typing
     , annotateLetExpr
     , exprAt
     , normalizedAt
+    , normalizeScoped
     , scopedNormalize
     , splitMultiLetSrc
     , srcAt
@@ -276,20 +277,31 @@ normalizedAt' pos ctx expr = do
         ((src, e) : _) ->
             normalizedAt' pos ctx (Note src e)
 
--- | Normalize a selected expression with the values of the let bindings
---   that enclose it: selecting @a + 1@ in @let a = 2 in a + 1@ gives @3@.
+-- | Find a selected expression and the values of the let bindings that
+--   enclose it.  Selecting @a + 1@ in @let a = 2 in a + 1@ returns that
+--   selection unevaluated; 'normalizeScoped' produces the normal form.
 --
 --   The selection is identified by the smallest subexpression containing
 --   @pos@ whose source text equals @selected@ up to surrounding whitespace.
---   'Nothing' for the budget quotes the whole normal form. A cut quote is
---   returned as 'Just' 'QuotedCut'; 'Nothing' means the selection matches
---   no subexpression or an enclosing binding does not typecheck.
+--   'Nothing' means the selection matches no subexpression or an enclosing
+--   binding does not typecheck.
 scopedNormalize
-    :: Maybe Int -> Position -> Text -> Expr Src Void -> Maybe (Quoted (Expr Src Void))
-scopedNormalize budget pos selected expr = do
+    :: Position -> Text -> Expr Src Void -> Maybe (TypingContext Src, Expr Src Void)
+scopedNormalize pos selected expr = do
     expr' <- splitMultiLetSrc expr
-    (ctx, found) <- scopedAt pos selected emptyTypingContext expr'
-    return $ case budget of
+    scopedAt pos selected emptyTypingContext expr'
+
+-- | Normalize a selection found by 'scopedNormalize'.
+--
+--   'Nothing' for the budget quotes the whole normal form. A cut quote is
+--   returned as 'QuotedCut'.
+normalizeScoped
+    :: Maybe Int
+    -> TypingContext Src
+    -> Expr Src Void
+    -> Quoted (Expr Src Void)
+normalizeScoped budget ctx found =
+    case budget of
         Nothing ->
             QuotedComplete (normalizeWithContext ctx found)
         Just bytes ->

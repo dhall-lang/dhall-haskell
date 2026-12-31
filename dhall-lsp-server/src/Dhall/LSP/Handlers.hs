@@ -87,6 +87,7 @@ import Dhall.LSP.Backend.Prefix
 import Dhall.LSP.Backend.Typing
     ( annotateLetExpr
     , exprAt
+    , normalizeScoped
     , scopedNormalize
     , typeAtExpr
     , typeAtExprWithContextBounded
@@ -1903,7 +1904,6 @@ executeNormalize settings request respond = do
                      let LSP.Types.Range (Position line_ col) _ = range_
                      return
                          (scopedNormalize
-                             quoteBudget
                              (fromIntegral line_, fromIntegral col)
                              selected
                              typed))
@@ -1933,11 +1933,11 @@ executeNormalize settings request respond = do
                 (Just timeoutMicros)
                 (do quoted <- normalize
                     evaluate (force (rendered quoted)))
-    -- Decide whether the scoped path exists before starting the timer, but
-    -- force its quote only inside runLimited.
+    -- Finding the scoped selection happens first.  Normalization, CSE, and
+    -- rendering run inside the timer for both CSE-on and CSE-off.
     outcome <- liftIO $ case scoped of
-        Just quoted ->
-            runNormalize (return quoted)
+        Just (ctx, found) ->
+            runNormalize (return (normalizeScoped quoteBudget ctx found))
         Nothing ->
             runNormalize (Bounded.normalizeCapped quoteBudget expr)
     case outcome of
@@ -1991,8 +1991,12 @@ adaptNormalizedEdit original range_ maxBytes isLet renderedText = do
                 , "The normalized selection would not parse in context; the edit was refused."
                 )
     chosen <- case originalParsed of
-        Left _ | not isLet -> return preferred
-        _ -> do
+        -- A buffer that already fails to parse cannot be used to judge the
+        -- splice.  Parenthesize a @let@ anyway so the replacement stays
+        -- capture-safe if the surrounding text is repaired later.
+        Left _ ->
+            return preferred
+        Right _ -> do
             parsed <- tryCandidate preferred
             case parsed of
                 Right _ -> return preferred
