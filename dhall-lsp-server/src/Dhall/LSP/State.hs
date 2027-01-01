@@ -159,18 +159,25 @@ checkoutShared :: SharedCache -> CacheCheckout
 checkoutShared SharedCache{..} = CacheCheckout sharedRevision sharedContents
 
 -- | Store the cache an analysis built from @checkout@.  It is discarded if the
---   cache was reset since, and loses what was invalidated since.
+--   cache was reset since.  Identities invalidated since the checkout are
+--   stripped from the finishing cache before the merge, so a concurrent
+--   reload of those files stays in the shared cache.
 commitShared :: CacheCheckout -> Cache -> SharedCache -> SharedCache
 commitShared CacheCheckout{..} cache' shared
   | sharedResetAt shared > checkoutRevision = shared
   | otherwise =
       shared
         { sharedContents =
-            foldr invalidate (mergeCache cache' (sharedContents shared))
-              [ file
-              | (revision, file) <- Map.elems (sharedInvalidated shared)
-              , revision > checkoutRevision
-              ]
+            mergeCache
+              ( foldr
+                  invalidate
+                  cache'
+                  [ file
+                  | (revision, file) <- Map.elems (sharedInvalidated shared)
+                  , revision > checkoutRevision
+                  ]
+              )
+              (sharedContents shared)
         , sharedRevision = sharedRevision shared + 1
         }
 

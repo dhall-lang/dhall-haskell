@@ -13,10 +13,11 @@ module Dhall.LSP.Handlers where
 import Data.Void    (Void, absurd)
 import Dhall        (EvaluateSettings)
 import Dhall.Core
-    ( Expr (Embed, ImportAlt, Note)
+    ( Expr (Embed, ImportAlt, Note, Var)
     , Import (..)
     , ImportHashed (..)
     , ImportType (..)
+    , Var (..)
     , headers
     , pretty
     )
@@ -66,8 +67,11 @@ import Dhall.LSP.Backend.Diagnostics
     , explain
     , characterRangeToUtf16
     , exactRangeFromDhall
+    , parserPositionToCharacter
+    , parserRangeToCharacter
     , rangeFromDhall
     , utf16PositionToCharacter
+    , utf16RangeToCharacter
     )
 import Dhall.LSP.Backend.Formatting
     ( cseOptionsFromServerConfig
@@ -100,7 +104,6 @@ import Dhall.LSP.Backend.Typing
     , needsUnavailable
     , normalizeScoped
     , selectionScope
-    , typeAtExpr
     , typeAtExprWithContextBounded
     )
 import Dhall.LSP.State
@@ -118,7 +121,7 @@ import Control.Monad.Trans.State.Strict (get)
 import Data.IORef                    (IORef)
 import Data.Int                      (Int32, Int64)
 import Data.List.NonEmpty            (NonEmpty (..))
-import Data.Maybe                    (fromMaybe, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe                    (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Aeson                    (FromJSON (..), Value (..))
 import Data.Maybe                    (maybeToList)
 import Data.Text                     (Text, isPrefixOf)
@@ -418,9 +421,9 @@ typeToHover
     -> Maybe Src
     -> Quoted (Expr Src Void)
     -> Hover
-typeToHover maxOutputSize cseOpts mSrc quoted = Hover{ _contents, _range }
+typeToHover maxOutputSize cseOpts _mSrc quoted = Hover{ _contents, _range }
   where
-    _range = fmap (rangeToJSON . rangeFromDhall) mSrc
+    _range = Nothing
     rendered = case quoted of
         QuotedCut ->
             Bounded.cutoffDisplay (Just maxOutputSize)
@@ -473,12 +476,12 @@ hoverFromExpr
     -> Maybe Hover
 hoverFromExpr maxOutputSize cseOpts Remap{ toEarlier, toCurrent } pos fromText current ctx expr = do
     originPos <- toEarlier pos
-    case typeAtExprWithContextBounded quoteBudget ctx originPos expr of
+    case typeAtExprWithContextBounded fromText quoteBudget ctx originPos expr of
         Right (Just src, quoted)
-            | let range_ = rangeFromDhall src
+            | let range_ = exactRangeFromDhall fromText src
             , Just now <- toCurrent range_
             , sliceInRange fromText range_ == sliceInRange current now ->
-                Just (hoverOver now (typeToHover maxOutputSize cseOpts Nothing quoted))
+                Just (hoverOver (characterRangeToUtf16 current now) (typeToHover maxOutputSize cseOpts Nothing quoted))
         Right (Nothing, quoted) ->
             Just (typeToHover maxOutputSize cseOpts Nothing quoted)
         _ ->
@@ -543,7 +546,7 @@ typeHoverFrom settings uri_ pos fromText current parsed = do
     -- bindings again would make an out-of-scope @x\@1@ look bound.
     let context = TypeCheck.emptyTypingContext
     return
-        (   hoverCachedImport maxOutputSize cseOpts remap pos parsed fileId cache
+        (   hoverCachedImport maxOutputSize cseOpts remap pos fromText current parsed fileId cache
         <|> (   loaded
             >>= hoverFromExpr maxOutputSize cseOpts remap pos fromText current context
                     . partialView
@@ -556,16 +559,18 @@ hoverCachedImport
     -> Maybe Core.CSEOptions
     -> Remap
     -> (Int, Int)
+    -> Text
+    -> Text
     -> Expr Src Import
     -> FileIdentifier
     -> Cache
     -> Maybe Hover
-hoverCachedImport maxOutputSize cseOpts Remap{ toEarlier, toCurrent } pos parsed fileId cache =
+hoverCachedImport maxOutputSize cseOpts Remap{ toEarlier, toCurrent } pos fromText current parsed fileId cache =
     listToMaybe
-        [ hoverOver now
+        [ hoverOver (characterRangeToUtf16 current now)
             (typeToHover maxOutputSize cseOpts Nothing (QuotedComplete (Core.renote typ)))
         | originPos <- maybeToList (toEarlier pos)
-        , (range_, imp) <- embedsWithRanges parsed
+        , (range_, imp) <- embedsWithRanges fromText parsed
         , rangesOverlap range_ (Range originPos originPos)
         , Just now <- [toCurrent range_]
         , Just (typ, _) <- [lookupCachedImport fileId cache imp]
@@ -761,7 +766,9 @@ collectedDiagnostic docUri txt file cache parsed err =
   where
     stack = Import.collectedStack err
 
-    -- A span of the file that contains the failing import.
+    -- A span of the file that contains the failing import.  Nested source
+    -- text is not always available here, so parser columns are published
+    -- as-is for that related location.
     failedAt = rangeFromDhall (Import.collectedSrc err)
 
     diagnostic range_ _relatedInformation =
@@ -815,9 +822,9 @@ importUri chained =
 --
 --   A prefix of bindings whose names and denoted values match the previous
 --   analysis reuses that typing context.  Each binding that fails contributes
---   its own error.  Placeholders with a known type are bound first.  If any
---   failure has no known type, type-checking is skipped: those dependents are
---   not reported.
+--   its own error.  A failed import with a known type is bound as that type.
+--   A failed Code import becomes 'Sort', so bindings that do not use it can
+--   still be checked.
 typecheckCollected
     :: [Import.CollectedImportError]
     -> Expr Src Import.ImportHole
@@ -827,36 +834,23 @@ typecheckCollected
     -> FileIdentifier
     -> Cache
     -> IO ([DhallError], [(BindingKey, TypeCheck.TypingContext Src)])
-typecheckCollected collected expr parsed previous fileId cache
-    | any (\e -> isNothing (Import.collectedKnownType e)) collected =
-        pure ([], [])
-    | any (not . (`Map.member` knownTypes)) (holesIn expr) =
-        pure ([], [])
-    | otherwise = do
-        let erased = fillImportHoles collected expr
-            parsedBinds = alignParsedBinds parsed erased
-            (_, parsedRest) = topLets parsed
-            -- The resolved expression can have lets that this file does not,
-            -- and those have no key.
-            keys =
-                bindingKeys (importDigest fileId cache) parsed ++ repeat Nothing
-        (errs, prefix) <-
-            checkLets fileId cache parsedBinds parsedRest previous keys erased
-        pure (map ErrorTypecheck errs, prefix)
-  where
-    holesIn (Core.Embed hole) =
-        [hole]
-    holesIn (Core.Note _ child) =
-        holesIn child
-    holesIn other =
-        concatMap holesIn (toListOf Core.subExpressions other)
-
-    knownTypes =
-        Map.fromList
-            [ (Import.collectedHole err, known)
-            | err <- collected
-            , Just known <- [Import.collectedKnownType err]
-            ]
+typecheckCollected collected expr parsed previous fileId cache = do
+    let erased = fillImportHoles collected expr
+        parsedBinds = alignParsedBinds parsed erased
+        (_, parsedRest) = topLets parsed
+        -- The resolved expression can have lets that this file does not,
+        -- and those have no key.
+        keys =
+            bindingKeys (importDigest fileId cache) parsed ++ repeat Nothing
+        knownHoles =
+            Set.fromList
+                [ Import.collectedHole err
+                | err <- collected
+                , isJust (Import.collectedKnownType err)
+                ]
+    (errs, prefix) <-
+        checkLets fileId cache parsedBinds parsedRest previous keys erased expr knownHoles
+    pure (map ErrorTypecheck errs, prefix)
 
 -- | Replace each import hole with a typed placeholder.  A hole whose
 --   type is unknown becomes 'Sort', which cannot be used as a value, so
@@ -934,43 +928,87 @@ checkLets
     -> [(BindingKey, TypeCheck.TypingContext Src)]
     -> [Maybe BindingKey]
     -> Expr Src Void
+    -> Expr Src Import.ImportHole
+    -> Set.Set Import.ImportHole
+    -- ^ Holes whose type is known.  Any other hole is left unchecked.
     -> IO ( [TypeCheck.TypeError Src Void]
           , [(BindingKey, TypeCheck.TypingContext Src)]
           )
-checkLets fileId cache parsedBinds parsedRest previous keys expr = do
+checkLets fileId cache parsedBinds parsedRest previous keys expr holes knownHoles = do
     let (binds, rest) = topLets expr
+        (holeBinds, holeRest) = topLets holes
         reused = reusablePrefix previous (take (length binds) keys)
         skip = drop (length reused)
-    let step (accCtx, recording, accPrefix, accErrs) ((name, ann, value), key, (_, _, parsedValue)) = do
-            extended <- extendTopLevelLet fileId cache parsedValue name ann value accCtx
-            pure $
-                case extended of
-                    Right ctx'
-                        | recording, Just known <- key ->
-                            (ctx', True, (known, ctx') : accPrefix, accErrs)
-                        | otherwise ->
-                            (ctx', False, accPrefix, accErrs)
-                    Left err ->
-                        -- Keep the name in scope when its annotation is a
-                        -- type, so uses are not reported as unbound.
-                        let ctx' = case ann of
-                                Just (_, typ) ->
-                                    case TypeCheck.extendBinder name typ accCtx of
-                                        Right ctx'' -> ctx''
-                                        Left _ -> accCtx
-                                Nothing ->
-                                    accCtx
-                        in (ctx', False, accPrefix, err : accErrs)
-    (ctx, _, recorded, errs) <-
+        keepName name ann accCtx = case ann of
+            Just (_, typ) ->
+                case TypeCheck.extendBinder name typ accCtx of
+                    Right ctx'' -> ctx''
+                    Left _ -> TypeCheck.extendSlot name accCtx
+            Nothing ->
+                TypeCheck.extendSlot name accCtx
+    let step (accCtx, recording, accPrefix, accErrs, skipped) ((name, ann, value), key, (_, _, parsedValue), holeBind) = do
+            let unknownHere = case holeBind of
+                    Just (_, holeAnn, holeValue) ->
+                        containsUnknown knownHoles holeValue
+                            || maybe False (containsUnknown knownHoles . snd) holeAnn
+                    Nothing ->
+                        False
+            if unknownHere
+                then
+                    pure (keepName name ann accCtx, False, accPrefix, accErrs, Set.insert name skipped)
+                else do
+                    extended <- extendTopLevelLet fileId cache parsedValue name ann value accCtx
+                    pure $
+                        case extended of
+                            Right ctx'
+                                | recording, Just known <- key ->
+                                    (ctx', True, (known, ctx') : accPrefix, accErrs, Set.delete name skipped)
+                                | otherwise ->
+                                    (ctx', False, accPrefix, accErrs, Set.delete name skipped)
+                            Left err ->
+                                -- Keep the name in scope so later uses do not bind
+                                -- an outer shadow.  Prefer the annotation when it is
+                                -- a type; otherwise keep a slot.
+                                (keepName name ann accCtx, False, accPrefix, err : accErrs, Set.insert name skipped)
+    (ctx, _, recorded, errs, skipped) <-
         foldM
             step
-            (resumeTypingContext previous (take (length binds) keys), True, [], [])
-            (skip (zip3 binds keys parsedBinds))
+            (resumeTypingContext previous (take (length binds) keys), True, [], [], Set.empty)
+            (skip (zip4 binds keys parsedBinds (map Just holeBinds ++ repeat Nothing)))
     restErrs <-
-        if null errs
+        if null errs && not (containsUnknown knownHoles holeRest) && not (usesSkipped skipped rest)
             then checkRest cache ctx parsedRest rest
             else pure []
     pure (reverse (restErrs ++ errs), reused ++ reverse recorded)
+
+-- | A hole is unknown when its type was not recorded.  Nested failures can
+--   embed a hole that is absent from the collected error list.
+containsUnknown :: Set.Set Import.ImportHole -> Expr Src Import.ImportHole -> Bool
+containsUnknown knownHoles expr =
+    any (`Set.notMember` knownHoles) (holesIn expr)
+  where
+    holesIn (Core.Embed hole) =
+        [hole]
+    holesIn (Core.Note _ child) =
+        holesIn child
+    holesIn other =
+        concatMap holesIn (toListOf Core.subExpressions other)
+
+usesSkipped :: Set.Set Text -> Expr Src Void -> Bool
+usesSkipped skipped expr =
+    case expr of
+        Core.Note _ child ->
+            usesSkipped skipped child
+        Var (V name _) ->
+            Set.member name skipped
+        other ->
+            any (usesSkipped skipped) (toListOf Core.subExpressions other)
+
+zip4 :: [a] -> [b] -> [c] -> [d] -> [(a, b, c, d)]
+zip4 (a : as) (b : bs) (c : cs) (d : ds) =
+    (a, b, c, d) : zip4 as bs cs ds
+zip4 _ _ _ _ =
+    []
 
 checkRest
     :: Cache
@@ -1033,9 +1071,13 @@ survivingErrors
 survivingErrors txt previous parseStart =
     ( [ kept
       | kept@Diagnostic{ _range = range_ } <- errImports previous
-      , keeps (rangeFromJSON range_)
+      , keeps (utf16RangeToCharacter txt (rangeFromJSON range_))
       ]
-    , [ err | err <- errTypes previous, Just range_ <- [errorRange err], keeps range_ ]
+    , [ err
+      | err <- errTypes previous
+      , Just range_ <- [errorRange err]
+      , keeps (parserRangeToCharacter txt range_)
+      ]
     )
   where
     keeps range_@(Range _ right) =
@@ -1081,7 +1123,8 @@ diagnoseDocument settings _uri started = do
   Analysis{..} <- case parsedDocument of
       Left err -> do
           let parseStart =
-                  case [ left | Diagnosis _ (Just (Range left _)) _ <- diagnose Nothing err ] of
+                  parserPositionToCharacter txt $
+                    case [ left | Diagnosis _ (Just (Range left _)) _ <- diagnose Nothing err ] of
                       [] -> (0, 0)
                       starts -> minimum starts
               (keptImports, keptTypes) =
@@ -1144,11 +1187,11 @@ diagnoseDocument settings _uri started = do
   let DocErrors{..} = analysisErrors
       suggestions =
         case parsedDocument of
-          Right expr -> suggest expr
+          Right expr -> suggest txt expr
           _ -> []
 
       suggestionToDiagnostic Suggestion { range = range_, .. } =
-        let _range = rangeToJSON range_
+        let _range = rangeToJSON (characterRangeToUtf16 txt range_)
             _severity = Just DiagnosticSeverity_Hint
             _source = Just "Dhall.Lint"
             _code = Nothing
@@ -1164,7 +1207,9 @@ diagnoseDocument settings _uri started = do
 
       diagnosisToDiagnostic Diagnosis { range = range_, .. } =
         let _range = case range_ of
-              Just range' -> rangeToJSON range'
+              Just range' ->
+                rangeToJSON
+                  (characterRangeToUtf16 txt (parserRangeToCharacter txt range'))
               Nothing     -> LSP.Types.Range (Position 0 0) (Position 0 0)
             _severity = Just DiagnosticSeverity_Error
             _source = Just doctor
@@ -1331,7 +1376,7 @@ executeAnnotateLet settings request = do
           >>= maybe (throwE (Warning, "Failed to annotate let binding; not well-typed.")) return
 
   -- The type of a failed import's stand-in must not be written into the file.
-  case bindingScope (line_, col_) (partialTree document) of
+  case bindingScope txt (line_, col_) (partialTree document) of
     Just (binders, Note _ (Core.Let Core.Binding{ Core.annotation = annotation, Core.value = value } _))
       | needsImport binders value || any (needsImport binders . snd) annotation ->
           throwE
@@ -1343,7 +1388,7 @@ executeAnnotateLet settings request = do
   ServerConfig { chosenCharacterSet } <- liftLSP LSP.getConfig
 
   (annotSrc, annotExpr)
-    <- case annotateLetExpr (line_, col_) TypeCheck.emptyTypingContext (partialView document) of
+    <- case annotateLetExpr txt (line_, col_) TypeCheck.emptyTypingContext (partialView document) of
       Right x -> return x
       Left msg -> throwE (Warning, Text.pack msg)
 
@@ -1385,10 +1430,10 @@ executeFreezeAllImports settings request = do
     Right e -> return e
     Left _ -> throwE (Warning, "Could not freeze imports; did not parse.")
 
-  let importRanges = getAllImportsWithHashPositions expr
+  let importRanges = getAllImportsWithHashPositions txt expr
   remoteImportMode <- remoteImportModeFromConfig
   settings' <- settingsWithLogging settings
-  edits_ <- forM importRanges $ \(import_, Range (x1, y1) (x2, y2)) -> do
+  edits_ <- forM importRanges $ \(import_, hashRange) -> do
     checkout <- checkoutImportCache
     let importExpr = Embed (stripHash import_)
 
@@ -1398,6 +1443,7 @@ executeFreezeAllImports settings request = do
       Left _ -> throwE (Error, "Could not freeze import; failed to evaluate import.")
     commitImportCache checkout cache'
 
+    let Range (x1, y1) (x2, y2) = characterRangeToUtf16 txt hashRange
     let _range = LSP.Types.Range (Position (fromIntegral x1) (fromIntegral y1)) (Position (fromIntegral x2) (fromIntegral y2))
     let _newText = " " <> hash
     return TextEdit{..}
@@ -1416,9 +1462,9 @@ executeFreezeAllImports settings request = do
 
 -- | The import whose span contains the cursor, or a warning for the user.
 --   Shared by the freeze, unfreeze, and check-hash commands.
-importAtCursor :: Expr Src Import -> (Int, Int) -> HandlerM (Src, Import)
-importAtCursor expr pos =
-    case exprAt pos expr of
+importAtCursor :: Text -> Expr Src Import -> (Int, Int) -> HandlerM (Src, Import)
+importAtCursor txt expr pos =
+    case exprAt txt pos expr of
         Just (Note src (Embed i)) -> return (src, i)
         _ -> throwE (Warning, "You weren't pointing at an import!")
 
@@ -1429,18 +1475,22 @@ executeFreezeImport
 executeFreezeImport settings request = do
   args <- getCommandArguments request :: HandlerM TextDocumentPositionParams
   let uri_  = args ^. textDocument . uri
-  let line_ = fromIntegral (args ^. position . line)
-  let col_  = fromIntegral (args ^. position . character)
 
   txt <- readUri uri_
+  let (line_, col_) =
+        utf16PositionToCharacter
+          txt
+          ( fromIntegral (args ^. position . line)
+          , fromIntegral (args ^. position . character)
+          )
   parsed <- parseDoc txt
   expr <- case parsed of
     Right e -> return e
     Left _ -> throwE (Warning, "Could not freeze import; did not parse.")
 
-  (src, import_) <- importAtCursor expr (line_, col_)
+  (src, import_) <- importAtCursor txt expr (line_, col_)
 
-  Range (x1, y1) (x2, y2) <- case getImportHashPosition src of
+  hashRange <- case getImportHashPosition txt src of
       Just range_ -> return range_
       Nothing -> throwE (Error, "Failed to re-parse import!")
 
@@ -1456,6 +1506,7 @@ executeFreezeImport settings request = do
     Left _ -> throwE (Error, "Could not freeze import; failed to evaluate import.")
   commitImportCache checkout cache'
 
+  let Range (x1, y1) (x2, y2) = characterRangeToUtf16 txt hashRange
   let _range = LSP.Types.Range (Position (fromIntegral x1) (fromIntegral y1)) (Position (fromIntegral x2) (fromIntegral y2))
   let _newText = " " <> hash
 
@@ -1479,16 +1530,20 @@ executeCheckImportHash
 executeCheckImportHash settings request = do
   args <- getCommandArguments request :: HandlerM TextDocumentPositionParams
   let uri_  = args ^. textDocument . uri
-  let line_ = fromIntegral (args ^. position . line)
-  let col_  = fromIntegral (args ^. position . character)
 
   txt <- readUri uri_
+  let (line_, col_) =
+        utf16PositionToCharacter
+          txt
+          ( fromIntegral (args ^. position . line)
+          , fromIntegral (args ^. position . character)
+          )
   parsed <- parseDoc txt
   expr <- case parsed of
     Right e -> return e
     Left _ -> throwE (Warning, "Could not check import hash; did not parse.")
 
-  (_, import_) <- importAtCursor expr (line_, col_)
+  (_, import_) <- importAtCursor txt expr (line_, col_)
 
   digest <- case import_ of
     Import (ImportHashed (Just digest) _) _ ->
@@ -1526,26 +1581,31 @@ executeUnfreezeImport
 executeUnfreezeImport request = do
   args <- getCommandArguments request :: HandlerM TextDocumentPositionParams
   let uri_  = args ^. textDocument . uri
-  let line_ = fromIntegral (args ^. position . line)
-  let col_  = fromIntegral (args ^. position . character)
 
   txt <- readUri uri_
+  let (line_, col_) =
+        utf16PositionToCharacter
+          txt
+          ( fromIntegral (args ^. position . line)
+          , fromIntegral (args ^. position . character)
+          )
   parsed <- parseDoc txt
   expr <- case parsed of
     Right e -> return e
     Left _ -> throwE (Warning, "Could not unfreeze import; did not parse.")
 
-  (src, import_) <- importAtCursor expr (line_, col_)
+  (src, import_) <- importAtCursor txt expr (line_, col_)
 
   case import_ of
     Import (ImportHashed _ Missing) _ ->
       throwE (Warning, "A missing import is left unchanged, because without its hash it always fails.")
     _ -> return ()
 
-  Range (x1, y1) (x2, y2) <- case getImportHashPosition src of
+  hashRange <- case getImportHashPosition txt src of
       Just range_ -> return range_
       Nothing -> throwE (Error, "Failed to re-parse import!")
 
+  let Range (x1, y1) (x2, y2) = characterRangeToUtf16 txt hashRange
   let _range = LSP.Types.Range (Position (fromIntegral x1) (fromIntegral y1)) (Position (fromIntegral x2) (fromIntegral y2))
       _newText = ""
       _edit = WorkspaceEdit
@@ -1576,10 +1636,11 @@ executeUnfreezeAllImports request = do
                 (Position (fromIntegral x2) (fromIntegral y2))
             , _newText = ""
             }
-        | (import_, Range (x1, y1) (x2, y2)) <- getAllImportsWithHashPositions expr
+        | (import_, hashRange) <- getAllImportsWithHashPositions txt expr
         , case import_ of
             Import (ImportHashed _ Missing) _ -> False
             _ -> True
+        , let Range (x1, y1) (x2, y2) = characterRangeToUtf16 txt hashRange
         ]
       _edit = WorkspaceEdit
           { _changes = Just (Map.singleton uri_ edits_)
@@ -1644,10 +1705,14 @@ completionHandler :: EvaluateSettings -> Handlers HandlerM
 completionHandler settings =
   LSP.requestHandler SMethod_TextDocumentCompletion \request respond -> handleErrorWithDefault respond (InR (InL (CompletionList False Nothing []))) do
     let uri_  = request ^. params . textDocument . uri
-        line_ = fromIntegral (request ^. params . position . line)
-        col_  = fromIntegral (request ^. params . position . character)
 
     txt <- readUri uri_
+    let (line_, col_) =
+            utf16PositionToCharacter
+                txt
+                ( fromIntegral (request ^. params . position . line)
+                , fromIntegral (request ^. params . position . character)
+                )
     remoteImportMode <- remoteImportModeFromConfig
     settings' <- settingsWithLogging settings
     let (completionLeadup, completionPrefix) = completionQueryAt txt (line_, col_)
@@ -1795,8 +1860,11 @@ executeExplain request respond = do
                 | err <- errParse docErrors ++ errTypes docErrors
                 , Just diagnosis_ <- [explain cseOpts maxOutputSize err]
                 ]
+    txt <- readUri uri_
     let overlaps wanted (Diagnosis _ (Just range_) _) =
-            rangesOverlap (rangeFromJSON wanted) range_
+            rangesOverlap
+                (utf16RangeToCharacter txt (rangeFromJSON wanted))
+                (parserRangeToCharacter txt range_)
         overlaps _ _ =
             False
         chosen = case wantedRange of
@@ -1876,9 +1944,10 @@ executeNormalize settings request respond = do
     -- With a syntax error the bindings come from the last text that parsed,
     -- which is only safe when nothing up to the selection has changed since.
     let LSP.Types.Range (Position startLine startColumn) (Position endLine endColumn) = range_
-        start = (fromIntegral startLine, fromIntegral startColumn)
+        start = utf16PositionToCharacter txt (fromIntegral startLine, fromIntegral startColumn)
+        end = utf16PositionToCharacter txt (fromIntegral endLine, fromIntegral endColumn)
         upToSelection =
-            Text.take (positionToOffset txt (fromIntegral endLine, fromIntegral endColumn))
+            Text.take (positionToOffset txt end)
     docs <- use documents
     snap <- liftIO (lookupDocument docs uri_)
     parsedCurrent <- parseDoc txt
@@ -1892,7 +1961,7 @@ executeNormalize settings request respond = do
             else return Nothing
     -- A failed import only has a made-up stand-in value, which must not end
     -- up in the file.
-    case document >>= selectionScope start selected . partialTree of
+    case document >>= selectionScope txt start selected . partialTree of
         Just (binders, found)
             | needsImport binders found ->
                 throwE
@@ -1902,7 +1971,7 @@ executeNormalize settings request respond = do
         _ -> return ()
     let scoped = do
             view <- partialView <$> document
-            (binders, found) <- selectionScope start selected view
+            (binders, found) <- selectionScope txt start selected view
             guard (not (needsUnavailable binders found))
             context <- contextOf binders
             return (context, found)
@@ -2039,7 +2108,7 @@ replaceRange :: Text -> LSP.Types.Range -> Text -> Text
 replaceRange source range_ replacement =
     Text.take from source <> replacement <> Text.drop to source
   where
-    Range start end = rangeFromJSON range_
+    Range start end = utf16RangeToCharacter source (rangeFromJSON range_)
     from = positionToOffset source start
     to = positionToOffset source end
 
@@ -2065,7 +2134,7 @@ executeShowOriginal settings request respond = do
         Left _ -> throwE (Warning, "Could not parse this file.")
     candidates <- case position_ of
         Just pos -> do
-            (_, imp) <- importAtCursor parsedExpr pos
+            (_, imp) <- importAtCursor txt parsedExpr (utf16PositionToCharacter txt pos)
             return [imp]
         Nothing ->
             return [ imp | Core.Embed imp <- universeOf Core.subExpressions parsedExpr ]
@@ -2133,27 +2202,12 @@ executeShowOriginal settings request respond = do
     return ()
 
 textInRange :: Text -> LSP.Types.Range -> Text
-textInRange txt (LSP.Types.Range (Position startLine startCol) (Position endLine endCol))
-    | startLine > endLine = ""
-    | otherwise =
-        case drop (fromIntegral startLine) (Text.lines txt) of
-            [] ->
-                ""
-            row : rest
-                | startLine == endLine ->
-                    clip row startCol endCol
-                | otherwise ->
-                    let middle = fromIntegral (endLine - startLine) - 1
-                        lastRow = case drop middle rest of
-                            next : _ -> clip next 0 endCol
-                            [] -> ""
-                    in Text.intercalate "\n"
-                        (Text.drop (fromIntegral startCol) row : take middle rest ++ [lastRow])
-
-clip :: Text -> LSP.Types.UInt -> LSP.Types.UInt -> Text
-clip rowText from to =
-    Text.take (max 0 (fromIntegral to - fromIntegral from))
-        (Text.drop (fromIntegral from) rowText)
+textInRange txt range_ =
+    Text.take (max 0 (to - from)) (Text.drop from txt)
+  where
+    Range start end = utf16RangeToCharacter txt (rangeFromJSON range_)
+    from = positionToOffset txt start
+    to = positionToOffset txt end
 
 parseErrorText :: DhallError -> Text
 parseErrorText err =

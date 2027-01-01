@@ -43,12 +43,12 @@ data Suggestion = Suggestion {
 -- Pattern matching on a 'Let' wrapped in a 'Note' prevents us from repeating
 -- the search beginning at different @let@s in the same let-block – only
 -- the outermost 'Let' of a let-block is wrapped in a 'Note'.
-diagLetInLet :: Expr Src a -> Maybe Suggestion
-diagLetInLet (Note _ (Let b e)) = case Core.multiLet b e of
+diagLetInLet :: Text -> Expr Src a -> Maybe Suggestion
+diagLetInLet txt (Note _ (Let b e)) = case Core.multiLet b e of
     MultiLet _ (Note src (Let {})) ->
-      Just (Suggestion (rangeFromDhall src) "Superfluous 'in' before nested let binding")
+      Just (Suggestion (exactRangeFromDhall txt src) "Superfluous 'in' before nested let binding")
     _ -> Nothing
-diagLetInLet _ = Nothing
+diagLetInLet _ _ = Nothing
 
 -- Given a let-block compute all unused variables in the block.
 unusedBindings :: Eq a => MultiLet Src a -> [(Text, Maybe Src)]
@@ -72,20 +72,20 @@ unusedBindings (MultiLet bindings d) =
   in foldMap go (NonEmpty.tails bindings)
 
 -- Diagnose unused let bindings.
-diagUnusedBindings :: Eq a => Expr Src a -> [Suggestion]
-diagUnusedBindings (Note src (Let b e)) =
+diagUnusedBindings :: Eq a => Text -> Expr Src a -> [Suggestion]
+diagUnusedBindings txt (Note src (Let b e)) =
     map adapt (unusedBindings (Core.multiLet b e))
   where
     adapt (var, maybeSrc) =
-        Suggestion (rangeFromDhall finalSrc) ("Unused let binding '" <> var <> "'")
+        Suggestion (exactRangeFromDhall txt finalSrc) ("Unused let binding '" <> var <> "'")
       where
         finalSrc = Maybe.fromMaybe src maybeSrc
-diagUnusedBindings _ = []
+diagUnusedBindings _ _ = []
 
 -- | Given an dhall expression suggest all the possible improvements that would
 --   be made by the linter.
-suggest :: Expr Src Import -> [Suggestion]
-suggest expr = concat [ maybeToList (diagLetInLet e) ++ diagUnusedBindings e
+suggest :: Text -> Expr Src Import -> [Suggestion]
+suggest txt expr = concat [ maybeToList (diagLetInLet txt e) ++ diagUnusedBindings txt e
                       | e <- universeOf Core.subExpressions expr ]
 
 -- | An unused binding the cursor can sit in, and the span that deletes it.
@@ -121,16 +121,16 @@ deleteLetRange
     -> Maybe Range
 deleteLetRange txt listed body index = do
     binding <- listed `atIndex` index
-    letStart <- letKeyword binding
-    valueEnd <- exprEnd (value binding)
+    letStart <- letKeyword txt binding
+    valueEnd <- exprEnd txt (value binding)
     deleteEnd <- case drop (index + 1) listed of
         next : _ ->
-            letKeyword next
+            letKeyword txt next
         []
             | index == 0 ->
-                exprStart body
+                exprStart txt body
             | otherwise -> do
-                bodyStart <- exprStart body
+                bodyStart <- exprStart txt body
                 inKeyword txt valueEnd bodyStart
     return (Range letStart deleteEnd)
 
@@ -149,8 +149,8 @@ blockEdits txt (MultiLet bindings body) =
     one index binding
         | not (unusedHere index) = Nothing
         | otherwise = do
-            letStart <- letKeyword binding
-            valueEnd <- exprEnd (value binding)
+            letStart <- letKeyword txt binding
+            valueEnd <- exprEnd txt (value binding)
             deleteRange <- deleteLetRange txt listed body index
             return (Range letStart valueEnd, deleteRange)
 
@@ -161,23 +161,26 @@ blockEdits txt (MultiLet bindings body) =
             [] ->
                 False
 
-letKeyword :: Binding Src a -> Maybe Position
-letKeyword Binding { bindingSrc0 = Just src0 } =
-    let (line, col) = positionFromMegaparsec (srcStart src0)
-    in if col >= 3 then Just (line, col - 3) else Nothing
-letKeyword _ = Nothing
+letKeyword :: Text -> Binding Src a -> Maybe Position
+letKeyword txt Binding { bindingSrc0 = Just src0 } =
+    let off = sourcePosToOffset txt (srcStart src0)
+        prefix = Text.stripEnd (Text.take off txt)
+    in if "let" `Text.isSuffixOf` prefix
+        then Just (offsetToPosition txt (Text.length prefix - 3))
+        else Nothing
+letKeyword _ _ = Nothing
 
-exprStart :: Expr Src a -> Maybe Position
-exprStart (Note src _) = Just left
+exprStart :: Text -> Expr Src a -> Maybe Position
+exprStart txt (Note src _) = Just left
   where
-    Range left _ = rangeFromDhall src
-exprStart _ = Nothing
+    Range left _ = exactRangeFromDhall txt src
+exprStart _ _ = Nothing
 
-exprEnd :: Expr Src a -> Maybe Position
-exprEnd (Note src _) = Just right
+exprEnd :: Text -> Expr Src a -> Maybe Position
+exprEnd txt (Note src _) = Just right
   where
-    Range _ right = rangeFromDhall src
-exprEnd _ = Nothing
+    Range _ right = exactRangeFromDhall txt src
+exprEnd _ _ = Nothing
 
 inKeyword :: Text -> Position -> Position -> Maybe Position
 inKeyword txt valueEnd bodyStart

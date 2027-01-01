@@ -87,8 +87,10 @@ import Dhall.LSP.Backend.Diagnostics
     , positionToOffset
     , characterRangeToUtf16
     , exactRangeFromDhall
-    , rangeFromDhall
+    , tightRangeFromDhall
+    , parserRangeToCharacter
     , utf16PositionToCharacter
+    , utf16RangeToCharacter
     )
 import Dhall.LSP.Backend.Linting
     ( deleteLetRange
@@ -148,12 +150,6 @@ posOf txt J.Position { _line, _character } =
 srcContains :: Text -> Src -> (Int, Int) -> Bool
 srcContains txt src (row, col) =
     let Range left right = exactRangeFromDhall txt src
-    in left <= (row, col) && (row, col) <= right
-
--- | Parser-column containment, for walks that already have parser positions.
-srcContainsParser :: Src -> (Int, Int) -> Bool
-srcContainsParser src (row, col) =
-    let Range left right = rangeFromDhall src
     in left <= (row, col) && (row, col) <= right
 
 srcToRange :: Text -> Src -> J.Range
@@ -264,7 +260,7 @@ definitionHandler =
                 Just earlier -> do
                     imported <- case parsed of
                         Right expr ->
-                            case importJump expr earlier of
+                            case importJump txt expr earlier of
                                 Nothing ->
                                     return Nothing
                                 Just (imp, path) ->
@@ -300,8 +296,8 @@ lookupName (V wanted index) (Names names) =
 
 -- | A field projection whose root is an import, and the labels from that
 --   import out to the field under the cursor.
-importJump :: Expr Src Import -> (Int, Int) -> Maybe (Import, [Text])
-importJump root pos = go (Names []) root
+importJump :: Text -> Expr Src Import -> (Int, Int) -> Maybe (Import, [Text])
+importJump txt root pos = go (Names []) root
   where
     go ctx (Core.Note _ expr) =
         go ctx expr
@@ -318,7 +314,7 @@ importJump root pos = go (Names []) root
         go ctx domain <|> go (bindName x Nothing ctx) codomain
     go ctx (Core.Field base (FieldSelection (Just Src { srcEnd = labelStart }) fieldLabel (Just Src { srcStart = labelEnd }))) =
         let labelSrc = makeSrcForLabel labelStart labelEnd fieldLabel
-        in if srcContainsParser labelSrc pos
+        in if srcContains txt labelSrc pos
             then do
                 (imp, path) <- resolve ctx base
                 return (imp, path ++ [fieldLabel])
@@ -666,17 +662,18 @@ foldingHandler =
     LSP.requestHandler SMethod_TextDocumentFoldingRange \request respond ->
         handleErrorWithDefault respond (InR J.Null) do
             let docUri = request ^. params . textDocument . uri
-            (txt, remap) <- sourceForNav docUri =<< readUri docUri
+            current <- readUri docUri
+            (txt, remap) <- sourceForNav docUri current
             parsed <- parseDoc txt
             case parsed of
                 Left _ ->
                     respond (Right (InR J.Null))
                 Right expr ->
-                    respond (Right (InL (mapMaybe (currentFold remap) (foldRanges expr))))
+                    respond (Right (InL (mapMaybe (currentFold current remap) (foldRanges txt expr))))
 
 -- | Move a folding range of the navigation text into the buffer.
-currentFold :: Remap -> J.FoldingRange -> Maybe J.FoldingRange
-currentFold Remap{ toCurrent } fold_ = do
+currentFold :: Text -> Remap -> J.FoldingRange -> Maybe J.FoldingRange
+currentFold current Remap{ toCurrent } fold_ = do
     let point lineNumber column =
             (fromIntegral lineNumber, maybe 0 fromIntegral column)
     Range (firstLine, firstColumn) (lastLine, lastColumn) <-
@@ -684,15 +681,17 @@ currentFold Remap{ toCurrent } fold_ = do
             (Range
                 (point (fold_ ^. startLine) (fold_ ^. startCharacter))
                 (point (fold_ ^. endLine) (fold_ ^. endCharacter)))
+    let Range (utf16StartLine, utf16StartCol) (utf16EndLine, utf16EndCol) =
+            characterRangeToUtf16 current (Range (firstLine, firstColumn) (lastLine, lastColumn))
     return fold_
-        { J._startLine = fromIntegral firstLine
-        , J._startCharacter = Just (fromIntegral firstColumn)
-        , J._endLine = fromIntegral lastLine
-        , J._endCharacter = Just (fromIntegral lastColumn)
+        { J._startLine = fromIntegral utf16StartLine
+        , J._startCharacter = Just (fromIntegral utf16StartCol)
+        , J._endLine = fromIntegral utf16EndLine
+        , J._endCharacter = Just (fromIntegral utf16EndCol)
         }
 
-foldRanges :: Expr Src a -> [J.FoldingRange]
-foldRanges expr = dedupe (go expr')
+foldRanges :: Text -> Expr Src a -> [J.FoldingRange]
+foldRanges txt expr = dedupe (go expr')
   where
     expr' = fromMaybe expr (splitMultiLetSrc expr)
 
@@ -727,20 +726,20 @@ foldRanges expr = dedupe (go expr')
                 False
 
     spansLines src =
-        let J.Range (J.Position firstLine _) (J.Position lastLine _) = srcToRangeParser src
+        let Range (firstLine, _) (lastLine, _) = tightRangeFromDhall txt src
         in firstLine /= lastLine
 
-    srcToRangeParser = rangeToJSON . rangeFromDhall
+    srcToRangeExact = rangeToJSON . tightRangeFromDhall txt
 
     -- Fold `let a = <value>` without swallowing the next `let` or the `in`.
     letValueFold letSrc Binding { annotation = ann, value = bound } =
-        foldFromTo (srcToRangeParser letSrc) (mapMaybe noteSrc (maybeToList (fmap snd ann) ++ [bound]))
+        foldFromTo (srcToRangeExact letSrc) (mapMaybe noteSrc (maybeToList (fmap snd ann) ++ [bound]))
 
     -- A later binding in a multi-let chain may have no `Note` around the
     -- `let` itself.  Recover the keyword from the whitespace after `let`.
     letValueFoldFromBinding Binding { bindingSrc0, annotation = ann, value = bound } = do
         Src { srcStart = keywordEnd } <- bindingSrc0
-        let keywordRange = srcToRangeParser (Src keywordEnd keywordEnd "")
+        let keywordRange = srcToRangeExact (Src keywordEnd keywordEnd "")
             J.Range (J.Position line_ col) _ = keywordRange
             letStart = J.Range (J.Position line_ (max 0 (col - 3))) (J.Position line_ col)
         foldFromTo letStart (mapMaybe noteSrc (maybeToList (fmap snd ann) ++ [bound]))
@@ -751,7 +750,7 @@ foldRanges expr = dedupe (go expr')
                 Nothing
             _ ->
                 let J.Range _ (J.Position lastLine lastCol) =
-                        maximumBy (comparing endPos) (map srcToRangeParser srcs)
+                        maximumBy (comparing endPos) (map srcToRangeExact srcs)
                 in if firstLine == lastLine
                     then Nothing
                     else Just J.FoldingRange
@@ -780,7 +779,7 @@ foldRanges expr = dedupe (go expr')
     foldable _ = False
 
     rangeOf src =
-        let J.Range (J.Position firstLine firstCol) (J.Position lastLine lastCol) = srcToRangeParser src
+        let J.Range (J.Position firstLine firstCol) (J.Position lastLine lastCol) = srcToRangeExact src
         in J.FoldingRange
             { _startLine = firstLine
             , _startCharacter = Just firstCol
@@ -856,7 +855,7 @@ organizeImports backend txt = do
         then return (Left "Could not locate an import binding in the source.")
         else if length usedNames /= length (Set.fromList usedNames)
             then return (Left "An import name is bound twice.")
-            else if importWouldBeCaptured expr used
+            else if importWouldBeCaptured txt expr used
                 then return (Left "Hoisting this import would be captured by another binder of the same name.")
                 else if alreadyOrganized txt expr used unused
                     then return (Left "Imports are already organized.")
@@ -894,8 +893,8 @@ importLetSites txt expr =
     | (bindings, body) <- letChains expr
     , (index, binding) <- zip [0 ..] bindings
     , importExpr (Core.value binding)
-    , Just startPos <- [letKeyword binding]
-    , Just endPos <- [exprEnd (Core.value binding)]
+    , Just startPos <- [letKeyword txt binding]
+    , Just endPos <- [exprEnd txt (Core.value binding)]
     , let rest = wrapInLets (drop (index + 1) bindings) body
     ]
 
@@ -906,8 +905,8 @@ importDeleteRanges txt expr =
     chainDeletes (bindings, body)
         | not (null bindings) && all (importExpr . Core.value) bindings =
             maybeToList $ do
-                startPos <- letKeyword (head bindings)
-                endPos <- exprStart body
+                startPos <- letKeyword txt (head bindings)
+                endPos <- exprStart txt body
                 return (Range startPos endPos)
         | otherwise =
             [ deleteRange
@@ -1051,8 +1050,8 @@ hasBareImportLet expr =
         | Core.Let binding _ <- universeOf Core.subExpressions expr
         ]
 
-importWouldBeCaptured :: Expr Src Import -> [ImportLet] -> Bool
-importWouldBeCaptured expr used =
+importWouldBeCaptured :: Text -> Expr Src Import -> [ImportLet] -> Bool
+importWouldBeCaptured txt expr used =
     any captured used
   where
     fragments = scopeFragments expr
@@ -1069,7 +1068,7 @@ importWouldBeCaptured expr used =
                         , usedName == importName site
                         ]
                     sameName (boundName, _) = boundName == importName site
-                in any (\binderSrc -> any (rangeContains binderSrc) uses)
+                in any (\binderSrc -> any (rangeContains txt binderSrc) uses)
                     (map snd (filter sameName remaining))
 
 -- Binders that remain after import lets are removed, with a source span that
@@ -1110,7 +1109,7 @@ importExpr _ = False
 inlineLet :: ParserImplementation -> Text -> J.Range -> Maybe (Either Text Text)
 inlineLet backend txt selected = do
     expr <- either (const Nothing) Just (parse backend txt)
-    (letSrc, binding, body) <- findLetBinder selected expr
+    (letSrc, binding, body) <- findLetBinder txt (characterRange txt selected) expr
     let name_ = Core.variable binding
         letValue = Core.value binding
     binderSrc <- letName binding
@@ -1125,24 +1124,24 @@ inlineLet backend txt selected = do
                     , usedName == name_
                     ]
                 indexed =
-                    any (indexedUse name_ body) fragments
+                    any (indexedUse txt name_ body) fragments
             if indexed
                 then return (Left "The body uses a variable of the form name@n.")
-                else if any (captures letValue body) uses
+                else if any (captures txt letValue body) uses
                     then return (Left "Inlining would capture a variable.")
                     else do
                         bodySrc <- case body of
                             Core.Note src _ -> Just src
                             _ -> Nothing
-                        let Range prefixStart _ = rangeFromDhall letSrc
-                            Range prefixEnd _ = rangeFromDhall bodySrc
+                        let Range prefixStart _ = exactRangeFromDhall txt letSrc
+                            Range prefixEnd _ = exactRangeFromDhall txt bodySrc
                             valueText = Text.strip $ case letValue of
                                 Core.Note (Src _ _ slice) _ -> slice
                                 _ -> Core.pretty letValue
                             wrapped = parenthesize valueText
                             replacements =
                                 (Range prefixStart prefixEnd, "")
-                                    : [ (rangeFromDhall src, wrapped) | src <- uses ]
+                                    : [ (exactRangeFromDhall txt src, wrapped) | src <- uses ]
                         return (Right (applyTextEdits txt replacements))
 
 -- | The binder name, between the whitespace after @let@ and the whitespace
@@ -1162,37 +1161,38 @@ letName _ =
 --   counts, so a cursor on either edge of the name or a selection touching
 --   the name qualifies.
 findLetBinder
-    :: J.Range
+    :: Text
+    -> Range
     -> Expr Src Import
     -> Maybe (Src, Binding Src Import, Expr Src Import)
-findLetBinder selected (Core.Note src (Core.Let binding body))
+findLetBinder txt selected (Core.Note src (Core.Let binding body))
     | Just nameSrc <- letName binding
-    , rangesMeet selected (rangeFromDhall nameSrc) =
+    , rangesMeetRange selected (exactRangeFromDhall txt nameSrc) =
         Just (src, binding, body)
     | otherwise =
-        findLetBinder selected (Core.value binding) <|> findLetBinder selected body
-findLetBinder selected (Core.Note _ expr) =
-    findLetBinder selected expr
-findLetBinder selected (Core.Let binding body)
+        findLetBinder txt selected (Core.value binding) <|> findLetBinder txt selected body
+findLetBinder txt selected (Core.Note _ expr) =
+    findLetBinder txt selected expr
+findLetBinder txt selected (Core.Let binding body)
     | Just nameSrc <- letName binding
-    , rangesMeet selected (rangeFromDhall nameSrc) =
+    , rangesMeetRange selected (exactRangeFromDhall txt nameSrc) =
         Just (fromMaybe nameSrc (Core.bindingSrc0 binding), binding, body)
     | otherwise =
-        findLetBinder selected (Core.value binding) <|> findLetBinder selected body
-findLetBinder selected expr =
+        findLetBinder txt selected (Core.value binding) <|> findLetBinder txt selected body
+findLetBinder txt selected expr =
     listToMaybe
-        (mapMaybe (findLetBinder selected) (toListOf Core.subExpressions expr))
+        (mapMaybe (findLetBinder txt selected) (toListOf Core.subExpressions expr))
 
 containsAssert :: Expr s a -> Bool
 containsAssert (Core.Assert _) = True
 containsAssert (Core.Note _ expr) = containsAssert expr
 containsAssert expr = any containsAssert (toListOf Core.subExpressions expr)
 
-indexedUse :: Text -> Expr Src Import -> ScopeFragment Import -> Bool
-indexedUse name_ body (ScopeFragment src _) =
+indexedUse :: Text -> Text -> Expr Src Import -> ScopeFragment Import -> Bool
+indexedUse txt name_ body (ScopeFragment src _) =
     case body of
         Core.Note bodySrc _ ->
-            rangeContains bodySrc src
+            rangeContains txt bodySrc src
                 && case Text.stripPrefix (name_ <> "@") (srcSlice src) of
                     Just rest ->
                         case reads (Text.unpack rest) of
@@ -1203,10 +1203,10 @@ indexedUse name_ body (ScopeFragment src _) =
         _ ->
             False
 
-captures :: Expr Src Import -> Expr Src Import -> Src -> Bool
-captures letValue body useSrc =
-    let Range left _ = rangeFromDhall useSrc
-    in not (Set.null (Set.intersection (freeNames letValue) (enclosed left body)))
+captures :: Text -> Expr Src Import -> Expr Src Import -> Src -> Bool
+captures txt letValue body useSrc =
+    let Range left _ = exactRangeFromDhall txt useSrc
+    in not (Set.null (Set.intersection (freeNames letValue) (enclosed txt left body)))
 
 freeNames :: Expr s a -> Set.Set Text
 freeNames = go Map.empty
@@ -1230,39 +1230,39 @@ freeNames = go Map.empty
     goAnn _ Nothing = Set.empty
     goAnn counts (Just (_, expr)) = go counts expr
 
-enclosed :: (Int, Int) -> Expr Src a -> Set.Set Text
-enclosed pos (Core.Note _ (Core.Lam _ FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = ann } body))
-    | exprContains pos body =
-        Set.insert x (enclosed pos body) <> enclosed pos ann
+enclosed :: Text -> (Int, Int) -> Expr Src a -> Set.Set Text
+enclosed txt pos (Core.Note _ (Core.Lam _ FunctionBinding { functionBindingVariable = x, functionBindingAnnotation = ann } body))
+    | exprContains txt pos body =
+        Set.insert x (enclosed txt pos body) <> enclosed txt pos ann
     | otherwise =
-        enclosed pos ann
-enclosed pos (Core.Note _ (Core.Pi _ x ann body))
-    | exprContains pos body =
-        Set.insert x (enclosed pos body)
+        enclosed txt pos ann
+enclosed txt pos (Core.Note _ (Core.Pi _ x ann body))
+    | exprContains txt pos body =
+        Set.insert x (enclosed txt pos body)
     | otherwise =
-        enclosed pos ann
-enclosed pos (Core.Note _ (Core.Let Binding { variable = x, annotation = ann, value = bound } body))
-    | exprContains pos body =
-        Set.insert x (enclosed pos body)
+        enclosed txt pos ann
+enclosed txt pos (Core.Note _ (Core.Let Binding { variable = x, annotation = ann, value = bound } body))
+    | exprContains txt pos body =
+        Set.insert x (enclosed txt pos body)
     | otherwise =
-        enclosedAnn pos ann <> enclosed pos bound
-enclosed pos (Core.Note _ expr) =
-    enclosed pos expr
-enclosed pos expr =
-    foldMap (enclosed pos) (toListOf Core.subExpressions expr)
+        enclosedAnn txt pos ann <> enclosed txt pos bound
+enclosed txt pos (Core.Note _ expr) =
+    enclosed txt pos expr
+enclosed txt pos expr =
+    foldMap (enclosed txt pos) (toListOf Core.subExpressions expr)
 
-enclosedAnn :: (Int, Int) -> Maybe (Maybe Src, Expr Src a) -> Set.Set Text
-enclosedAnn _ Nothing = Set.empty
-enclosedAnn pos (Just (_, expr)) = enclosed pos expr
+enclosedAnn :: Text -> (Int, Int) -> Maybe (Maybe Src, Expr Src a) -> Set.Set Text
+enclosedAnn _ _ Nothing = Set.empty
+enclosedAnn txt pos (Just (_, expr)) = enclosed txt pos expr
 
-exprContains :: (Int, Int) -> Expr Src a -> Bool
-exprContains pos (Core.Note src _) = srcContainsParser src pos
-exprContains _ _ = False
+exprContains :: Text -> (Int, Int) -> Expr Src a -> Bool
+exprContains txt pos (Core.Note src _) = srcContains txt src pos
+exprContains _ _ _ = False
 
-rangeContains :: Src -> Src -> Bool
-rangeContains outer inner =
-    let Range left right = rangeFromDhall outer
-        Range innerLeft innerRight = rangeFromDhall inner
+rangeContains :: Text -> Src -> Src -> Bool
+rangeContains txt outer inner =
+    let Range left right = exactRangeFromDhall txt outer
+        Range innerLeft innerRight = exactRangeFromDhall txt inner
     in left <= innerLeft && innerRight <= right
 
 srcSlice :: Src -> Text
@@ -1323,9 +1323,9 @@ codeActionHandler _evalSettings =
                         (diag : _) ->
                             Just (diag ^. range)
                         [] ->
-                            case [ rangeToJSON range_
+                            case [ rangeToJSON (characterRangeToUtf16 txt (parserRangeToCharacter txt range_))
                                  | Diagnosis _ (Just range_) _ <- explained
-                                 , rangesMeet selected range_
+                                 , rangesMeet txt selected (parserRangeToCharacter txt range_)
                                  ] of
                                 (jrange : _) -> Just jrange
                                 [] -> Nothing
@@ -1392,7 +1392,7 @@ codeActionHandler _evalSettings =
                     [ deleteRange
                     | Right expr <- [parse backend txt]
                     , (matchRange, deleteRange) <- unusedBindingEdits txt expr
-                    , rangesMeet selected matchRange
+                    , rangesMeet txt selected matchRange
                     ]
                 removeAction deleteRange = J.CodeAction
                     { _title = "Remove unused let"
@@ -1404,7 +1404,7 @@ codeActionHandler _evalSettings =
                         { _changes = Just
                             (Map.singleton docUri
                                 [ J.TextEdit
-                                    { _range = rangeToJSON deleteRange
+                                    { _range = rangeToJSON (characterRangeToUtf16 txt deleteRange)
                                     , _newText = ""
                                     }
                                 ])
@@ -1427,8 +1427,10 @@ codeActionHandler _evalSettings =
                         startPos
                     _ ->
                         case fst (last metImports) of
-                            Range (line_, col) _ ->
-                                J.Position (fromIntegral line_) (fromIntegral col)
+                            range_ ->
+                                case characterRangeToUtf16 txt range_ of
+                                    Range (line_, col) _ ->
+                                        J.Position (fromIntegral line_) (fromIntegral col)
                 importPos = J.TextDocumentPositionParams
                     { _textDocument = J.TextDocumentIdentifier docUri
                     , _position = importPosition
@@ -1615,20 +1617,30 @@ importsMeeting backend txt selected =
         Left _ ->
             []
         Right expr ->
-            [ (rangeFromDhall src, imp)
+            [ (exactRangeFromDhall txt src, imp)
             | Core.Note src (Core.Embed imp) <- universeOf Core.subExpressions expr
-            , rangesMeet selected (rangeFromDhall src)
+            , rangesMeet txt selected (exactRangeFromDhall txt src)
             ]
 
 hashedImport :: Import -> Bool
 hashedImport (Import (ImportHashed (Just _) _) _) = True
 hashedImport _ = False
 
-rangesMeet :: J.Range -> Range -> Bool
-rangesMeet (J.Range startPos endPos) (Range left right) =
-    let point (J.Position lineNo col) =
-            (fromIntegral lineNo, fromIntegral col)
-    in point startPos <= right && left <= point endPos
+characterRange :: Text -> J.Range -> Range
+characterRange txt selected =
+    utf16RangeToCharacter txt (rangeFromJSON selected)
+
+rangeFromJSON :: J.Range -> Range
+rangeFromJSON (J.Range (J.Position x1 y1) (J.Position x2 y2)) =
+    Range (fromIntegral x1, fromIntegral y1) (fromIntegral x2, fromIntegral y2)
+
+rangesMeet :: Text -> J.Range -> Range -> Bool
+rangesMeet txt selected range_ =
+    rangesMeetRange (characterRange txt selected) range_
+
+rangesMeetRange :: Range -> Range -> Bool
+rangesMeetRange (Range startPos endPos) (Range left right) =
+    startPos <= right && left <= endPos
 
 watchedFilesHandler :: EvaluateSettings -> Handlers HandlerM
 watchedFilesHandler evalSettings =

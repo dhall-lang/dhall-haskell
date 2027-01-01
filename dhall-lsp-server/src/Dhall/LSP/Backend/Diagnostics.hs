@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP             #-}
 {-# LANGUAGE RecordWildCards #-}
 
 module Dhall.LSP.Backend.Diagnostics
@@ -13,8 +14,13 @@ module Dhall.LSP.Backend.Diagnostics
   , Range(..)
   , rangeFromDhall
   , exactRangeFromDhall
+  , tightRangeFromDhall
   , characterRangeToUtf16
   , utf16PositionToCharacter
+  , utf16RangeToCharacter
+  , parserPositionToCharacter
+  , parserRangeToCharacter
+  , sourcePosToOffset
   , stripTrailingComments
   , subtractPosition
   , clipUserText
@@ -52,6 +58,9 @@ import qualified Dhall.Pretty
 import qualified Dhall.TypeCheck           as TypeCheck
 import qualified Prettyprinter.Render.Text as Pretty.Text
 import qualified Text.Megaparsec           as Megaparsec
+#if MIN_VERSION_megaparsec(9,7,0)
+import qualified Text.Megaparsec.Unicode   as Unicode
+#endif
 
 -- | A (line, col) pair representing a position in a source file; 0-based.
 type Position = (Int, Int)
@@ -316,6 +325,11 @@ offsetToPosition :: Text -> Int -> Position
 offsetToPosition txt off = (length ls - 1, Text.length (NonEmpty.last ls))
   where ls = lines' (Text.take off txt)
 
+-- | Character range of the tight parser span of @src@.  Trailing whitespace
+--   and comments are dropped, matching 'rangeFromDhall'.
+tightRangeFromDhall :: Text -> Src -> Range
+tightRangeFromDhall text = parserRangeToCharacter text . rangeFromDhall
+
 -- | Range of @src@ using the token text as written, including @--@ inside a
 --   dashed name.  Columns are character offsets, not tab-expanded parser
 --   columns.
@@ -350,8 +364,30 @@ parserColumnToChar row parserCol = go 0 1 (Text.unpack row)
                 '\t' : rest ->
                     let next = ((expanded - 1) `div` 8 + 1) * 8 + 1
                     in go (chars + 1) next rest
-                _ : rest ->
-                    go (chars + 1) (expanded + 1) rest
+                c : rest ->
+                    go (chars + 1) (expanded + columnWidth c) rest
+
+    -- Megaparsec 9.7 counts a wide character as two columns.
+#if MIN_VERSION_megaparsec(9,7,0)
+    columnWidth c =
+        if Unicode.isWideChar c then 2 else 1
+#else
+    columnWidth _ = 1
+#endif
+
+-- | Convert a 0-based parser position to a character position.
+parserPositionToCharacter :: Text -> Position -> Position
+parserPositionToCharacter text (line, col) =
+    (line, parserColumnToChar row (col + 1))
+  where
+    row = case drop line (Text.splitOn "\n" text) of
+        current : _ -> current
+        [] -> ""
+
+-- | Convert a parser-column range to character offsets.
+parserRangeToCharacter :: Text -> Range -> Range
+parserRangeToCharacter text (Range start end) =
+    Range (parserPositionToCharacter text start) (parserPositionToCharacter text end)
 
 -- | Convert a character range to LSP UTF-16 positions.
 characterRangeToUtf16 :: Text -> Range -> Range
@@ -375,6 +411,11 @@ utf16PositionToCharacter text (line, utf16Col) =
         current : _ -> current
         [] -> ""
 
+-- | Convert an LSP UTF-16 range to character offsets.
+utf16RangeToCharacter :: Text -> Range -> Range
+utf16RangeToCharacter text (Range start end) =
+    Range (utf16PositionToCharacter text start) (utf16PositionToCharacter text end)
+
 utf16Length :: Text -> Int
 utf16Length = Text.foldl' (\n c -> n + charUtf16Width c) 0
 
@@ -397,10 +438,11 @@ charUtf16Width c
 
 -- | Collect all `Embed` constructors (i.e. imports if the expression has type
 --   `Expr Src Import`) wrapped in a Note constructor and return them together
---   with their associated range in the source code.
-embedsWithRanges :: Expr Src a -> [(Range, a)]
-embedsWithRanges =
-  map (\(src, a) -> (rangeFromDhall . getImportLink $ src, a)) . execWriter . go
+--   with their associated range in the source code.  Columns are character
+--   offsets.
+embedsWithRanges :: Text -> Expr Src a -> [(Range, a)]
+embedsWithRanges text =
+  map (\(src, a) -> (exactRangeFromDhall text (getImportLink src), a)) . execWriter . go
   where go :: Expr Src a -> Writer [(Src, a)] ()
         go (Note src (Embed a)) = tell [(src, a)]
         go expr = mapM_ go (toListOf subExpressions expr)

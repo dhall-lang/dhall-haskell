@@ -274,6 +274,12 @@ hoveringSpec dir =
         _ <- waitForDiagnosticsSource "Dhall.Import"
         hover <- getHover docId (Position 2 5)
         liftIO $ hoverText hover `shouldBe` "Type"
+    it "reports a type after a tab" $
+      inWorkspace "hover-tab" [("main.dhall", "\tlet x = 1\nin x\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        hover <- getHover docId (Position 0 5)
+        liftIO $ hoverText hover `shouldBe` "Natural"
 
 hoverContents :: Maybe Hover -> T.Text
 hoverContents Nothing = error "no hover"
@@ -1171,6 +1177,40 @@ analysisSpec =
           remaining <- readIORef ref
           keys remaining `shouldBe` (keys committed - 1)
 
+    it "keeps a concurrent reload after an overlapping analysis commits" $
+      withWorkspace "reload-after-invalidate"
+        [("child.dhall", "1\n")] $ \dir -> do
+          Right parsed <- return (Backend.parse HappyParser "./child.dhall\n")
+          negative <- newIORef mempty
+          let parentId = Backend.fileIdentifierFromFilePath (dir </> "parent.dhall")
+              childId = Backend.fileIdentifierFromFilePath (dir </> "child.dhall")
+              loadNow cache =
+                Backend.loadCollected
+                  Dhall.defaultEvaluateSettings
+                  Import.AllowRemoteImports
+                  parentId
+                  parsed
+                  cache
+                  negative
+          Right (loadedA, _, _, _) <- loadNow Backend.emptyCache
+          let checkoutA = checkoutShared emptySharedCache
+              shared0 = commitShared checkoutA loadedA emptySharedCache
+              checkoutStale = checkoutShared shared0
+          ref <- newIORef shared0
+          invalidatePathShared (dir </> "child.dhall") ref
+          shared1 <- readIORef ref
+          Right (loadedB, _, _, _) <-
+            loadNow (checkoutCache (checkoutShared shared1))
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared (checkoutShared shared1) loadedB shared, ())
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared checkoutStale loadedA shared, ())
+          committed <- readIORef ref
+          Dhall.Map.member
+            (Backend.identifierChained childId)
+            (Backend.cachedSemantics (checkoutCache (checkoutShared committed)))
+            `shouldBe` True
+
 typingSpec :: Spec
 typingSpec =
   describe "Typechecking after edits" $ do
@@ -1180,6 +1220,22 @@ typingSpec =
           docId <- openDoc file "dhall"
           diagnostics <- diagnosticsFor docId
           liftIO $ map _source diagnostics `shouldBe` [Just "Dhall.TypeCheck"]
+
+    it "does not bind an outer shadow after a failed unannotated let" $
+      inWorkspace "failed-shadow"
+        [("main.dhall", "let x = 1\nlet x = 1 + \"oops\"\nlet y = x + 1\nin y\n")] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $ map _source diagnostics `shouldSatisfy` (elem (Just "Dhall.TypeCheck"))
+
+    it "typechecks a binding that does not use a failed Code import" $
+      inWorkspace "failed-code-import"
+        [("main.dhall", "let x = ./missing.dhall\nlet y = 1 + True\nin y\n")] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $ do
+            map _source diagnostics `shouldSatisfy` (elem (Just "Dhall.Import"))
+            map _source diagnostics `shouldSatisfy` (elem (Just "Dhall.TypeCheck"))
 
     it "rechecks later bindings when the first one changes type" $
       inWorkspace "first-binding" [("main.dhall", "let a = 1\nlet b = a + 1\nin b\n")] $ \_ -> do
@@ -1471,6 +1527,15 @@ navigationSpec :: Spec
 navigationSpec =
   describe "Navigation into imports" $ do
     let library = ("lib.dhall", "{ customFunction = 1 }\n")
+
+    it "follows an imported field after a tab" $
+      inWorkspace "tab-field" [library, ("main.dhall", "\tlet x = ./lib.dhall\nin x.customFunction\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        locations <- definitionLocations docId (Position 1 5)
+        liftIO $ case locations of
+          [Location target _] -> T.unpack (getUri target) `shouldContain` "lib.dhall"
+          _ -> expectationFailure ("unexpected locations: " <> show locations)
 
     it "follows a binding that shadows itself" $
       inWorkspace "self-shadow" [library, ("main.dhall", "let x = ./lib.dhall\nlet x = x\nin x.customFunction\n")] $ \_ -> do
@@ -2044,7 +2109,7 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
       either (fail . show) return
         (exprFromText "(test)" "let a = 2 in a + 1\n")
     parsed <- Import.assertNoImports parsedImport
-    case scopedNormalize (0, 13) "a + 1" parsed of
+    case scopedNormalize "let a = 2 in a + 1\n" (0, 13) "a + 1" parsed of
       Nothing ->
         expectationFailure "scoped selection was not found"
       Just (_, found) ->

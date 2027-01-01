@@ -397,10 +397,12 @@ embedTyper types imp =
 --
 --   The parsed expression still contains both arms.  When resolution recorded
 --   which arm it kept, that record is used.  The key is the file that
---   contains the alternative and that alternative's path from the root of
---   the file, then its source span, then its syntax.  Path is preferred so
---   two alternatives that share a dummy source span still keep distinct
---   arms.  If no record exists, the choice is unknown: this returns
+--   contains the alternative and that alternative's source span together
+--   with its path, then the span alone, then the path, then its syntax.
+--   The combined key keeps distinct arms when two alternatives share a
+--   dummy source span.  The span alone still finds a detached fragment
+--   whose path numbering starts again at the fragment.  If no record
+--   exists, the choice is unknown: this returns
 --   'Nothing' instead of guessing from cache membership.  The caller then
 --   type-checks the inlined file, and the loader skips the semisemantic
 --   cache rather than keying unused syntax.
@@ -429,7 +431,9 @@ chooseResolvedArmAt
     -> Expr Src Import
     -> StateT Status IO (Maybe (Bool, Expr Src Import))
 chooseResolvedArmAt parent path (Note src expr) =
-    case Core.shallowDenote expr of
+    case expr of
+        -- Resolution records the note that immediately wraps @?@.  An outer
+        -- file note is transparent here, so lookup uses that same span.
         ImportAlt left right -> do
             chosen <-
                 chooseRecordedAlt
@@ -516,7 +520,10 @@ lookupResolvedAlt
     -> StateT Status IO (Maybe ResolvedAltArm)
 lookupResolvedAlt parent path src alt = do
     Status { _resolvedAlts } <- State.get
-    let bySrc =
+    let bySrcPath =
+            src >>= \note ->
+                Dhall.Map.lookup (parent, ResolvedAltSrcPath note path) _resolvedAlts
+        bySrc =
             src >>= \note ->
                 Dhall.Map.lookup (parent, ResolvedAltSrc note) _resolvedAlts
         byPath =
@@ -524,11 +531,11 @@ lookupResolvedAlt parent path src alt = do
         byExpr =
             alt >>= \expr ->
                 Dhall.Map.lookup (parent, ResolvedAltExpr expr) _resolvedAlts
-    -- Prefer the source span when the alternative has one.  A detached
-    -- fragment, such as one @let@ right-hand side, restarts path numbering
-    -- at @[]@, so a path recorded for a different @?@ in the same file
-    -- would otherwise win.
-    return (bySrc <|> byPath <|> byExpr)
+    -- Prefer the source span and path together.  Two alternatives can share
+    -- a dummy span, and a detached fragment restarts path numbering at
+    -- @[]@, so neither key is enough on its own.  The span alone still
+    -- identifies a detached fragment whose path no longer matches the file.
+    return (bySrcPath <|> bySrc <|> byPath <|> byExpr)
 
 -- | Cache membership after resolution, without chaining again.
 --
@@ -566,7 +573,8 @@ recordResolvedAlt arm = do
                 Nothing ->
                     alts
                 Just src ->
-                    insertKey (ResolvedAltSrc src) alts
+                    insertKey (ResolvedAltSrcPath src _altPath)
+                        (insertKey (ResolvedAltSrc src) alts)
         withPath alts =
             insertKey (ResolvedAltPath _altPath) alts
         withExpr alts =

@@ -139,8 +139,10 @@
   lens, so a reused `Status` cannot keep products from the previous mode.
 * Raw `as Text`, `as Bytes`, and `as Location` imports record their types,
   so a wrapper around one of those imports can store the inferred type.
-* A `?` arm is looked up by path first, so two alternatives that share a
-  dummy source span still keep distinct arms.
+* A `?` arm is looked up by source span and path together, so two
+  alternatives that share a dummy source span still keep distinct arms.
+  The span alone still finds a detached fragment whose path numbering
+  starts again at the fragment.
 * Cache I/O failures are misses or skipped writes. The first cache-directory
   failure reports a warning. A tag-1 hit that cannot recover a type is left
   unchanged.

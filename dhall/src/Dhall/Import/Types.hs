@@ -95,8 +95,11 @@ data ResolvedAltArm
 --   of the file.  The path stays the same when root substitutions rewrite
 --   the alternative's syntax, and it distinguishes two copies of the same
 --   unnoted @?@.  The syntax itself remains a fallback key.
+--   A source span plus path distinguishes two alternatives that share a
+--   dummy span, while a detached fragment can still fall back to the span.
 data ResolvedAltKey
     = ResolvedAltSrc Src
+    | ResolvedAltSrcPath Src [Int]
     | ResolvedAltPath [Int]
     | ResolvedAltExpr (Expr Src Import)
     deriving (Eq, Ord)

@@ -431,18 +431,30 @@ resolveChild index expression = do
             resolveImports expression
                 `finally` State.modify' (\s -> s { _altPath = saved })
 
+-- | Whether this load records every import it tried.  Only
+--   'CollectErrors' consumers, such as the language server, read that list.
+--   Fail-fast resolution, including the evaluation benchmarks, skips it.
+trackingAttempts :: StateT Status IO Bool
+trackingAttempts = do
+    Status { _importErrorMode } <- State.get
+    return (_importErrorMode == CollectErrors)
+
 -- | Remember a local import that resolution tried.  'StateT' restores the
 --   previous state when an import throws, so a failed attempt has to be
 --   recorded again by the handler that catches it.
 rememberAttempted :: Chained -> StateT Status IO ()
-rememberAttempted child =
-    State.modify' $ \status@Status { _attemptedImports = tried } ->
-        status { _attemptedImports = child : tried }
+rememberAttempted child = do
+    track <- trackingAttempts
+    when track $
+        State.modify' $ \status@Status { _attemptedImports = tried } ->
+            status { _attemptedImports = child : tried }
 
 -- | Re-record every import named by a collected resolution failure.
 rememberMissingAttempts :: [SomeException] -> StateT Status IO ()
-rememberMissingAttempts =
-    mapM_ (mapM_ rememberAttempted . attemptedFromException)
+rememberMissingAttempts exceptions = do
+    track <- trackingAttempts
+    when track $
+        mapM_ (mapM_ rememberAttempted . attemptedFromException) exceptions
 
 -- | Imports named by a resolution exception, including nested alternatives.
 attemptedFromException :: SomeException -> [Chained]
@@ -499,17 +511,19 @@ attemptedFromException exception =
                         []
 
 rememberNotedImport :: Expr Src Import -> StateT Status IO ()
-rememberNotedImport expr =
-    case Core.shallowDenote expr of
-        Embed imp -> do
-            Status { _stack } <- State.get
-            child <- chainImportQuietly (NonEmpty.head _stack) imp
-            rememberAttempted child
-        ImportAlt left right -> do
-            rememberNotedImport left
-            rememberNotedImport right
-        _ ->
-            return ()
+rememberNotedImport expr = do
+    track <- trackingAttempts
+    when track $
+        case Core.shallowDenote expr of
+            Embed imp -> do
+                Status { _stack } <- State.get
+                child <- chainImportQuietly (NonEmpty.head _stack) imp
+                rememberAttempted child
+            ImportAlt left right -> do
+                rememberNotedImport left
+                rememberNotedImport right
+            _ ->
+                return ()
 
 -- | Record whether this tree needs @?@ path tracking, then resolve it.
 resolveTracked
