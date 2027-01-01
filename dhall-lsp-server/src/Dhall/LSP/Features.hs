@@ -351,8 +351,14 @@ locateField expr path = go (Names []) expr path
         go ctx inner remaining
     go ctx (Core.Let Binding { Core.bindingSrc0 = before, Core.variable = boundName, Core.bindingSrc1 = after, Core.value = letValue } body) remaining =
         go (bindName boundName (Just (letValue, binderSrc before after boundName)) ctx) body remaining
+    go ctx (Core.Lam _ FunctionBinding { functionBindingVariable = x } body) remaining =
+        go (bindName x Nothing ctx) body remaining
+    go ctx (Core.Pi _ x _ body) remaining =
+        go (bindName x Nothing ctx) body remaining
     go ctx (Core.Annot inner _) remaining =
         go ctx inner remaining
+    go ctx (Core.Field base (FieldSelection _ fieldLabel _)) remaining =
+        go ctx base (fieldLabel : remaining)
     go ctx (Core.RecordLit fields) (fieldLabel : rest) =
         case DMap.lookup fieldLabel fields of
             Just RecordField { recordFieldSrc0 = Just Src { srcEnd = labelStart }, recordFieldValue = fieldValue, recordFieldSrc1 = Just Src { srcStart = labelEnd } } ->
@@ -638,7 +644,8 @@ symbolsHandler =
     LSP.requestHandler SMethod_TextDocumentDocumentSymbol \request respond ->
         handleErrorWithDefault respond (InR (InR J.Null)) do
             let docUri = request ^. params . textDocument . uri
-            (txt, remap) <- sourceForNav docUri =<< readUri docUri
+            current <- readUri docUri
+            (txt, remap) <- sourceForNav docUri current
             backend <- askParserImplementation
             let infos =
                     [ J.SymbolInformation
@@ -650,7 +657,7 @@ symbolsHandler =
                         , _containerName = Nothing
                         }
                     | ScopeFragment _ (NameDeclaration (NameDecl src boundName _)) <- sites backend txt
-                    , Just range_ <- [currentRange txt txt remap src]
+                    , Just range_ <- [currentRange txt current remap src]
                     ]
             respond (Right (InL infos))
 
@@ -795,13 +802,14 @@ semanticTokensHandler =
     LSP.requestHandler SMethod_TextDocumentSemanticTokensFull \request respond ->
         handleErrorWithDefault respond (InR J.Null) do
             let docUri = request ^. params . textDocument . uri
-            (txt, remap) <- sourceForNav docUri =<< readUri docUri
+            current <- readUri docUri
+            (txt, remap) <- sourceForNav docUri current
             backend <- askParserImplementation
             let encoded =
                     encodeNameTokens
                         [ range_
                         | ScopeFragment src _ <- sites backend txt
-                        , Just range_ <- [currentRange txt txt remap src]
+                        , Just range_ <- [currentRange txt current remap src]
                         ]
                 tokens = J.SemanticTokens { _resultId = Nothing, _data_ = encoded }
             respond (Right (InL tokens))

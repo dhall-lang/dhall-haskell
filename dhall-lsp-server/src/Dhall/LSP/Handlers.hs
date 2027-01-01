@@ -44,7 +44,6 @@ import Dhall.LSP.Backend.Dhall
     , fileIdentifierFromURI
     , identifierChained
     , importDigest
-    , invalidatePath
     , localDependencies
     , localImportPath
     , lookupCachedImport
@@ -232,24 +231,7 @@ filesChanged :: EvaluateSettings -> [Uri] -> HandlerM ()
 filesChanged settings changed = do
     let paths = mapMaybe uriToFilePath changed
     canonical <- liftIO (mapM canonicalLocalPath paths)
-    forM_ (paths ++ canonical) $ \path ->
-        modifySharedCache (invalidateShared (fileIdentifierFromFilePath path))
-    cacheRef <- use importCache
-    shared <- liftIO (IORef.readIORef cacheRef)
-    invalidated <-
-        liftIO $
-            foldM
-                (\acc path -> invalidatePath path acc)
-                (sharedContents shared)
-                (paths ++ canonical)
-    liftIO $
-        IORef.atomicModifyIORef' cacheRef $ \current ->
-            ( current
-                { sharedContents = invalidated
-                , sharedRevision = sharedRevision current + 1
-                }
-            , ()
-            )
+    forM_ (paths ++ canonical) invalidateImportPath
     docs <- use documents
     snaps <- liftIO (readDocuments docs)
     -- A document whose analysis is still running may have read the old file,
@@ -1086,11 +1068,8 @@ diagnoseDocument settings _uri started = do
   -- make sure we don't keep a stale version around
   modifySharedCache (invalidateShared fileIdentifier)
   case uriToFilePath _uri of
-      Just path -> do
-          cache <- readImportCache
-          cache' <- liftIO (invalidatePath path cache)
-          checkoutNow <- checkoutImportCache
-          commitImportCache checkoutNow cache'
+      Just path ->
+          invalidateImportPath path
       Nothing ->
           return ()
   checkout <- checkoutImportCache
@@ -1936,8 +1915,17 @@ executeNormalize settings request respond = do
                     False
         isAlt Core.ImportAlt{} = True
         isAlt _ = False
-    case (parsedCurrent, selectionHasImport) of
-        (Left _, True) ->
+    -- A missing partial document means the imports were not resolved.  The
+    -- fallback path would otherwise normalize the raw selection, including
+    -- an import, even when the buffer still parses.  A syntax error still
+    -- refuses an import in the selection, even if the last good parse loaded.
+    case (parsedCurrent, document, selectionHasImport) of
+        (Left _, _, True) ->
+            throwE
+                ( Warning
+                , "The selection was not normalized because it contains an import that was not resolved."
+                )
+        (_, Nothing, True) ->
             throwE
                 ( Warning
                 , "The selection was not normalized because it contains an import that was not resolved."

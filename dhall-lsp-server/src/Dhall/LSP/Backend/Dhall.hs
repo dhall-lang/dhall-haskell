@@ -19,6 +19,7 @@ module Dhall.LSP.Backend.Dhall (
   emptyCache,
   invalidate,
   invalidatePath,
+  pathIdentifiers,
   mergeCache,
   canonicalLocalPath,
   childImport,
@@ -331,10 +332,11 @@ invalidate (FileIdentifier chained) Cache
 
     keptRefs = Set.fromList (Dhall.Map.elems refs')
 
--- | Drop imports of @path@, matching local files by canonical path so a
---   @~/@ import and a save of the same file are the same dependency.
-invalidatePath :: FilePath -> Cache -> IO Cache
-invalidatePath path cache = do
+-- | Identities that name @path@, including aliases that resolve to the same
+--   canonical file.  The path itself is always included so a later commit
+--   still drops it.
+pathIdentifiers :: FilePath -> Cache -> IO [FileIdentifier]
+pathIdentifiers path cache = do
     canonical <- canonicalLocalPath path
     ids <- fmap concat $ mapM canonicalIds (cacheImports cache)
     let matched =
@@ -342,7 +344,7 @@ invalidatePath path cache = do
             | (chained, resolved) <- ids
             , resolved == canonical
             ]
-    return (foldr invalidate cache (fileIdentifierFromFilePath path : matched))
+    return (fileIdentifierFromFilePath path : matched)
   where
 
     cacheImports Cache { cacheGraph = dependencies, cacheSemantics = sem, cacheAttempted = attempted } =
@@ -362,6 +364,13 @@ invalidatePath path cache = do
             Just getPath -> do
                 resolved <- getPath >>= canonicalLocalPath
                 return [(chained, resolved)]
+
+-- | Drop imports of @path@, matching local files by canonical path so a
+--   @~/@ import and a save of the same file are the same dependency.
+invalidatePath :: FilePath -> Cache -> IO Cache
+invalidatePath path cache = do
+    ids <- pathIdentifiers path cache
+    return (foldr invalidate cache ids)
 
 -- | Combine the cache an analysis built with entries another analysis stored
 --   after this one checked the cache out.  Keys already in @newer@ win.

@@ -38,6 +38,7 @@ import Dhall.LSP.Backend.Dhall
     , identifierChained
     , invalidate
     , mergeCache
+    , pathIdentifiers
     )
 import Dhall.LSP.Backend.Prefix         (BindingKey)
 import Dhall.Parser                     (ParserImplementation (..), Src)
@@ -170,6 +171,7 @@ commitShared CacheCheckout{..} cache' shared
               | (revision, file) <- Map.elems (sharedInvalidated shared)
               , revision > checkoutRevision
               ]
+        , sharedRevision = sharedRevision shared + 1
         }
 
 invalidateShared :: FileIdentifier -> SharedCache -> SharedCache
@@ -182,6 +184,22 @@ invalidateShared file shared =
     }
   where
     revision = sharedRevision shared + 1
+
+-- | Drop every cached identity of @path@, including aliases that resolve to
+--   the same file, and record those identities so a later commit cannot
+--   restore them.  Retries if another writer changed the cache while the
+--   aliases were being resolved.
+invalidatePathShared :: FilePath -> IORef SharedCache -> IO ()
+invalidatePathShared path ref = loop
+  where
+    loop = do
+        shared <- readIORef ref
+        ids <- pathIdentifiers path (sharedContents shared)
+        retry <- atomicModifyIORef' ref $ \current ->
+            if sharedRevision current /= sharedRevision shared
+                then (current, True)
+                else (foldr invalidateShared current ids, False)
+        if retry then loop else return ()
 
 resetShared :: SharedCache -> SharedCache
 resetShared shared = SharedCache emptyCache revision revision Map.empty
@@ -372,6 +390,13 @@ modifySharedCache
 modifySharedCache f = do
     ref <- use importCache
     liftIO (atomicModifyIORef' ref (\shared -> (f shared, ())))
+
+-- | Drop every cached identity of a local file from the shared cache.
+invalidateImportPath
+    :: (MonadIO m, MonadState ServerState m) => FilePath -> m ()
+invalidateImportPath path = do
+    ref <- use importCache
+    liftIO (invalidatePathShared path ref)
 
 commitImportCache
     :: (MonadIO m, MonadState ServerState m) => CacheCheckout -> Cache -> m ()

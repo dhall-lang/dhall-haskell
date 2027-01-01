@@ -69,6 +69,15 @@
   written, including after a later syntax error. A hashed import opens the
   source that was loaded, not a later edit of the live file. Go to
   definition returns when a local import cycle is reached.
+* Saving a file, or changing it on disk, drops every cached identity of that
+  path, including a symlink alias, and records those identities so a later
+  overlapping analysis cannot restore them. Path invalidation keeps cache
+  entries committed while the aliases were resolved. Document symbols and
+  semantic tokens remap surviving ranges after a syntax error. Normalize
+  Selection refuses a selection that contains an import when the document's
+  imports could not be loaded. Go to definition follows a field whose
+  imported value is a projection, and a field of a record produced under a
+  lambda or `forall`.
 * Loading that collects every import error, as the language server and
   `dhall type` do, now reports file, decoding, and HTTP failures against the
   import that raised them and continues with the remaining imports. A

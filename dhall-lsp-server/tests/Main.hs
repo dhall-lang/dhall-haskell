@@ -13,7 +13,7 @@ import Control.Lens                ((^.), set)
 import Control.Monad               (forM_)
 import Control.Monad.IO.Class      (liftIO)
 import Data.Void                   (Void)
-import Data.IORef                  (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef                  (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int                    (Int32)
 import Data.List                   (sort)
 import qualified Data.Set          as Set
@@ -39,9 +39,13 @@ import Language.LSP.Protocol.Types
     , DiagnosticTag (..)
     , DocumentLink (..)
     , DocumentLinkParams (..)
+    , DocumentSymbolParams (..)
     , FoldingRange (..)
     , FoldingRangeParams (..)
     , Hover (..)
+    , SemanticTokens (..)
+    , SemanticTokensParams (..)
+    , SymbolInformation (..)
     , LogMessageParams (LogMessageParams)
     , TextEdit (..)
     , getUri
@@ -104,6 +108,7 @@ import Dhall.LSP.State
     , commitShared
     , emptySharedCache
     , forgetAnalyses
+    , invalidatePathShared
     , invalidateShared
     , lookupDocument
     , newDocuments
@@ -1097,6 +1102,75 @@ analysisSpec =
         committedOver (invalidateShared childId emptySharedCache) `shouldBe` 0
         committedOver (resetShared emptySharedCache) `shouldBe` 0
 
+    it "keeps a symlink alias invalid after an overlapping analysis commits" $
+      withWorkspace "alias-invalidation"
+        [ ("real.dhall", "1\n")
+        , ("parent.dhall", "./link.dhall\n")
+        ] $ \dir -> do
+          createFileLink "real.dhall" (dir </> "link.dhall")
+          Right parsed <- return (Backend.parse HappyParser "./link.dhall\n")
+          negative <- newIORef mempty
+          Right (loaded, _, _, _) <-
+            Backend.loadCollected
+              Dhall.defaultEvaluateSettings
+              Import.AllowRemoteImports
+              (Backend.fileIdentifierFromFilePath (dir </> "parent.dhall"))
+              parsed
+              Backend.emptyCache
+              negative
+          let checkout = checkoutShared emptySharedCache
+              cachedSize shared =
+                Dhall.Map.size . Backend.cachedSemantics . checkoutCache
+                  $ checkoutShared shared
+          cachedSize (commitShared checkout loaded emptySharedCache) `shouldSatisfy` (> 0)
+          ref <- newIORef (commitShared checkout loaded emptySharedCache)
+          invalidatePathShared (dir </> "real.dhall") ref
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared checkout loaded shared, ())
+          committed <- readIORef ref
+          cachedSize committed `shouldBe` 0
+
+    it "keeps a concurrent cache commit across path invalidation" $
+      withWorkspace "concurrent-invalidate"
+        [ ("a.dhall", "1\n")
+        , ("b.dhall", "2\n")
+        ] $ \dir -> do
+          Right parsedA <- return (Backend.parse HappyParser "./a.dhall\n")
+          Right parsedB <- return (Backend.parse HappyParser "./b.dhall\n")
+          negative <- newIORef mempty
+          Right (loadedA, _, _, _) <-
+            Backend.loadCollected
+              Dhall.defaultEvaluateSettings
+              Import.AllowRemoteImports
+              (Backend.fileIdentifierFromFilePath (dir </> "left.dhall"))
+              parsedA
+              Backend.emptyCache
+              negative
+          Right (loadedB, _, _, _) <-
+            Backend.loadCollected
+              Dhall.defaultEvaluateSettings
+              Import.AllowRemoteImports
+              (Backend.fileIdentifierFromFilePath (dir </> "right.dhall"))
+              parsedB
+              Backend.emptyCache
+              negative
+          let checkout = checkoutShared emptySharedCache
+              keys shared =
+                length
+                  ( Dhall.Map.keys . Backend.cachedSemantics . checkoutCache
+                      $ checkoutShared shared
+                  )
+          ref <- newIORef emptySharedCache
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared checkout loadedA shared, ())
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared checkout loadedB shared, ())
+          committed <- readIORef ref
+          keys committed `shouldSatisfy` (>= 2)
+          invalidatePathShared (dir </> "a.dhall") ref
+          remaining <- readIORef ref
+          keys remaining `shouldBe` (keys committed - 1)
+
 typingSpec :: Spec
 typingSpec =
   describe "Typechecking after edits" $ do
@@ -1317,6 +1391,22 @@ importErrorSpec =
           refusal `shouldSatisfy` T.isInfixOf "import"
           unchanged `shouldBe` original
 
+    it "refuses to normalize an import when the imports could not be loaded" $
+      inWorkspace "unresolved-import" [("main.dhall", "./missing.dhall\n")] $ \_ -> do
+        docId@(TextDocumentIdentifier uri_) <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        original <- documentContents docId
+        runCommand
+          "dhall.server.normalize"
+          [ Aeson.toJSON uri_
+          , Aeson.toJSON (Range (Position 0 0) (Position 0 15))
+          ]
+        refusal <- nextShownMessage
+        unchanged <- documentContents docId
+        liftIO $ do
+          refusal `shouldSatisfy` T.isInfixOf "import"
+          unchanged `shouldBe` original
+
 renameSpec :: Spec
 renameSpec =
   describe "Rename" $ do
@@ -1472,6 +1562,87 @@ navigationSpec =
         locations <- definitionLocations docId (Position 2 3)
         liftIO $
           [ start | Location _ (Range start _) <- locations ] `shouldBe` [Position 1 4]
+
+    it "moves document symbols past text added while the file does not parse" $
+      inWorkspace "stale-symbols" [("main.dhall", "let a = 1\nin a\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        replaceDocument docId "(\nlet a = 1\nin a\n"
+        _ <- diagnosticsFor docId
+        rsp <- request LSP.SMethod_TextDocumentDocumentSymbol DocumentSymbolParams
+          { _workDoneToken = Nothing
+          , _partialResultToken = Nothing
+          , _textDocument = docId
+          }
+        let starts = case rsp ^. result of
+              Right (InL infos) ->
+                [ start
+                | info <- infos
+                , _name info == "a"
+                , Location _ (Range start _) <- [_location info]
+                ]
+              _ ->
+                []
+        liftIO $ starts `shouldBe` [Position 1 4]
+
+    it "moves semantic tokens past text added while the file does not parse" $
+      inWorkspace "stale-tokens" [("main.dhall", "let a = 1\nin a\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        replaceDocument docId "(\nlet a = 1\nin a\n"
+        _ <- diagnosticsFor docId
+        rsp <- request LSP.SMethod_TextDocumentSemanticTokensFull SemanticTokensParams
+          { _workDoneToken = Nothing
+          , _partialResultToken = Nothing
+          , _textDocument = docId
+          }
+        let encoded = case rsp ^. result of
+              Right (InL SemanticTokens { _data_ = tokens }) -> tokens
+              _ -> []
+            tokenLines = decodeTokenLines (map fromIntegral encoded)
+        liftIO $ do
+          encoded `shouldSatisfy` (not . null)
+          tokenLines `shouldSatisfy` all (>= 1)
+
+    it "follows a field whose imported value is a projection" $
+      inWorkspace "imported-projection"
+        [ ( "lib.dhall"
+          , "let r =\n      { inner =\n          { field = 1\n          }\n      }\nin  { outer = r.inner }\n"
+          )
+        , ("main.dhall", "(./lib.dhall).outer.field\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          _ <- diagnosticsFor docId
+          locations <- definitionLocations docId (Position 0 22)
+          liftIO $ case locations of
+            [Location target (Range (Position line _) _)] -> do
+              T.unpack (getUri target) `shouldContain` "lib.dhall"
+              line `shouldBe` 2
+            _ -> expectationFailure ("unexpected locations: " <> show locations)
+
+    it "follows a field inside an imported lambda" $
+      inWorkspace "imported-lambda"
+        [ ("lib.dhall", "\\(_ : Bool) ->\n  { field = 1 }\n")
+        , ("main.dhall", "(./lib.dhall).field\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          _ <- diagnosticsFor docId
+          locations <- definitionLocations docId (Position 0 15)
+          liftIO $ case locations of
+            [Location target (Range (Position line _) _)] -> do
+              T.unpack (getUri target) `shouldContain` "lib.dhall"
+              line `shouldBe` 1
+            _ -> expectationFailure ("unexpected locations: " <> show locations)
+
+-- | Absolute lines of semantic tokens encoded as LSP deltas.
+decodeTokenLines :: [Int] -> [Int]
+decodeTokenLines = go 0
+  where
+    go _ [] = []
+    go line (deltaLine : _ : _ : _ : _ : rest) =
+      let line' = line + deltaLine
+      in line' : go line' rest
+    go _ _ = []
 
 hashSpec :: Spec
 hashSpec =
