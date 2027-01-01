@@ -146,6 +146,7 @@ import Unsafe.Coerce                 (unsafeCoerce)
 import System.Directory
     ( XdgDirectory (..)
     , createDirectoryIfMissing
+    , doesFileExist
     , getXdgDirectory
     )
 import System.FilePath               (takeDirectory, takeFileName, (<.>), (</>))
@@ -731,9 +732,10 @@ collectedDiagnostic
     -> FileIdentifier
     -> Cache
     -> Expr Src Import
+    -> Map.Map Import.Chained Import.ResolvedImportSource
     -> Import.CollectedImportError
     -> IO Diagnostic
-collectedDiagnostic docUri txt file cache parsed err =
+collectedDiagnostic docUri txt file cache parsed sources err =
     case reverse (NonEmpty.init stack) of
         [] ->
             return (diagnostic (characterRangeToUtf16 txt (exactRangeFromDhall txt (Import.collectedSrc err))) Nothing)
@@ -750,7 +752,8 @@ collectedDiagnostic docUri txt file cache parsed err =
                                 | Note src (Embed imp) <- universeOf Core.subExpressions parsed
                                 , childImport file cache imp == written
                                 ]
-            nestedUri <- importUri (NonEmpty.head stack)
+            nestedUri <- importUri nested
+            failedAt <- nestedFailedRange sources nested (Import.collectedSrc err)
             let location = case nestedUri of
                     Just uri_ -> Location uri_ (rangeToJSON failedAt)
                     Nothing -> Location docUri (rangeToJSON (characterRangeToUtf16 txt site))
@@ -765,11 +768,7 @@ collectedDiagnostic docUri txt file cache parsed err =
             return (diagnostic (characterRangeToUtf16 txt site) (Just [related]))
   where
     stack = Import.collectedStack err
-
-    -- A span of the file that contains the failing import.  Nested source
-    -- text is not always available here, so parser columns are published
-    -- as-is for that related location.
-    failedAt = rangeFromDhall (Import.collectedSrc err)
+    nested = NonEmpty.head stack
 
     diagnostic range_ _relatedInformation =
         let _range = rangeToJSON range_
@@ -788,6 +787,46 @@ collectedDiagnostic docUri txt file cache parsed err =
         in Diagnostic {..}
 
     chainText chained = pretty (Import.chainedImport chained)
+
+-- | UTF-16 range of a failure inside an imported file.
+--
+--   The collected span is in that file, so the conversion needs the nested
+--   source.  A local file can be read again when the load did not keep its
+--   text, as after a cache hit.
+nestedFailedRange
+    :: Map.Map Import.Chained Import.ResolvedImportSource
+    -> Import.Chained
+    -> Src
+    -> IO Range
+nestedFailedRange sources chained src = do
+    nestedText <- nestedSourceText sources chained
+    return $ case nestedText of
+        Just text ->
+            characterRangeToUtf16 text (exactRangeFromDhall text src)
+        Nothing ->
+            -- Without the nested source, parser columns are the only span
+            -- available.  Tabs and wide characters can shift that range.
+            rangeFromDhall src
+
+-- | Source text of a nested import, from the load or from a local file.
+nestedSourceText
+    :: Map.Map Import.Chained Import.ResolvedImportSource
+    -> Import.Chained
+    -> IO (Maybe Text)
+nestedSourceText sources chained =
+    case Map.lookup chained sources >>= Import.resolvedSourceText of
+        Just text ->
+            return (Just text)
+        Nothing ->
+            case localImportPath chained of
+                Nothing ->
+                    return Nothing
+                Just getPath -> do
+                    path <- getPath
+                    exists <- doesFileExist path
+                    if exists
+                        then Just <$> Text.IO.readFile path
+                        else return Nothing
 
 -- | A semantic-cache entry as text, cut off at @maxOutputSize@.
 renderDecoded :: Int -> Maybe Core.CSEOptions -> Core.Expr Void Void -> Text
@@ -1167,7 +1206,7 @@ diagnoseDocument settings _uri started = do
                           fileIdentifier
                           cache'
               importDiagnostics <- liftIO $
-                  mapM (collectedDiagnostic _uri txt fileIdentifier cache' parsed) collected
+                  mapM (collectedDiagnostic _uri txt fileIdentifier cache' parsed sources) collected
               dependencies <- liftIO $ localDependencies fileIdentifier cache' collected
               let document =
                       PartialDocument resolved (fillImportHoles collected resolved)

@@ -1347,6 +1347,24 @@ importErrorSpec =
             _ ->
               expectationFailure ("unexpected diagnostics: " <> show diagnostics)
 
+    it "locates a nested failure after a tab in the imported file" $
+      inWorkspace "nested-tab"
+        [ ("main.dhall", "let m = ./mid.dhall\nin m\n")
+        , ("mid.dhall", "\t./missing.dhall\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $ case diagnostics of
+            [Diagnostic { _relatedInformation = Just [related] }] -> do
+              let DiagnosticRelatedInformation
+                    (Location nested (Range (Position nestedLine nestedCol) _))
+                    _ = related
+              T.unpack (getUri nested) `shouldContain` "mid.dhall"
+              nestedLine `shouldBe` 0
+              nestedCol `shouldBe` 1
+            _ ->
+              expectationFailure ("unexpected diagnostics: " <> show diagnostics)
+
     it "does not recover a decoding failure with ?" $
       withWorkspace "alt-decode"
         [ ("main.dhall", "./binary.dhall as Text ? \"ok\"\n")

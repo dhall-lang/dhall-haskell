@@ -55,7 +55,9 @@
   depends on an import that did not resolve. Normalize Selection keeps a
   lexical slot for every binder, so `x@1` still refers to the same binding
   when an inner `x` has no type. A selection that contains an unresolved
-  import is refused even when the buffer does not parse.
+  import is refused even when the buffer does not parse. A nested
+  import failure is located in the imported file with the same character
+  offsets as the rest of the editor.
 * Rename in the language server adds or removes `@n` indices so that other
   variables keep their meaning, handles `forall` binders, and refuses a field
   rename that could change the meaning of the file, including a rename
