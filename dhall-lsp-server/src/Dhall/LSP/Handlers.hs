@@ -957,8 +957,9 @@ alignParsedBinds parsed erased =
 
 -- | Check the top-level bindings of a resolved expression, then its body.
 --
---   Also returns the context after each leading binding that checked and has a
---   key, for the next analysis to reuse.
+--   A binding that fails stays in scope, and later bindings that do not use
+--   it are still checked.  Also returns the context after each leading
+--   binding that checked and has a key, for the next analysis to reuse.
 checkLets
     :: FileIdentifier
     -> Cache
@@ -992,7 +993,10 @@ checkLets fileId cache parsedBinds parsedRest previous keys expr holes knownHole
                             || maybe False (containsUnknown knownHoles . snd) holeAnn
                     Nothing ->
                         False
-            if unknownHere
+                usesSkippedHere =
+                    usesSkipped skipped value
+                        || maybe False (usesSkipped skipped . snd) ann
+            if unknownHere || usesSkippedHere
                 then
                     pure (keepName name ann accCtx, False, accPrefix, accErrs, Set.insert name skipped)
                 else do
@@ -1007,7 +1011,8 @@ checkLets fileId cache parsedBinds parsedRest previous keys expr holes knownHole
                             Left err ->
                                 -- Keep the name in scope so later uses do not bind
                                 -- an outer shadow.  Prefer the annotation when it is
-                                -- a type; otherwise keep a slot.
+                                -- a type; otherwise keep a slot.  Later bindings
+                                -- that do not use this name are still checked.
                                 (keepName name ann accCtx, False, accPrefix, err : accErrs, Set.insert name skipped)
     (ctx, _, recorded, errs, skipped) <-
         foldM
@@ -1015,7 +1020,7 @@ checkLets fileId cache parsedBinds parsedRest previous keys expr holes knownHole
             (resumeTypingContext previous (take (length binds) keys), True, [], [], Set.empty)
             (skip (zip4 binds keys parsedBinds (map Just holeBinds ++ repeat Nothing)))
     restErrs <-
-        if null errs && not (containsUnknown knownHoles holeRest) && not (usesSkipped skipped rest)
+        if not (containsUnknown knownHoles holeRest) && not (usesSkipped skipped rest)
             then checkRest cache ctx parsedRest rest
             else pure []
     pure (reverse (restErrs ++ errs), reused ++ reverse recorded)
@@ -1033,15 +1038,27 @@ containsUnknown knownHoles expr =
     holesIn other =
         concatMap holesIn (toListOf Core.subExpressions other)
 
+-- | Whether @expr@ refers to a skipped top-level name.  A nested binder of
+--   the same name hides that outer name.
 usesSkipped :: Set.Set Text -> Expr Src Void -> Bool
-usesSkipped skipped expr =
-    case expr of
-        Core.Note _ child ->
-            usesSkipped skipped child
-        Var (V name _) ->
-            Set.member name skipped
-        other ->
-            any (usesSkipped skipped) (toListOf Core.subExpressions other)
+usesSkipped skipped = go Set.empty
+  where
+    go bound expr =
+        case expr of
+            Core.Note _ child ->
+                go bound child
+            Var (V name _) ->
+                Set.member name skipped && Set.notMember name bound
+            Core.Lam _ Core.FunctionBinding { Core.functionBindingVariable = name, Core.functionBindingAnnotation = typ } body ->
+                go bound typ || go (Set.insert name bound) body
+            Core.Pi _ name typ body ->
+                go bound typ || go (Set.insert name bound) body
+            Core.Let Core.Binding { Core.variable = name, Core.annotation = ann, Core.value = value } body ->
+                maybe False (go bound . snd) ann
+                    || go bound value
+                    || go (Set.insert name bound) body
+            other ->
+                any (go bound) (toListOf Core.subExpressions other)
 
 zip4 :: [a] -> [b] -> [c] -> [d] -> [(a, b, c, d)]
 zip4 (a : as) (b : bs) (c : cs) (d : ds) =

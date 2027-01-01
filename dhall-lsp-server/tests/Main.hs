@@ -1237,6 +1237,24 @@ typingSpec =
             map _source diagnostics `shouldSatisfy` (elem (Just "Dhall.Import"))
             map _source diagnostics `shouldSatisfy` (elem (Just "Dhall.TypeCheck"))
 
+    it "reports a later independent type error after an earlier binding fails" $
+      inWorkspace "later-type-error"
+        [("main.dhall", "let a = True + 1\nlet b = 1 + \"x\"\nin b\n")] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $
+            length [ () | Diagnostic { _source = Just "Dhall.TypeCheck" } <- diagnostics ]
+              `shouldBe` 2
+
+    it "still checks a later binding whose inner name shadows a failed let" $
+      inWorkspace "later-shadow"
+        [("main.dhall", "let a = True + 1\nlet b = \\(a : Natural) -> a + \"x\"\nin b\n")] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $
+            length [ () | Diagnostic { _source = Just "Dhall.TypeCheck" } <- diagnostics ]
+              `shouldBe` 2
+
     it "rechecks later bindings when the first one changes type" $
       inWorkspace "first-binding" [("main.dhall", "let a = 1\nlet b = a + 1\nin b\n")] $ \_ -> do
         docId <- openDoc "main.dhall" "dhall"
