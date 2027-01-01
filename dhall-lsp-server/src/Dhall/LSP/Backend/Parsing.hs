@@ -28,6 +28,7 @@ import Dhall.Parser
 import Dhall.Parser.Expression (importHash_, importType_, localOnly)
 import Dhall.Parser.Token      hiding (text)
 import Dhall.Pretty ( ChooseCharacterSet(Specify) )   
+import Dhall.Scope             (forallNameSrc)
 import Text.Megaparsec
     ( SourcePos (..)
     , anySingle
@@ -125,19 +126,7 @@ getLamIdentifier (Src left _ text) =
 
 -- | Cf. `getLetIdentifier`.
 getForallIdentifier :: Src -> Maybe Src
-getForallIdentifier (Src left _ text) =
-  Megaparsec.parseMaybe (unParser parseLetIdentifier) text
-  where parseLetIdentifier = do
-          setSourcePos left
-          _ <- _forall
-          whitespace
-          _openParens
-          whitespace
-          begin <- Megaparsec.getSourcePos
-          (tokens, _) <- Megaparsec.match label
-          end <- Megaparsec.getSourcePos
-          _ <- Megaparsec.takeRest
-          return (Src begin end tokens)
+getForallIdentifier = forallNameSrc
 
 -- | Given an Src of a import expression return the Src containing the hash
 --   annotation. If the import does not have a hash annotation return a 0-length

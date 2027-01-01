@@ -38,6 +38,7 @@ import qualified Dhall.Import as Import
 import qualified Dhall.Map    as Map
 import Dhall.LSP.Backend.Diagnostics
     ( Range (..)
+    , parserRangeToCharacter
     , positionFromMegaparsec
     , positionToOffset
     , rangeFromDhall
@@ -46,7 +47,6 @@ import Dhall.LSP.Backend.Diagnostics
 import Dhall.LSP.Backend.Parsing     (getImportHash)
 import Dhall.LSP.Backend.Prefix      (singleCodeImport)
 import Dhall.Parser                  (Src (..))
-
 
 import qualified Data.Text as Text
 
@@ -128,8 +128,8 @@ stripHash :: Import -> Import
 stripHash (Import (ImportHashed _ importType) mode) =
   Import (ImportHashed Nothing importType) mode
 
-getImportHashPosition :: Src -> Maybe Range
-getImportHashPosition src@(Src left _ text)  = do
+getImportHashPosition :: Text -> Src -> Maybe Range
+getImportHashPosition txt src@(Src left _ text) = do
   Src left' right' _ <- getImportHash src
   let p0 = positionFromMegaparsec left
 
@@ -141,10 +141,10 @@ getImportHashPosition src@(Src left _ text)  = do
   -- sanitise the end point
   let Range _ right'' = rangeFromDhall (Src left right' text)
 
-  return (Range left'' right'')
+  return (parserRangeToCharacter txt (Range left'' right''))
 
-getAllImportsWithHashPositions :: Expr Src Import -> [(Import, Range)]
-getAllImportsWithHashPositions expr =
+getAllImportsWithHashPositions :: Text -> Expr Src Import -> [(Import, Range)]
+getAllImportsWithHashPositions txt expr =
   [ (i, range) |
     Note src (Embed i) <- universeOf subExpressions expr,
-    Just range <- [getImportHashPosition src] ]
+    Just range <- [getImportHashPosition txt src] ]

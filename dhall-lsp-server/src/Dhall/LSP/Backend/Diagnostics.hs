@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP             #-}
 {-# LANGUAGE RecordWildCards #-}
 
 module Dhall.LSP.Backend.Diagnostics
@@ -12,6 +13,14 @@ module Dhall.LSP.Backend.Diagnostics
   , positionToOffset
   , Range(..)
   , rangeFromDhall
+  , exactRangeFromDhall
+  , tightRangeFromDhall
+  , characterRangeToUtf16
+  , utf16PositionToCharacter
+  , utf16RangeToCharacter
+  , parserPositionToCharacter
+  , parserRangeToCharacter
+  , sourcePosToOffset
   , stripTrailingComments
   , subtractPosition
   , clipUserText
@@ -25,6 +34,7 @@ import Dhall.Core
     , subExpressions
     )
 import Dhall.Parser    (SourcedException (..), Src (..), unwrap)
+import Text.Megaparsec.Pos (SourcePos (..), unPos)
 import Dhall.TypeCheck
     ( DetailedTypeError (..)
     , ErrorMessages (..)
@@ -48,6 +58,9 @@ import qualified Dhall.Pretty
 import qualified Dhall.TypeCheck           as TypeCheck
 import qualified Prettyprinter.Render.Text as Pretty.Text
 import qualified Text.Megaparsec           as Megaparsec
+#if MIN_VERSION_megaparsec(9,7,0)
+import qualified Text.Megaparsec.Unicode   as Unicode
+#endif
 
 -- | A (line, col) pair representing a position in a source file; 0-based.
 type Position = (Int, Int)
@@ -312,12 +325,124 @@ offsetToPosition :: Text -> Int -> Position
 offsetToPosition txt off = (length ls - 1, Text.length (NonEmpty.last ls))
   where ls = lines' (Text.take off txt)
 
+-- | Character range of the tight parser span of @src@.  Trailing whitespace
+--   and comments are dropped, matching 'rangeFromDhall'.
+tightRangeFromDhall :: Text -> Src -> Range
+tightRangeFromDhall text = parserRangeToCharacter text . rangeFromDhall
+
+-- | Range of @src@ using the token text as written, including @--@ inside a
+--   dashed name.  Columns are character offsets, not tab-expanded parser
+--   columns.
+exactRangeFromDhall :: Text -> Src -> Range
+exactRangeFromDhall text Src{..} =
+    Range (offsetToPosition text start) (offsetToPosition text end)
+  where
+    start = sourcePosToOffset text srcStart
+    end = start + Text.length srcText
+
+-- | Offset of a Megaparsec position, counting a tab as one character.
+sourcePosToOffset :: Text -> SourcePos -> Int
+sourcePosToOffset text pos =
+    positionToOffset text (line, charCol)
+  where
+    line = unPos (sourceLine pos) - 1
+    parserCol = unPos (sourceColumn pos)
+    row = case drop line (Text.splitOn "\n" text) of
+        current : _ -> current
+        [] -> ""
+    charCol = parserColumnToChar row parserCol
+
+parserColumnToChar :: Text -> Int -> Int
+parserColumnToChar row parserCol = go 0 1 (Text.unpack row)
+  where
+    go chars expanded remaining
+        | expanded >= parserCol = chars
+        | otherwise =
+            case remaining of
+                [] ->
+                    chars
+                '\t' : rest ->
+                    let next = ((expanded - 1) `div` 8 + 1) * 8 + 1
+                    in go (chars + 1) next rest
+                c : rest ->
+                    go (chars + 1) (expanded + columnWidth c) rest
+
+    -- Megaparsec 9.7 counts a wide character as two columns.
+#if MIN_VERSION_megaparsec(9,7,0)
+    columnWidth c =
+        if Unicode.isWideChar c then 2 else 1
+#else
+    columnWidth _ = 1
+#endif
+
+-- | Convert a 0-based parser position to a character position.
+parserPositionToCharacter :: Text -> Position -> Position
+parserPositionToCharacter text (line, col) =
+    (line, parserColumnToChar row (col + 1))
+  where
+    row = case drop line (Text.splitOn "\n" text) of
+        current : _ -> current
+        [] -> ""
+
+-- | Convert a parser-column range to character offsets.
+parserRangeToCharacter :: Text -> Range -> Range
+parserRangeToCharacter text (Range start end) =
+    Range (parserPositionToCharacter text start) (parserPositionToCharacter text end)
+
+-- | Convert a character range to LSP UTF-16 positions.
+characterRangeToUtf16 :: Text -> Range -> Range
+characterRangeToUtf16 text (Range start end) =
+    Range (characterToUtf16 text start) (characterToUtf16 text end)
+
+characterToUtf16 :: Text -> Position -> Position
+characterToUtf16 text (line, col) =
+    (line, utf16Length (Text.take col row))
+  where
+    row = case drop line (Text.splitOn "\n" text) of
+        current : _ -> current
+        [] -> ""
+
+-- | Convert an LSP UTF-16 position to a character position.
+utf16PositionToCharacter :: Text -> Position -> Position
+utf16PositionToCharacter text (line, utf16Col) =
+    (line, utf16ToChars row utf16Col)
+  where
+    row = case drop line (Text.splitOn "\n" text) of
+        current : _ -> current
+        [] -> ""
+
+-- | Convert an LSP UTF-16 range to character offsets.
+utf16RangeToCharacter :: Text -> Range -> Range
+utf16RangeToCharacter text (Range start end) =
+    Range (utf16PositionToCharacter text start) (utf16PositionToCharacter text end)
+
+utf16Length :: Text -> Int
+utf16Length = Text.foldl' (\n c -> n + charUtf16Width c) 0
+
+utf16ToChars :: Text -> Int -> Int
+utf16ToChars text target = go 0 0 (Text.unpack text)
+  where
+    go chars units remaining
+        | units >= target = chars
+        | otherwise =
+            case remaining of
+                [] ->
+                    chars
+                c : rest ->
+                    go (chars + 1) (units + charUtf16Width c) rest
+
+charUtf16Width :: Char -> Int
+charUtf16Width c
+    | fromEnum c > 0xFFFF = 2
+    | otherwise = 1
+
 -- | Collect all `Embed` constructors (i.e. imports if the expression has type
 --   `Expr Src Import`) wrapped in a Note constructor and return them together
---   with their associated range in the source code.
-embedsWithRanges :: Expr Src a -> [(Range, a)]
-embedsWithRanges =
-  map (\(src, a) -> (rangeFromDhall . getImportLink $ src, a)) . execWriter . go
+--   with their associated range in the source code.  Columns are character
+--   offsets.
+embedsWithRanges :: Text -> Expr Src a -> [(Range, a)]
+embedsWithRanges text =
+  map (\(src, a) -> (exactRangeFromDhall text (getImportLink src), a)) . execWriter . go
   where go :: Expr Src a -> Writer [(Src, a)] ()
         go (Note src (Embed a)) = tell [(src, a)]
         go expr = mapM_ go (toListOf subExpressions expr)

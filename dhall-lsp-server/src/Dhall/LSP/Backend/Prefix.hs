@@ -1,32 +1,26 @@
+-- | Reuse of typing contexts for top-level @let@ bindings that an edit did not
+--   change.
 module Dhall.LSP.Backend.Prefix
-    ( bindingValueKeys
+    ( BindingKey
+    , bindingKeys
+    , reusablePrefix
     , resumeTypingContext
     , singleCodeImport
-    , topLevelPrefixLength
     , topLets
-    , valueSourceKey
     ) where
 
-import Data.Text (Text)
-import Data.Void (Void)
+import Data.Foldable (toList)
+import Data.Text     (Text)
 
 import Dhall.Core
-    ( Binding (..)
-    , Expr (..)
+    ( Expr (..)
     , Import
-    , denote
     )
-import Dhall.Parser (Src (..))
+import Dhall.Crypto    (SHA256Digest)
+import Dhall.Parser    (Src (..))
 import Dhall.TypeCheck (TypingContext, emptyTypingContext)
 
-import Dhall.LSP.Backend.Diagnostics
-    ( Range (..)
-    , positionToOffset
-    , rangeFromDhall
-    )
-
 import qualified Dhall.Core as Core
-import qualified Data.Text as Text
 
 -- | Top-level @let@ bindings and the remaining expression.
 topLets
@@ -38,76 +32,55 @@ topLets (Core.Let Core.Binding { Core.variable = name, Core.annotation = ann, Co
     in ((name, ann, value) : binds, rest)
 topLets expr = ([], expr)
 
--- | Source text of a binding value from the file buffer (when annotated).
-valueSourceKey :: Text -> Expr Src a -> Text
-valueSourceKey file expr =
-    case expr of
-        Note src _ ->
-            let Range left right = rangeFromDhall src
-                from = positionToOffset file left
-                to = positionToOffset file right
-            in Text.take (max 0 (to - from)) (Text.drop from file)
-        _ ->
-            ""
+-- | Everything a top-level binding was type-checked from, apart from the
+--   bindings before it: its source text and the contents of its imports.
+data BindingKey = BindingKey
+    { _keyName :: Text
+    , _keyAnnotation :: Maybe Text
+    , _keyValue :: Text
+    , _keyImports :: [SHA256Digest]
+    } deriving (Eq, Show)
 
--- | Keys for each top-level binding in a parsed file.
-bindingValueKeys :: Text -> Expr Src a -> [Text]
-bindingValueKeys file expr =
-    [ valueSourceKey file value | (_, _, value) <- fst (topLets expr) ]
+-- | One key for each top-level binding of a parsed file.  'Nothing' when the
+--   contents of an import the binding names are not known, so nothing typed
+--   from that binding can be reused.
+bindingKeys
+    :: (Import -> Maybe SHA256Digest) -> Expr Src Import -> [Maybe BindingKey]
+bindingKeys digestOf expr =
+    [ BindingKey name
+        <$> traverse (sourceOf . snd) annotation
+        <*> sourceOf value
+        <*> traverse digestOf (foldMap (toList . snd) annotation ++ toList value)
+    | (name, annotation, value) <- fst (topLets expr)
+    ]
+  where
+    sourceOf (Note src _) = Just (srcText src)
+    sourceOf _ = Nothing
 
--- | How many leading top-level bindings match the previous analysis snapshot.
-topLevelPrefixLength
-    :: [Text]
-    -> [Text]
-    -> [Text]
-    -> [Core.Expr Void Void]
-    -> [(Text, Maybe (Maybe Src, Expr Src Void), Expr Src Void)]
-    -> Int
-topLevelPrefixLength prevNames prevKeys currentKeys prevValues binds =
-    if useKeys prevNames prevKeys currentKeys
-        then
-            length
-                [ ()
-                | (i, ((name, _, _), key)) <- zip [0 ..] (zip binds currentKeys)
-                , i < length prevNames
-                , i < length prevKeys
-                , name == prevNames !! i
-                , key == prevKeys !! i
-                ]
-        else
-            length
-                [ ()
-                | (i, (name, _, value)) <- zip [0 ..] binds
-                , i < length prevNames
-                , i < length prevValues
-                , name == prevNames !! i
-                , (denote value :: Core.Expr Void Void) == prevValues !! i
-                ]
+-- | The leading entries of the previous analysis whose bindings are unchanged.
+--   A context depends on every binding before it, so the first change ends the
+--   prefix.
+reusablePrefix
+    :: [(BindingKey, TypingContext Src)]
+    -> [Maybe BindingKey]
+    -> [(BindingKey, TypingContext Src)]
+reusablePrefix previous current =
+    map fst (takeWhile unchanged (zip previous current))
+  where
+    unchanged ((old, _), new) = Just old == new
 
-useKeys :: [Text] -> [Text] -> [Text] -> Bool
-useKeys prevNames prevKeys currentKeys =
-    not (null prevKeys)
-        && length prevKeys == length prevNames
-        && length currentKeys == length prevNames
+-- | Typing context after the longest unchanged top-level @let@ prefix.
+resumeTypingContext
+    :: [(BindingKey, TypingContext Src)]
+    -> [Maybe BindingKey]
+    -> TypingContext Src
+resumeTypingContext previous current =
+    case reverse (reusablePrefix previous current) of
+        (_, context) : _ -> context
+        [] -> emptyTypingContext
 
 -- | A binding value that is only a code import (modulo source notes).
 singleCodeImport :: Expr Src Import -> Maybe Import
 singleCodeImport (Note _ child) = singleCodeImport child
 singleCodeImport (Embed imp) = Just imp
 singleCodeImport _ = Nothing
-
--- | Typing context after the longest unchanged top-level @let@ prefix.
-resumeTypingContext
-    :: [Text]
-    -> [Text]
-    -> [Text]
-    -> [Core.Expr Void Void]
-    -> [TypingContext Src]
-    -> Expr Src Void
-    -> TypingContext Src
-resumeTypingContext prevNames prevKeys currentKeys prevValues prevCtxs expr =
-    let (binds, _) = topLets expr
-        k = topLevelPrefixLength prevNames prevKeys currentKeys prevValues binds
-    in case k of
-        0 -> emptyTypingContext
-        n -> prevCtxs !! (n - 1)

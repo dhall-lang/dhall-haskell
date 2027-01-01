@@ -8,12 +8,15 @@
 
 import Control.Applicative ((<|>))
 import Control.Applicative.Combinators (skipManyTill)
-import Control.Exception           (SomeException, try)
+import Control.Exception           (SomeException, bracket, bracket_, try)
 import Control.Lens                ((^.), set)
+import Control.Monad               (forM_)
 import Control.Monad.IO.Class      (liftIO)
 import Data.Void                   (Void)
-import Data.IORef                  (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef                  (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int                    (Int32)
+import Data.List                   (sort)
+import qualified Data.Set          as Set
 import Data.Maybe                  (fromJust, isJust)
 import Data.Time.Clock             (diffUTCTime, getCurrentTime)
 import Language.LSP.Protocol.Types
@@ -25,14 +28,24 @@ import Language.LSP.Protocol.Types
     , Command (..)
     , CompletionItem (..)
     , Diagnostic (..)
+    , DiagnosticRelatedInformation (DiagnosticRelatedInformation)
+    , DidSaveTextDocumentParams (..)
+    , PublishDiagnosticsParams (..)
+    , RenameParams (..)
+    , ShowDocumentParams (..)
+    , uriToFilePath
     , ExecuteCommandParams (..)
     , DiagnosticSeverity (..)
     , DiagnosticTag (..)
     , DocumentLink (..)
     , DocumentLinkParams (..)
+    , DocumentSymbolParams (..)
     , FoldingRange (..)
     , FoldingRangeParams (..)
     , Hover (..)
+    , SemanticTokens (..)
+    , SemanticTokensParams (..)
+    , SymbolInformation (..)
     , LogMessageParams (LogMessageParams)
     , TextEdit (..)
     , getUri
@@ -86,8 +99,22 @@ import Data.Default               (def)
 import Dhall.LSP.Backend.Diagnostics (clipUserText, stripTrailingComments)
 import Dhall.LSP.Backend.Typing (scopedNormalize)
 import Dhall.LSP.State
-    ( ServerConfig (..)
+    ( CacheCheckout (..)
+    , ServerConfig (..)
+    , beginAnalysis
+    , checkoutShared
+    , closeDocument
+    , commitAnalysis
+    , commitShared
+    , emptySharedCache
+    , forgetAnalyses
+    , invalidatePathShared
+    , invalidateShared
+    , lookupDocument
+    , newDocuments
     , parserImplementationFromConfig
+    , resetShared
+    , snapGeneration
     )
 import Dhall.Parser
     ( ParserImplementation (HappyParser, MegaparsecParser)
@@ -103,12 +130,14 @@ import qualified Dhall.LSP.Handlers      as Handlers
 import qualified Dhall.Map
 import System.Directory
     ( createDirectoryIfMissing
+    , createFileLink
     , getTemporaryDirectory
     , removePathForcibly
     )
-import System.FilePath                   ((</>))
+import System.FilePath                   (takeDirectory, (</>))
 import Dhall.Pretty               (CharacterSet (..), ChooseCharacterSet (..))
-import System.Environment          (setEnv)
+import System.Environment          (lookupEnv, setEnv, unsetEnv)
+import System.IO                   (IOMode (WriteMode), hPutStr, withBinaryFile)
 import qualified Data.Text       as T
 import qualified GHC.IO.Encoding
 import qualified Language.LSP.Protocol.Capabilities
@@ -245,6 +274,12 @@ hoveringSpec dir =
         _ <- waitForDiagnosticsSource "Dhall.Import"
         hover <- getHover docId (Position 2 5)
         liftIO $ hoverText hover `shouldBe` "Type"
+    it "reports a type after a tab" $
+      inWorkspace "hover-tab" [("main.dhall", "\tlet x = 1\nin x\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        hover <- getHover docId (Position 0 5)
+        liftIO $ hoverText hover `shouldBe` "Natural"
 
 hoverContents :: Maybe Hover -> T.Text
 hoverContents Nothing = error "no hover"
@@ -865,6 +900,12 @@ main = do
   documentLink <- testSpec "Document links" documentLinkSpec
   logging <- testSpec "Logging" loggingSpec
   cacheReuse <- testSpec "Collected load cache" cacheReuseSpec
+  analysis <- testSpec "Analysis" analysisSpec
+  typing <- testSpec "Typing" typingSpec
+  importErrors <- testSpec "Import errors" importErrorSpec
+  renaming <- testSpec "Rename" renameSpec
+  navigation <- testSpec "Navigation" navigationSpec
+  hashes <- testSpec "Hashes" hashSpec
   defaultMain
     ( testGroup "Tests"
         [ diagnostics,
@@ -885,9 +926,883 @@ main = do
           clipText,
           documentLink,
           logging,
-          cacheReuse
+          cacheReuse,
+          analysis,
+          typing,
+          importErrors,
+          renaming,
+          navigation,
+          hashes
         ]
     )
+
+-- | A fresh temporary directory holding @files@, removed afterwards.
+withWorkspace :: String -> [(FilePath, String)] -> (FilePath -> IO a) -> IO a
+withWorkspace name files action = do
+  tmp <- getTemporaryDirectory
+  let dir = tmp </> ("dhall-lsp-" <> name)
+  bracket_
+    (do removePathForcibly dir
+        forM_ files $ \(file, contents) -> do
+          createDirectoryIfMissing True (takeDirectory (dir </> file))
+          writeFile (dir </> file) contents)
+    (removePathForcibly dir)
+    (action dir)
+
+inWorkspace :: String -> [(FilePath, String)] -> (FilePath -> Session a) -> IO a
+inWorkspace name files session =
+  withWorkspace name files $ \dir -> runInDirectory dir (session dir)
+
+-- | A session that also sees @window/showMessage@, which lsp-test drops by
+--   default.
+runInDirectory :: FilePath -> Session a -> IO a
+runInDirectory =
+  runSessionWithConfig
+    (defaultConfig { ignoreLogNotifications = False })
+    "dhall-lsp-server"
+    fullLatestClientCaps
+
+-- | Keep the server's caches and source copies inside @dir@.
+withCacheHome :: FilePath -> IO a -> IO a
+withCacheHome dir action =
+  bracket
+    (lookupEnv "XDG_CACHE_HOME" <* setEnv "XDG_CACHE_HOME" (dir </> "cache"))
+    (maybe (unsetEnv "XDG_CACHE_HOME") (setEnv "XDG_CACHE_HOME"))
+    (const action)
+
+replaceDocument :: TextDocumentIdentifier -> T.Text -> Session ()
+replaceDocument docId text =
+  changeDoc docId
+#if MIN_VERSION_lsp_types(2,2,0)
+    [TextDocumentContentChangeEvent (InR (TextDocumentContentChangeWholeDocument text))]
+#else
+    [TextDocumentContentChangeEvent (InR (#text .== text))]
+#endif
+
+-- | The next diagnostics published for a document.
+diagnosticsFor :: TextDocumentIdentifier -> Session [Diagnostic]
+diagnosticsFor docId@(TextDocumentIdentifier uri_) = do
+  notification <- skipManyTill anyMessage (message LSP.SMethod_TextDocumentPublishDiagnostics)
+  let PublishDiagnosticsParams published _ diagnostics = notification ^. LSP.Lens.params
+  if published == uri_
+    then return diagnostics
+    else diagnosticsFor docId
+
+-- | The next message the server shows.  The LSP library's own complaint that
+--   the client has no configuration is skipped.
+nextShownMessage :: Session T.Text
+nextShownMessage = do
+  notification <- skipManyTill anyMessage (message LSP.SMethod_WindowShowMessage)
+  let ShowMessageParams _ text = notification ^. LSP.Lens.params
+  if "LSP: " `T.isPrefixOf` text
+    then nextShownMessage
+    else return text
+
+runCommand :: T.Text -> [Aeson.Value] -> Session ()
+runCommand name arguments_ = do
+  _ <- sendRequest LSP.SMethod_WorkspaceExecuteCommand
+        (ExecuteCommandParams Nothing name (Just arguments_))
+  return ()
+
+startOfDocument :: TextDocumentIdentifier -> TextDocumentPositionParams
+startOfDocument docId =
+  TextDocumentPositionParams { _textDocument = docId, _position = Position 0 0 }
+
+definitionLocations :: TextDocumentIdentifier -> Position -> Session [Location]
+definitionLocations docId position_ = do
+  found <- getDefinitions docId position_
+  return $ case found of
+    InL (Definition (InL location)) -> [location]
+    InL (Definition (InR locations)) -> locations
+    _ -> []
+
+semanticHash :: T.Text -> IO T.Text
+semanticHash source = do
+  normalForm <- Dhall.inputExpr source
+  return $
+    Import.hashExpressionToCode
+      (Dhall.Core.alphaNormalize (Dhall.Core.denote normalForm))
+
+analysisSpec :: Spec
+analysisSpec =
+  describe "Versioned analysis" $ do
+    let uri_ = Uri "file:///analysis.dhall"
+        publishTo ran snap = do
+          modifyIORef' ran (+ (1 :: Int))
+          return snap
+
+    it "drops an analysis that a later one has overtaken" $ do
+      documents <- newDocuments
+      ran <- newIORef 0
+      older <- beginAnalysis documents uri_ (Just 1) "1"
+      newer <- beginAnalysis documents uri_ (Just 2) "2"
+      commitAnalysis documents uri_ older (publishTo ran)
+      readIORef ran >>= (`shouldBe` 0)
+      commitAnalysis documents uri_ newer (publishTo ran)
+      readIORef ran >>= (`shouldBe` 1)
+
+    it "drops an analysis of a document that was closed and reopened" $ do
+      documents <- newDocuments
+      ran <- newIORef 0
+      beforeClose <- beginAnalysis documents uri_ (Just 1) "1"
+      closeDocument documents uri_ (return ())
+      _ <- beginAnalysis documents uri_ (Just 1) "1"
+      commitAnalysis documents uri_ beforeClose (publishTo ran)
+      readIORef ran >>= (`shouldBe` 0)
+
+    it "revokes a running analysis when earlier products are forgotten" $ do
+      documents <- newDocuments
+      ran <- newIORef 0
+      started <- beginAnalysis documents uri_ (Just 1) "1"
+      forgetAnalyses documents
+      commitAnalysis documents uri_ started (publishTo ran)
+      readIORef ran >>= (`shouldBe` 0)
+      current <- lookupDocument documents uri_
+      fmap snapGeneration current `shouldSatisfy` maybe False (> snapGeneration started)
+
+    it "keeps cache entries committed by an overlapping analysis" $
+      withWorkspace "merge-cache" [("a.dhall", "1\n"), ("b.dhall", "2\n")] $ \dir -> do
+        Right parsedA <- return (Backend.parse HappyParser "./a.dhall\n")
+        Right parsedB <- return (Backend.parse HappyParser "./b.dhall\n")
+        negative <- newIORef mempty
+        Right (loadedA, _, _, _) <-
+          Backend.loadCollected
+            Dhall.defaultEvaluateSettings
+            Import.AllowRemoteImports
+            (Backend.fileIdentifierFromFilePath (dir </> "left.dhall"))
+            parsedA
+            Backend.emptyCache
+            negative
+        Right (loadedB, _, _, _) <-
+          Backend.loadCollected
+            Dhall.defaultEvaluateSettings
+            Import.AllowRemoteImports
+            (Backend.fileIdentifierFromFilePath (dir </> "right.dhall"))
+            parsedB
+            Backend.emptyCache
+            negative
+        let checkout = checkoutShared emptySharedCache
+            afterA = commitShared checkout loadedA emptySharedCache
+            afterBoth = commitShared checkout loadedB afterA
+            keys = Dhall.Map.keys . Backend.cachedSemantics . checkoutCache . checkoutShared
+        length (keys afterBoth) `shouldSatisfy` (>= 2)
+
+    it "does not bring back imports dropped during an analysis" $
+      withWorkspace "resurrection" [("child.dhall", "1\n")] $ \dir -> do
+        Right parsed <- return (Backend.parse HappyParser "./child.dhall\n")
+        negative <- newIORef mempty
+        Right (loaded, _, _, _) <-
+          Backend.loadCollected
+            Dhall.defaultEvaluateSettings
+            Import.AllowRemoteImports
+            (Backend.fileIdentifierFromFilePath (dir </> "parent.dhall"))
+            parsed
+            Backend.emptyCache
+            negative
+        let childId = Backend.fileIdentifierFromFilePath (dir </> "child.dhall")
+            checkout = checkoutShared emptySharedCache
+            committedOver shared =
+              Dhall.Map.size . Backend.cachedSemantics . checkoutCache
+                $ checkoutShared (commitShared checkout loaded shared)
+        committedOver emptySharedCache `shouldSatisfy` (> 0)
+        committedOver (invalidateShared childId emptySharedCache) `shouldBe` 0
+        committedOver (resetShared emptySharedCache) `shouldBe` 0
+
+    it "keeps a symlink alias invalid after an overlapping analysis commits" $
+      withWorkspace "alias-invalidation"
+        [ ("real.dhall", "1\n")
+        , ("parent.dhall", "./link.dhall\n")
+        ] $ \dir -> do
+          createFileLink "real.dhall" (dir </> "link.dhall")
+          Right parsed <- return (Backend.parse HappyParser "./link.dhall\n")
+          negative <- newIORef mempty
+          Right (loaded, _, _, _) <-
+            Backend.loadCollected
+              Dhall.defaultEvaluateSettings
+              Import.AllowRemoteImports
+              (Backend.fileIdentifierFromFilePath (dir </> "parent.dhall"))
+              parsed
+              Backend.emptyCache
+              negative
+          let checkout = checkoutShared emptySharedCache
+              cachedSize shared =
+                Dhall.Map.size . Backend.cachedSemantics . checkoutCache
+                  $ checkoutShared shared
+          cachedSize (commitShared checkout loaded emptySharedCache) `shouldSatisfy` (> 0)
+          ref <- newIORef (commitShared checkout loaded emptySharedCache)
+          invalidatePathShared (dir </> "real.dhall") ref
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared checkout loaded shared, ())
+          committed <- readIORef ref
+          cachedSize committed `shouldBe` 0
+
+    it "keeps a concurrent cache commit across path invalidation" $
+      withWorkspace "concurrent-invalidate"
+        [ ("a.dhall", "1\n")
+        , ("b.dhall", "2\n")
+        ] $ \dir -> do
+          Right parsedA <- return (Backend.parse HappyParser "./a.dhall\n")
+          Right parsedB <- return (Backend.parse HappyParser "./b.dhall\n")
+          negative <- newIORef mempty
+          Right (loadedA, _, _, _) <-
+            Backend.loadCollected
+              Dhall.defaultEvaluateSettings
+              Import.AllowRemoteImports
+              (Backend.fileIdentifierFromFilePath (dir </> "left.dhall"))
+              parsedA
+              Backend.emptyCache
+              negative
+          Right (loadedB, _, _, _) <-
+            Backend.loadCollected
+              Dhall.defaultEvaluateSettings
+              Import.AllowRemoteImports
+              (Backend.fileIdentifierFromFilePath (dir </> "right.dhall"))
+              parsedB
+              Backend.emptyCache
+              negative
+          let checkout = checkoutShared emptySharedCache
+              keys shared =
+                length
+                  ( Dhall.Map.keys . Backend.cachedSemantics . checkoutCache
+                      $ checkoutShared shared
+                  )
+          ref <- newIORef emptySharedCache
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared checkout loadedA shared, ())
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared checkout loadedB shared, ())
+          committed <- readIORef ref
+          keys committed `shouldSatisfy` (>= 2)
+          invalidatePathShared (dir </> "a.dhall") ref
+          remaining <- readIORef ref
+          keys remaining `shouldBe` (keys committed - 1)
+
+    it "keeps a concurrent reload after an overlapping analysis commits" $
+      withWorkspace "reload-after-invalidate"
+        [("child.dhall", "1\n")] $ \dir -> do
+          Right parsed <- return (Backend.parse HappyParser "./child.dhall\n")
+          negative <- newIORef mempty
+          let parentId = Backend.fileIdentifierFromFilePath (dir </> "parent.dhall")
+              childId = Backend.fileIdentifierFromFilePath (dir </> "child.dhall")
+              loadNow cache =
+                Backend.loadCollected
+                  Dhall.defaultEvaluateSettings
+                  Import.AllowRemoteImports
+                  parentId
+                  parsed
+                  cache
+                  negative
+          Right (loadedA, _, _, _) <- loadNow Backend.emptyCache
+          let checkoutA = checkoutShared emptySharedCache
+              shared0 = commitShared checkoutA loadedA emptySharedCache
+              checkoutStale = checkoutShared shared0
+          ref <- newIORef shared0
+          invalidatePathShared (dir </> "child.dhall") ref
+          shared1 <- readIORef ref
+          Right (loadedB, _, _, _) <-
+            loadNow (checkoutCache (checkoutShared shared1))
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared (checkoutShared shared1) loadedB shared, ())
+          atomicModifyIORef' ref $ \shared ->
+            (commitShared checkoutStale loadedA shared, ())
+          committed <- readIORef ref
+          Dhall.Map.member
+            (Backend.identifierChained childId)
+            (Backend.cachedSemantics (checkoutCache (checkoutShared committed)))
+            `shouldBe` True
+
+typingSpec :: Spec
+typingSpec =
+  describe "Typechecking after edits" $ do
+    it "checks let annotations" $
+      inWorkspace "annotations" [("one.dhall", "1\n"), ("main.dhall", "let a : Text = 1\nin a\n"), ("import.dhall", "let a : Text = ./one.dhall\nin a\n")] $ \_ -> do
+        forM_ ["main.dhall", "import.dhall"] $ \file -> do
+          docId <- openDoc file "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $ map _source diagnostics `shouldBe` [Just "Dhall.TypeCheck"]
+
+    it "does not bind an outer shadow after a failed unannotated let" $
+      inWorkspace "failed-shadow"
+        [("main.dhall", "let x = 1\nlet x = 1 + \"oops\"\nlet y = x + 1\nin y\n")] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $ map _source diagnostics `shouldSatisfy` (elem (Just "Dhall.TypeCheck"))
+
+    it "typechecks a binding that does not use a failed Code import" $
+      inWorkspace "failed-code-import"
+        [("main.dhall", "let x = ./missing.dhall\nlet y = 1 + True\nin y\n")] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $ do
+            map _source diagnostics `shouldSatisfy` (elem (Just "Dhall.Import"))
+            map _source diagnostics `shouldSatisfy` (elem (Just "Dhall.TypeCheck"))
+
+    it "reports a later independent type error after an earlier binding fails" $
+      inWorkspace "later-type-error"
+        [("main.dhall", "let a = True + 1\nlet b = 1 + \"x\"\nin b\n")] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $
+            length [ () | Diagnostic { _source = Just "Dhall.TypeCheck" } <- diagnostics ]
+              `shouldBe` 2
+
+    it "still checks a later binding whose inner name shadows a failed let" $
+      inWorkspace "later-shadow"
+        [("main.dhall", "let a = True + 1\nlet b = \\(a : Natural) -> a + \"x\"\nin b\n")] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $
+            length [ () | Diagnostic { _source = Just "Dhall.TypeCheck" } <- diagnostics ]
+              `shouldBe` 2
+
+    it "rechecks later bindings when the first one changes type" $
+      inWorkspace "first-binding" [("main.dhall", "let a = 1\nlet b = a + 1\nin b\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        diagnosticsFor docId >>= liftIO . (`shouldBe` [])
+        replaceDocument docId "let a = \"x\"\nlet b = a + 1\nin b\n"
+        diagnostics <- diagnosticsFor docId
+        liftIO $ map _source diagnostics `shouldBe` [Just "Dhall.TypeCheck"]
+
+    it "rechecks an importer when a dependency is saved" $
+      inWorkspace "saved-dependency" [("dep.dhall", "1\n"), ("main.dhall", "let a = ./dep.dhall\nlet b = a + 1\nin b\n")] $ \dir -> do
+        docId <- openDoc "main.dhall" "dhall"
+        diagnosticsFor docId >>= liftIO . (`shouldBe` [])
+        depId <- openDoc "dep.dhall" "dhall"
+        liftIO $ writeFile (dir </> "dep.dhall") "\"x\"\n"
+        sendNotification LSP.SMethod_TextDocumentDidSave
+          (DidSaveTextDocumentParams depId Nothing)
+        diagnostics <- diagnosticsFor docId
+        liftIO $ map _source diagnostics `shouldBe` [Just "Dhall.TypeCheck"]
+
+    it "rechecks an as Bytes importer when the dependency is saved" $
+      inWorkspace "saved-bytes" [("dep.dhall", "1\n"), ("same.dhall", "1\n"), ("main.dhall", "assert : ./dep.dhall as Bytes === ./same.dhall as Bytes\n")] $ \dir -> do
+        docId <- openDoc "main.dhall" "dhall"
+        diagnosticsFor docId >>= liftIO . (`shouldBe` [])
+        depId <- openDoc "dep.dhall" "dhall"
+        liftIO $ writeFile (dir </> "dep.dhall") "2\n"
+        sendNotification LSP.SMethod_TextDocumentDidSave
+          (DidSaveTextDocumentParams depId Nothing)
+        diagnostics <- diagnosticsFor docId
+        liftIO $ map _source diagnostics `shouldBe` [Just "Dhall.TypeCheck"]
+
+    it "checks a later annotation against the arm that resolved" $
+      inWorkspace "alt-annotation"
+        [ ("main.dhall", "let a : Natural = ./missing.dhall ? 1\nlet b : Text = ./other.dhall ? \"ok\"\nin { a, b }\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $ diagnostics `shouldBe` []
+
+    it "rechecks an importer when a previously missing preferred file appears" $
+      inWorkspace "preferred-created"
+        [ ("main.dhall", "let x : Natural = ./preferred.dhall ? 1\nin x\n")
+        ] $ \dir -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnosticsFor docId >>= liftIO . (`shouldBe` [])
+          liftIO $ writeFile (dir </> "preferred.dhall") "\"x\"\n"
+          prefId <- openDoc "preferred.dhall" "dhall"
+          sendNotification LSP.SMethod_TextDocumentDidSave
+            (DidSaveTextDocumentParams prefId Nothing)
+          diagnostics <- diagnosticsFor docId
+          liftIO $ map _source diagnostics `shouldBe` [Just "Dhall.TypeCheck"]
+
+    it "rechecks an importer when the target of a symlink changes" $
+      inWorkspace "symlink-dep"
+        [ ("real.dhall", "1\n")
+        , ("main.dhall", "let x : Natural = ./link.dhall\nin x\n")
+        ] $ \dir -> do
+          liftIO $ createFileLink "real.dhall" (dir </> "link.dhall")
+          docId <- openDoc "main.dhall" "dhall"
+          diagnosticsFor docId >>= liftIO . (`shouldBe` [])
+          realId <- openDoc "real.dhall" "dhall"
+          liftIO $ writeFile (dir </> "real.dhall") "\"x\"\n"
+          sendNotification LSP.SMethod_TextDocumentDidSave
+            (DidSaveTextDocumentParams realId Nothing)
+          diagnostics <- diagnosticsFor docId
+          liftIO $ map _source diagnostics `shouldBe` [Just "Dhall.TypeCheck"]
+
+    it "rechecks open files when noRemote changes" $
+      inWorkspace "no-remote" [("main.dhall", "https://example.invalid/package.dhall\n")] $ \_ -> do
+        let disabled = any (T.isInfixOf "Remote imports are disabled" . _message)
+        docId <- openDoc "main.dhall" "dhall"
+        fetching <- diagnosticsFor docId
+        liftIO $ fetching `shouldNotSatisfy` disabled
+        -- The server asks the client for its "dhall" section.
+        setConfigSection "dhall" $ Aeson.object
+          ["vscode-dhall-lsp-server" Aeson..= Aeson.object ["noRemote" Aeson..= True]]
+        rechecked <- diagnosticsFor docId
+        liftIO $ rechecked `shouldSatisfy` disabled
+
+importErrorSpec :: Spec
+importErrorSpec =
+  describe "Failed imports" $ do
+    it "underlines the occurrence that failed when the same import appears twice" $
+      inWorkspace "skipped-occurrence"
+        [ ("main.dhall", "let a = ./mid.dhall ? 0\nlet b = ./mid.dhall\nin b\n")
+        , ("mid.dhall", "./missing.dhall\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $
+            [ line_
+            | Diagnostic { _range = Range (Position line_ _) _, _source = Just "Dhall.Import" } <- diagnostics
+            ]
+              `shouldBe` [1]
+
+    it "underlines the root import for a failure in a nested file" $
+      inWorkspace "nested-failure"
+        [ ("main.dhall", "{- root -}\nlet m = ./mid.dhall\nin m\n")
+        , ("mid.dhall", "let a = 1\nlet b = ./missing.dhall\nin b\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $ case diagnostics of
+            [Diagnostic { _range = Range (Position line_ _) _, _relatedInformation = Just [related] }] -> do
+              line_ `shouldBe` 1
+              let DiagnosticRelatedInformation (Location nested (Range (Position nestedLine _) _)) _ = related
+              T.unpack (getUri nested) `shouldContain` "mid.dhall"
+              nestedLine `shouldBe` 1
+            _ ->
+              expectationFailure ("unexpected diagnostics: " <> show diagnostics)
+
+    it "locates a nested failure after a tab in the imported file" $
+      inWorkspace "nested-tab"
+        [ ("main.dhall", "let m = ./mid.dhall\nin m\n")
+        , ("mid.dhall", "\t./missing.dhall\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          diagnostics <- diagnosticsFor docId
+          liftIO $ case diagnostics of
+            [Diagnostic { _relatedInformation = Just [related] }] -> do
+              let DiagnosticRelatedInformation
+                    (Location nested (Range (Position nestedLine nestedCol) _))
+                    _ = related
+              T.unpack (getUri nested) `shouldContain` "mid.dhall"
+              nestedLine `shouldBe` 0
+              nestedCol `shouldBe` 1
+            _ ->
+              expectationFailure ("unexpected diagnostics: " <> show diagnostics)
+
+    it "does not recover a decoding failure with ?" $
+      withWorkspace "alt-decode"
+        [ ("main.dhall", "./binary.dhall as Text ? \"ok\"\n")
+        ] $ \dir -> do
+          withBinaryFile (dir </> "binary.dhall") WriteMode $ \handle_ ->
+            hPutStr handle_ "\xff\xfe"
+          runInDirectory dir $ do
+            docId <- openDoc "main.dhall" "dhall"
+            diagnostics <- diagnosticsFor docId
+            liftIO $ diagnostics `shouldSatisfy` (not . null)
+
+    it "reports a decoding failure alongside the other failures" $
+      withWorkspace "decoding"
+        [ ("main.dhall", "let a = ./binary.dhall as Text\nlet b = ./missing.dhall\nin { a, b }\n")
+        ] $ \dir -> do
+          withBinaryFile (dir </> "binary.dhall") WriteMode $ \handle_ ->
+            hPutStr handle_ "\xff\xfe"
+          runInDirectory dir $ do
+            docId <- openDoc "main.dhall" "dhall"
+            diagnostics <- diagnosticsFor docId
+            liftIO $
+              sort [ line_ | Diagnostic { _range = Range (Position line_ _) _ } <- diagnostics ]
+                `shouldBe` [0, 1]
+
+    it "still reads a file as Bytes after a Text decode of that file fails" $
+      withWorkspace "text-then-bytes"
+        [ ("main.dhall", "let t = ./binary.dhall as Text\nlet b = ./binary.dhall as Bytes\nin b\n")
+        ] $ \dir -> do
+          withBinaryFile (dir </> "binary.dhall") WriteMode $ \handle_ ->
+            hPutStr handle_ "\xff\xfe"
+          runInDirectory dir $ do
+            docId <- openDoc "main.dhall" "dhall"
+            diagnostics <- diagnosticsFor docId
+            liftIO $
+              [ line_
+              | Diagnostic { _range = Range (Position line_ _) _, _source = Just "Dhall.Import" } <- diagnostics
+              ]
+                `shouldBe` [0]
+
+    it "does not normalize or annotate a stand-in for a failed import" $
+      inWorkspace "stand-in" [("main.dhall", "let a = ./nope.dhall as Text\nlet b = 1 + 1\nin a\n")] $ \_ -> do
+        docId@(TextDocumentIdentifier uri_) <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        original <- documentContents docId
+        let select from to = Aeson.toJSON (Range from to)
+        runCommand "dhall.server.normalize" [Aeson.toJSON uri_, select (Position 2 3) (Position 2 4)]
+        normalizeRefusal <- nextShownMessage
+        runCommand "dhall.server.annotateLet"
+          [Aeson.toJSON (TextDocumentPositionParams docId (Position 0 4))]
+        annotateRefusal <- nextShownMessage
+        unchanged <- documentContents docId
+        liftIO $ do
+          normalizeRefusal `shouldSatisfy` T.isInfixOf "depends on an import that did not resolve"
+          annotateRefusal `shouldSatisfy` T.isInfixOf "depends on an import that did not resolve"
+          unchanged `shouldBe` original
+        -- A selection that does not use the import still normalizes.
+        normalized <- applyCommand docId Command
+          { _title = "Normalize selection"
+          , _command = "dhall.server.normalize"
+          , _arguments = Just [Aeson.toJSON uri_, select (Position 1 8) (Position 1 13)]
+          }
+        liftIO $ normalized `shouldBe` "let a = ./nope.dhall as Text\nlet b = 2\nin a\n"
+
+    it "keeps a shadowed index when an inner binder has no type" $
+      inWorkspace "shadow-index"
+        [ ("main.dhall", "let x = ./absent.dhall as Text\nlet x = \"real\"\nlet x = missing\nin x@1\n")
+        ] $ \_ -> do
+          docId@(TextDocumentIdentifier uri_) <- openDoc "main.dhall" "dhall"
+          _ <- diagnosticsFor docId
+          normalized <- applyCommand docId Command
+            { _title = "Normalize selection"
+            , _command = "dhall.server.normalize"
+            , _arguments =
+                Just
+                    [ Aeson.toJSON uri_
+                    , Aeson.toJSON (Range (Position 3 3) (Position 3 6))
+                    ]
+            }
+          liftIO $
+            normalized
+              `shouldBe` "let x = ./absent.dhall as Text\nlet x = \"real\"\nlet x = missing\nin \"real\"\n"
+
+    it "refuses to normalize an import alternative in a buffer that does not parse" $
+      inWorkspace "incomplete-alt" [("main.dhall", "missing ? 1\n")] $ \_ -> do
+        docId@(TextDocumentIdentifier uri_) <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        replaceDocument docId "missing ? 1 $\n"
+        _ <- diagnosticsFor docId
+        original <- documentContents docId
+        runCommand
+          "dhall.server.normalize"
+          [ Aeson.toJSON uri_
+          , Aeson.toJSON (Range (Position 0 0) (Position 0 11))
+          ]
+        refusal <- nextShownMessage
+        unchanged <- documentContents docId
+        liftIO $ do
+          refusal `shouldSatisfy` T.isInfixOf "import"
+          unchanged `shouldBe` original
+
+    it "refuses to normalize an import when the imports could not be loaded" $
+      inWorkspace "unresolved-import" [("main.dhall", "./missing.dhall\n")] $ \_ -> do
+        docId@(TextDocumentIdentifier uri_) <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        original <- documentContents docId
+        runCommand
+          "dhall.server.normalize"
+          [ Aeson.toJSON uri_
+          , Aeson.toJSON (Range (Position 0 0) (Position 0 15))
+          ]
+        refusal <- nextShownMessage
+        unchanged <- documentContents docId
+        liftIO $ do
+          refusal `shouldSatisfy` T.isInfixOf "import"
+          unchanged `shouldBe` original
+
+renameSpec :: Spec
+renameSpec =
+  describe "Rename" $ do
+    let renaming source position_ newName expected =
+          inWorkspace "rename" [("main.dhall", source)] $ \_ -> do
+            docId <- openDoc "main.dhall" "dhall"
+            _ <- diagnosticsFor docId
+            rename docId position_ newName
+            renamed <- documentContents docId
+            liftIO $ renamed `shouldBe` expected
+        refusing source position_ newName reason =
+          inWorkspace "rename-refused" [("main.dhall", source)] $ \_ -> do
+            docId <- openDoc "main.dhall" "dhall"
+            _ <- diagnosticsFor docId
+            -- 'rename' would consume the message while awaiting the response.
+            _ <- sendRequest LSP.SMethod_TextDocumentRename RenameParams
+              { _workDoneToken = Nothing
+              , _textDocument = docId
+              , _position = position_
+              , _newName = T.pack newName
+              }
+            refusal <- nextShownMessage
+            liftIO $ refusal `shouldSatisfy` T.isInfixOf reason
+
+    it "adds an index where the new name would capture a use" $
+      renaming "let x = 1\nlet y = 2\nin x + y\n" (Position 0 4) "y"
+        "let y = 1\nlet y = 2\nin y@1 + y\n"
+    it "adjusts uses of an outer binder that the new name would hide" $
+      renaming "let x = 1\nlet y = 2\nin x\n" (Position 1 4) "x"
+        "let x = 1\nlet x = 2\nin x@1\n"
+    it "renames a forall binder and its uses" $
+      renaming
+        "let id : forall (a : Type) -> a -> a = \\(a : Type) -> \\(x : a) -> x\nin id\n"
+        (Position 0 17) "t"
+        "let id : forall (t : Type) -> t -> t = \\(a : Type) -> \\(x : a) -> x\nin id\n"
+    it "keeps the field name of a punned record" $
+      renaming "let a = 1\nin { a }\n" (Position 0 4) "b"
+        "let b = 1\nin { a = b }\n"
+    it "refuses a field name that is already taken" $
+      refusing "{ a = 1, b = 2 }.a\n" (Position 0 2) "b"
+        "would change what other names refer to"
+    it "refuses a field that is also used where its record is unknown" $
+      refusing "let r = { a = 1 }\nin { x = r.a, y = r with a = 2 }\n" (Position 0 10) "b"
+        "record cannot be determined"
+    it "refuses a field rename that would change a merge" $
+      refusing "({ b = 2 } // { a = 1 }).b\n" (Position 0 16) "b"
+        "would change what other names refer to"
+    it "refuses a field rename that would disagree with a record type" $
+      refusing "{ a = 1 } : { a : Natural }\n" (Position 0 2) "b"
+        "would change what other names refer to"
+    it "renames a dashed label in full" $
+      renaming "let `foo--bar` = 1\nin `foo--bar`\n" (Position 0 5) "baz"
+        "let baz = 1\nin baz\n"
+    it "renames a use after a non-BMP character" $
+      renaming "let x = \"\119070\"\nin x\n" (Position 0 4) "y"
+        "let y = \"\119070\"\nin y\n"
+    it "renames a binder after a tab" $
+      renaming "\tlet x = 1\nin x\n" (Position 0 5) "y"
+        "\tlet y = 1\nin y\n"
+
+navigationSpec :: Spec
+navigationSpec =
+  describe "Navigation into imports" $ do
+    let library = ("lib.dhall", "{ customFunction = 1 }\n")
+
+    it "follows an imported field after a tab" $
+      inWorkspace "tab-field" [library, ("main.dhall", "\tlet x = ./lib.dhall\nin x.customFunction\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        locations <- definitionLocations docId (Position 1 5)
+        liftIO $ case locations of
+          [Location target _] -> T.unpack (getUri target) `shouldContain` "lib.dhall"
+          _ -> expectationFailure ("unexpected locations: " <> show locations)
+
+    it "follows a binding that shadows itself" $
+      inWorkspace "self-shadow" [library, ("main.dhall", "let x = ./lib.dhall\nlet x = x\nin x.customFunction\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        locations <- definitionLocations docId (Position 2 8)
+        liftIO $ case locations of
+          [Location target _] -> T.unpack (getUri target) `shouldContain` "lib.dhall"
+          _ -> expectationFailure ("unexpected locations: " <> show locations)
+
+    it "does not jump from a changed token after a syntax error" $
+      inWorkspace "changed-token" [("main.dhall", "let x = 1\nin x\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        replaceDocument docId "let x = 1\nin xlong $\n"
+        _ <- diagnosticsFor docId
+        locations <- definitionLocations docId (Position 1 3)
+        liftIO $ locations `shouldBe` []
+
+    it "does not follow an import that a lambda binder shadows" $
+      inWorkspace "lambda-shadow" [library, ("main.dhall", "let x = ./lib.dhall\nin \\(x : { customFunction : Natural }) -> x.customFunction\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        locations <- definitionLocations docId (Position 1 47)
+        liftIO $
+          [ target | Location target _ <- locations, "lib.dhall" `T.isSuffixOf` getUri target ]
+            `shouldBe` []
+
+    it "resolves a nested import against the file that wrote it" $
+      inWorkspace "nested-origin"
+        [ ("main.dhall", "let m = ./sub/mid.dhall\nin m.inner.field\n")
+        , ("sub/mid.dhall", "{ inner = ./leaf.dhall }\n")
+        , ("sub/leaf.dhall", "{ field = 1 }\n")
+        , ("leaf.dhall", "{ field = 2 }\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          _ <- diagnosticsFor docId
+          locations <- definitionLocations docId (Position 1 12)
+          liftIO $ case locations of
+            [Location target _] -> T.unpack (getUri target) `shouldContain` "sub/leaf.dhall"
+            _ -> expectationFailure ("unexpected locations: " <> show locations)
+
+    it "returns from a cyclic local re-export" $
+      inWorkspace "self-cycle"
+        [ ("main.dhall", "(./lib.dhall).field\n")
+        , ("lib.dhall", "./lib.dhall\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          _ <- diagnosticsFor docId
+          locations <- definitionLocations docId (Position 0 14)
+          liftIO $ locations `shouldSatisfy` const True
+
+    it "returns from a two-file import cycle" $
+      inWorkspace "two-cycle"
+        [ ("main.dhall", "(./a.dhall).field\n")
+        , ("a.dhall", "./b.dhall\n")
+        , ("b.dhall", "./a.dhall\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          _ <- diagnosticsFor docId
+          locations <- definitionLocations docId (Position 0 13)
+          liftIO $ locations `shouldSatisfy` const True
+
+    it "opens the source loaded for a hashed import" $ do
+      code <- semanticHash "{ field = 1 }"
+      withWorkspace "hashed-source"
+        [ ("value.dhall", "{ field = 1 }\n")
+        , ("main.dhall", "(./value.dhall " <> T.unpack code <> ").field\n")
+        ] $ \dir ->
+        withCacheHome dir $
+          runInDirectory dir $ do
+            docId <- openDoc "main.dhall" "dhall"
+            _ <- diagnosticsFor docId
+            liftIO $ writeFile (dir </> "value.dhall") "{ field = 2 }\n"
+            let fieldCol = T.length ("(./value.dhall " <> code <> ").")
+            locations <- definitionLocations docId (Position 0 (fromIntegral fieldCol))
+            liftIO $ case locations of
+              [Location target _] ->
+                T.unpack (getUri target) `shouldContain` "dhall-import:"
+              _ ->
+                expectationFailure ("unexpected locations: " <> show locations)
+
+    it "moves positions past text added while the file does not parse" $
+      inWorkspace "stale-positions" [("main.dhall", "let a = 1\nin a\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        replaceDocument docId "(\nlet a = 1\nin a\n"
+        _ <- diagnosticsFor docId
+        locations <- definitionLocations docId (Position 2 3)
+        liftIO $
+          [ start | Location _ (Range start _) <- locations ] `shouldBe` [Position 1 4]
+
+    it "moves document symbols past text added while the file does not parse" $
+      inWorkspace "stale-symbols" [("main.dhall", "let a = 1\nin a\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        replaceDocument docId "(\nlet a = 1\nin a\n"
+        _ <- diagnosticsFor docId
+        rsp <- request LSP.SMethod_TextDocumentDocumentSymbol DocumentSymbolParams
+          { _workDoneToken = Nothing
+          , _partialResultToken = Nothing
+          , _textDocument = docId
+          }
+        let starts = case rsp ^. result of
+              Right (InL infos) ->
+                [ start
+                | info <- infos
+                , _name info == "a"
+                , Location _ (Range start _) <- [_location info]
+                ]
+              _ ->
+                []
+        liftIO $ starts `shouldBe` [Position 1 4]
+
+    it "moves semantic tokens past text added while the file does not parse" $
+      inWorkspace "stale-tokens" [("main.dhall", "let a = 1\nin a\n")] $ \_ -> do
+        docId <- openDoc "main.dhall" "dhall"
+        _ <- diagnosticsFor docId
+        replaceDocument docId "(\nlet a = 1\nin a\n"
+        _ <- diagnosticsFor docId
+        rsp <- request LSP.SMethod_TextDocumentSemanticTokensFull SemanticTokensParams
+          { _workDoneToken = Nothing
+          , _partialResultToken = Nothing
+          , _textDocument = docId
+          }
+        let encoded = case rsp ^. result of
+              Right (InL SemanticTokens { _data_ = tokens }) -> tokens
+              _ -> []
+            tokenLines = decodeTokenLines (map fromIntegral encoded)
+        liftIO $ do
+          encoded `shouldSatisfy` (not . null)
+          tokenLines `shouldSatisfy` all (>= 1)
+
+    it "follows a field whose imported value is a projection" $
+      inWorkspace "imported-projection"
+        [ ( "lib.dhall"
+          , "let r =\n      { inner =\n          { field = 1\n          }\n      }\nin  { outer = r.inner }\n"
+          )
+        , ("main.dhall", "(./lib.dhall).outer.field\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          _ <- diagnosticsFor docId
+          locations <- definitionLocations docId (Position 0 22)
+          liftIO $ case locations of
+            [Location target (Range (Position line _) _)] -> do
+              T.unpack (getUri target) `shouldContain` "lib.dhall"
+              line `shouldBe` 2
+            _ -> expectationFailure ("unexpected locations: " <> show locations)
+
+    it "follows a field inside an imported lambda" $
+      inWorkspace "imported-lambda"
+        [ ("lib.dhall", "\\(_ : Bool) ->\n  { field = 1 }\n")
+        , ("main.dhall", "(./lib.dhall).field\n")
+        ] $ \_ -> do
+          docId <- openDoc "main.dhall" "dhall"
+          _ <- diagnosticsFor docId
+          locations <- definitionLocations docId (Position 0 15)
+          liftIO $ case locations of
+            [Location target (Range (Position line _) _)] -> do
+              T.unpack (getUri target) `shouldContain` "lib.dhall"
+              line `shouldBe` 1
+            _ -> expectationFailure ("unexpected locations: " <> show locations)
+
+-- | Absolute lines of semantic tokens encoded as LSP deltas.
+decodeTokenLines :: [Int] -> [Int]
+decodeTokenLines = go 0
+  where
+    go _ [] = []
+    go line (deltaLine : _ : _ : _ : _ : rest) =
+      let line' = line + deltaLine
+      in line' : go line' rest
+    go _ _ = []
+
+hashSpec :: Spec
+hashSpec =
+  describe "Hashed imports" $ do
+    let withHashed name hashed session = do
+          code <- semanticHash hashed
+          withWorkspace name
+            [ ("value.dhall", "1\n")
+            , ("main.dhall", "./value.dhall " <> T.unpack code <> "\n")
+            ] $ \dir ->
+              withCacheHome dir $
+                runInDirectory dir $ do
+                  docId <- openDoc "main.dhall" "dhall"
+                  _ <- diagnosticsFor docId
+                  session docId
+        checkHash docId = do
+          runCommand "dhall.server.checkImportHash" [Aeson.toJSON (startOfDocument docId)]
+          nextShownMessage
+        originalSource (TextDocumentIdentifier uri_) = do
+          runCommand "dhall.server.showOriginalSource" [Aeson.toJSON uri_]
+          opening <- skipManyTill anyMessage (message LSP.SMethod_WindowShowDocument)
+          let ShowDocumentParams shown _ _ _ = opening ^. LSP.Lens.params
+          liftIO $ readFile (fromJust (uriToFilePath shown))
+
+    it "reports a matching hash" $
+      withHashed "hash-match" "1" $ \docId -> do
+        result_ <- checkHash docId
+        liftIO $ result_ `shouldBe` "Import hash matches."
+
+    it "reports a mismatched hash" $
+      withHashed "hash-mismatch" "2" $ \docId -> do
+        result_ <- checkHash docId
+        liftIO $ result_ `shouldSatisfy` T.isPrefixOf "Import hash does not match."
+
+    it "shows the source of an import and says it was verified" $
+      withHashed "original-verified" "1" $ \docId -> do
+        shown <- originalSource docId
+        liftIO $ do
+          shown `shouldStartWith` "-- Original source, verified"
+          lines shown `shouldContain` ["1"]
+
+    it "says when the source does not match the hash" $
+      withHashed "original-mismatch" "2" $ \docId -> do
+        shown <- originalSource docId
+        liftIO $ shown `shouldStartWith` "-- Source as fetched now, which does NOT match"
+
+    it "shows fetched text when a nested import fails" $
+      withWorkspace "original-nested"
+        [ ("child.dhall", "./missing.dhall\n")
+        , ("main.dhall", "./child.dhall sha256:0000000000000000000000000000000000000000000000000000000000000000\n")
+        ] $ \dir ->
+          withCacheHome dir $
+            runInDirectory dir $ do
+              docId <- openDoc "main.dhall" "dhall"
+              _ <- diagnosticsFor docId
+              shown <- originalSource docId
+              liftIO $ do
+                shown `shouldContain` "./missing.dhall"
+                shown `shouldContain` "fetched"
 
 cacheReuseSpec :: Spec
 cacheReuseSpec =
@@ -948,6 +1863,97 @@ cacheReuseSpec =
               length (filter resolving secondLogs)
                 `shouldSatisfy` (== 0)
       removePathForcibly dir
+    it "records a missing preferred import as a dependency" $ do
+      tmp <- getTemporaryDirectory
+      let dir = tmp </> "dhall-lsp-preferred-dep"
+      removePathForcibly dir
+      createDirectoryIfMissing True dir
+      parsed <-
+        case Backend.parse HappyParser "./preferred.dhall ? 1\n" of
+          Right expr ->
+            return expr
+          Left _ -> do
+            expectationFailure "failed to parse preferred alternative"
+            error "failed to parse preferred alternative"
+      let fileId = Backend.fileIdentifierFromFilePath (dir </> "parent.dhall")
+      negative <- newIORef mempty
+      loaded <-
+        Backend.loadCollected
+          Dhall.defaultEvaluateSettings
+          Import.AllowRemoteImports
+          fileId
+          parsed
+          Backend.emptyCache
+          negative
+      case loaded of
+        Left _ ->
+          expectationFailure "collected load of a recovered alternative failed"
+        Right (cache, _, _, _) -> do
+          deps <- Backend.localDependencies fileId cache []
+          preferred <- Backend.canonicalLocalPath (dir </> "preferred.dhall")
+          length (Backend.cacheAttempted cache) `shouldSatisfy` (> 0)
+          Set.member preferred deps `shouldBe` True
+
+    it "records a missing local import as attempted" $ do
+      tmp <- getTemporaryDirectory
+      let dir = tmp </> "dhall-lsp-attempted-missing"
+      removePathForcibly dir
+      createDirectoryIfMissing True dir
+      parsed <-
+        case Backend.parse HappyParser "./missing.dhall\n" of
+          Right expr ->
+            return expr
+          Left _ -> do
+            expectationFailure "failed to parse missing import"
+            error "failed to parse missing import"
+      let fileId = Backend.fileIdentifierFromFilePath (dir </> "parent.dhall")
+      negative <- newIORef mempty
+      loaded <-
+        Backend.loadCollected
+          Dhall.defaultEvaluateSettings
+          Import.AllowRemoteImports
+          fileId
+          parsed
+          Backend.emptyCache
+          negative
+      case loaded of
+        Left _ ->
+          expectationFailure "collected load of a missing import failed"
+        Right (cache, _, _, _) ->
+          length (Backend.cacheAttempted cache) `shouldSatisfy` (> 0)
+      removePathForcibly dir
+
+    it "records a successful local import as attempted" $ do
+      tmp <- getTemporaryDirectory
+      let dir = tmp </> "dhall-lsp-attempted-child"
+      removePathForcibly dir
+      createDirectoryIfMissing True dir
+      writeFile (dir </> "child.dhall") "1\n"
+      parsed <-
+        case Backend.parse HappyParser "./child.dhall\n" of
+          Right expr ->
+            return expr
+          Left _ -> do
+            expectationFailure "failed to parse child import"
+            error "failed to parse child import"
+      let fileId = Backend.fileIdentifierFromFilePath (dir </> "parent.dhall")
+      negative <- newIORef mempty
+      loaded <-
+        Backend.loadCollected
+          Dhall.defaultEvaluateSettings
+          Import.AllowRemoteImports
+          fileId
+          parsed
+          Backend.emptyCache
+          negative
+      case loaded of
+        Left _ ->
+          expectationFailure "collected load of a local import failed"
+        Right (cache, _, _, _) ->
+          length (Backend.cacheAttempted cache) `shouldSatisfy` (> 0)
+      removePathForcibly dir
+      removePathForcibly dir
+
     it "reloads a hashed child after that file changes when verification is off" $ do
       tmp <- getTemporaryDirectory
       let dir = tmp </> "dhall-lsp-unverified-hashed-child"
@@ -1093,6 +2099,19 @@ annotateSpec fixtureDir = describe "annotate let" $ do
   it "annotates a later binding in a multi-let block" $
     expectAnnotate fixtureDir "MultiLet.dhall" (Position 0 14)
       "let a = 2 let b : Text = \"x\" in a\n"
+  it "does not annotate an out-of-scope indexed name from an earlier prefix" $
+    inWorkspace "annotate-index" [("main.dhall", "let x = 1\nlet x = 2\nin x@1\n")] $ \_ -> do
+      docId <- openDoc "main.dhall" "dhall"
+      _ <- diagnosticsFor docId
+      replaceDocument docId "let x = 1\nin x@1\n"
+      _ <- diagnosticsFor docId
+      original <- documentContents docId
+      runCommand
+        "dhall.server.annotateLet"
+        [Aeson.toJSON (TextDocumentPositionParams docId (Position 1 3))]
+      _ <- nextShownMessage
+      unchanged <- documentContents docId
+      liftIO $ unchanged `shouldBe` original
 
 expectAnnotate :: FilePath -> FilePath -> Position -> T.Text -> IO ()
 expectAnnotate fixtureDir file pos expected =
@@ -1126,7 +2145,7 @@ normalizeSpec fixtureDir = describe "normalize selection" $ do
       either (fail . show) return
         (exprFromText "(test)" "let a = 2 in a + 1\n")
     parsed <- Import.assertNoImports parsedImport
-    case scopedNormalize (0, 13) "a + 1" parsed of
+    case scopedNormalize "let a = 2 in a + 1\n" (0, 13) "a + 1" parsed of
       Nothing ->
         expectationFailure "scoped selection was not found"
       Just (_, found) ->
@@ -1572,6 +2591,10 @@ definitionSpec dir =
         liftIO $ do
             length links `shouldBe` 2
             shown `shouldSatisfy` all ("lib.dhall" `T.isInfixOf`)
+            [ _range | DocumentLink { _range = _range } <- links ]
+              `shouldBe` [ Range (Position 0 8) (Position 0 19)
+                         , Range (Position 2 8) (Position 2 19)
+                         ]
 
 loggingSpec :: Spec
 loggingSpec =

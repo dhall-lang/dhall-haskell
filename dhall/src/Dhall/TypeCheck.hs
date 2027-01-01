@@ -21,6 +21,8 @@ module Dhall.TypeCheck (
     , emptyTypingContext
     , extendLet
     , extendBinder
+    , extendSlot
+    , checkLetAnnotation
     , extendAlreadyChecked
     , bindAlreadyChecked
     , CheckedBinding
@@ -287,6 +289,46 @@ extendBinder name typeExpr (TypingContext ctx) = do
         _        -> Left (TypeError (ctxToContext ctx) typeExpr (InvalidInputType typeExpr))
     let typeVal = Eval.eval (values ctx) (Dhall.Core.denote typeExpr)
     return (TypingContext (addType name typeVal ctx))
+
+-- | Keep @name@ in scope without a usable value.
+--
+--   Later de Bruijn indices still count this binder.  Uses of the name stay
+--   neutral, so a selection that needs the missing value cannot be evaluated
+--   as if an outer binder of the same name were in scope.
+extendSlot
+    :: Text
+    -> TypingContext s
+    -> TypingContext s
+extendSlot name (TypingContext ctx) =
+    TypingContext (addType name (Eval.VConst Type) ctx)
+
+-- | Check the annotation of a @let@ binding whose value has already been
+--   type-checked, raising the same errors as type-checking the @let@ would.
+--
+--   @inferred@ is the type of @value@.  @value@ is only used to report where a
+--   mismatch happened.
+checkLetAnnotation
+    :: Expr s X
+    -- ^ The annotation
+    -> Expr s X
+    -- ^ The bound value
+    -> Expr t X
+    -- ^ The inferred type of the value
+    -> TypingContext s
+    -> Either (TypeError s X) ()
+checkLetAnnotation annotation value inferred (TypingContext ctx) = do
+    _ <- infer absurd ctx annotation
+    let env = values ctx
+    let names = Eval.envNames env
+    let annotationVal = Eval.eval env (Dhall.Core.denote annotation)
+    let inferredVal = Eval.eval env (Dhall.Core.denote inferred)
+    if Eval.conv env annotationVal inferredVal
+        then return ()
+        else do
+            let quoted = Dhall.Core.renote . Eval.quote names
+            let mismatch =
+                    AnnotMismatch value (quoted annotationVal) (quoted inferredVal)
+            Left (TypeError (ctxToContext ctx) value mismatch)
 
 -- | Bind @name@ to a value and type that have already been type-checked.
 --

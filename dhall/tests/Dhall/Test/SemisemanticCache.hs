@@ -1205,12 +1205,13 @@ sharedDummySrcAlternativesTest = withTempCache $ \_cacheDir ->
                 (Parser.exprFromText "(test)" "./missing.dhall ? ./local.dhall\n")
         expr <-
             case leftParsed of
-                Core.Note src leftInner ->
+                Core.Note src _ ->
                     return
                         ( Core.RecordLit
                             ( Map.fromList
                                 [ ( "x"
-                                  , Core.makeRecordField (Core.Note src leftInner)
+                                  , Core.makeRecordField
+                                        (Core.Note src (Core.shallowDenote leftParsed))
                                   )
                                 , ( "y"
                                   , Core.makeRecordField

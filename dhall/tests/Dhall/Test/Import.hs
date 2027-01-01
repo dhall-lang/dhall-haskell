@@ -2874,6 +2874,53 @@ collectImportErrorTests =
                     assertTextMentioned "Missing environment variable" text
                     assertTextMentioned "DHALL_TEST_PR2910_HEADERS_LOCATION" text
                     assertTextAbsent "doesn't match annotation" text
+        , Tasty.HUnit.testCase "CollectErrors reports a decoding failure" $
+            Temp.withSystemTempDirectory "dhall-collect-decode" $ \dir -> do
+                ByteString.Char8.writeFile (dir </> "binary.dhall") "\xff\xfe"
+                Text.IO.writeFile
+                    (dir </> "parent.dhall")
+                    "let a = ./binary.dhall as Text\nlet b = ./missing.dhall\nin { a, b }\n"
+                expr <- parseParent dir
+                (_resolved, errs) <-
+                    Import.loadCollecting dir Import.IgnoreSemanticCache expr
+                Tasty.HUnit.assertEqual "number of failures" 2 (length errs)
+        , Tasty.HUnit.testCase "CollectErrors still reads Bytes after a Text decode fails" $
+            Temp.withSystemTempDirectory "dhall-collect-text-bytes" $ \dir -> do
+                ByteString.Char8.writeFile (dir </> "binary.dhall") "\xff\xfe"
+                Text.IO.writeFile
+                    (dir </> "parent.dhall")
+                    "let t = ./binary.dhall as Text\nlet b = ./binary.dhall as Bytes\nin b\n"
+                expr <- parseParent dir
+                (_resolved, errs) <-
+                    Import.loadCollecting dir Import.IgnoreSemanticCache expr
+                Tasty.HUnit.assertEqual "number of failures" 1 (length errs)
+        , Tasty.HUnit.testCase "a decoding failure is not recovered by ?" $
+            Temp.withSystemTempDirectory "dhall-alt-decode" $ \dir -> do
+                ByteString.Char8.writeFile (dir </> "binary.dhall") "\xff\xfe"
+                Text.IO.writeFile
+                    (dir </> "parent.dhall")
+                    "./binary.dhall as Text ? \"ok\"\n"
+                expr <- parseParent dir
+                result <-
+                    Exception.try
+                        (Import.loadWithStatus (Import.emptyStatus dir) Import.IgnoreSemanticCache expr)
+                        :: IO (Either SomeException (Core.Expr Parser.Src Void))
+                case result of
+                    Left _ ->
+                        return ()
+                    Right _ ->
+                        Tasty.HUnit.assertFailure "? recovered from a decoding failure"
+#if defined(WITH_HTTP)
+        , Tasty.HUnit.testCase "CollectErrors reports an invalid URL and continues" $
+            Temp.withSystemTempDirectory "dhall-collect-url" $ \dir -> do
+                Text.IO.writeFile
+                    (dir </> "parent.dhall")
+                    "let a = http://example.com:99999/a.dhall\nlet b = ./missing.dhall\nin { a, b }\n"
+                expr <- parseParent dir
+                (_resolved, errs) <-
+                    Import.loadCollecting dir Import.IgnoreSemanticCache expr
+                Tasty.HUnit.assertEqual "number of failures" 2 (length errs)
+#endif
         , Tasty.HUnit.testCase "CollectErrors reports missing headers for as Text" $
             withUnsetEnv "DHALL_TEST_PR2910_HEADERS_TEXT" $
                 Temp.withSystemTempDirectory "dhall-headers-text" $ \dir -> do

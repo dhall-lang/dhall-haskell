@@ -95,8 +95,11 @@ data ResolvedAltArm
 --   of the file.  The path stays the same when root substitutions rewrite
 --   the alternative's syntax, and it distinguishes two copies of the same
 --   unnoted @?@.  The syntax itself remains a fallback key.
+--   A source span plus path distinguishes two alternatives that share a
+--   dummy span, while a detached fragment can still fall back to the span.
 data ResolvedAltKey
     = ResolvedAltSrc Src
+    | ResolvedAltSrcPath Src [Int]
     | ResolvedAltPath [Int]
     | ResolvedAltExpr (Expr Src Import)
     deriving (Eq, Ord)
@@ -429,6 +432,14 @@ data Status = Status
     --   this file's inlined tree with the beta-normal form.  Grafting the
     --   parsed fallback would restore the delayed child.  Nested file loads
     --   and header loads save and restore this flag.
+
+    , _attemptedImports :: [Chained]
+    -- ^ Local imports resolution tried, including a failed left arm of @?@
+    --   whose graph edge was not kept.  Creating that file later can change
+    --   the result.
+
+    , _rootImportSrc :: Maybe Src
+    -- ^ Span of the import in the root file currently being followed.
     }
 
 {- Reusing 'Status' fields across loads
@@ -497,6 +508,9 @@ data CollectedImportError = CollectedImportError
     , collectedKnownType :: Maybe KnownImportType
     , collectedHole :: ImportHole
     -- ^ Hole substituted for this failure.
+    , collectedRootSrc :: Maybe Src
+    -- ^ Span of the import in the root file that led to this failure.
+    --   'Nothing' when the failure is in the root file itself.
     }
 
 -- | Source text fetched for an import, and where it was fetched from.
@@ -612,6 +626,10 @@ emptyStatusWith _newManager _loadOriginHeaders _remote _remoteBytes rootImport =
     _trackAltPath = True
 
     _keptNormalizedFill = False
+
+    _attemptedImports = []
+
+    _rootImportSrc = Nothing
 
 -- | Lens from a `Status` to its `_stack` field
 stack :: Lens' Status (NonEmpty Chained)

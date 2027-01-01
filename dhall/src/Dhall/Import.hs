@@ -164,6 +164,7 @@ module Dhall.Import (
     , parserImplementation
     , reportLog
     , chainImport
+    , resolvedChild
     , dependencyToFile
     , ImportSemantics
     , NormalizationStatus (..)
@@ -195,6 +196,7 @@ module Dhall.Import (
     , collectedImportErrors
     , importSources
     , plainShowImportError
+    , isInputError
     , loadCollecting
     , decodeSemanticCache
     ) where
@@ -215,6 +217,7 @@ import Dhall.Import.Cache
 import Dhall.Import.Chain
     ( chainImport
     , chainImportQuietly
+    , resolvedChild
     , chainedChangeMode
     , chainedFromLocalHere
     , localToPath
@@ -236,6 +239,7 @@ import Dhall.Import.Errors
     , MissingImports (..)
     , ReferentiallyOpaque (..)
     , RemoteImportsDisabled (..)
+    , isInputError
     , plainShowImportError
     )
 import Dhall.Import.Headers       (toHeaders)
