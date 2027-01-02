@@ -26007,14 +26007,51 @@ def build_html(plot_rows: list[dict], page_title: str) -> str:
   <script id="plot-specs" type="application/json">{specs_json}</script>
   <script>
     const specs = JSON.parse(document.getElementById("plot-specs").textContent);
-    for (const spec of specs) {{
+    const specsById = {{}};
+    specs.forEach(function (spec) {{
+      specsById[spec.id] = spec;
+    }});
+    const renderedPlots = new Set();
+
+    function renderPlot(chart) {{
+      if (!chart || renderedPlots.has(chart.id)) {{
+        return;
+      }}
+      const spec = specsById[chart.id];
+      if (!spec) {{
+        return;
+      }}
+      renderedPlots.add(chart.id);
       Plotly.newPlot(
-        spec.id,
+        chart.id,
         spec.data,
         spec.layout,
         {{responsive: true, displayModeBar: true}}
       );
     }}
+
+    function resizeVisiblePlots() {{
+      document.querySelectorAll(".plotly-chart").forEach(function (chart) {{
+        if (chart.offsetParent === null) {{
+          return;
+        }}
+        if (renderedPlots.has(chart.id)) {{
+          Plotly.Plots.resize(chart);
+        }}
+      }});
+    }}
+
+    const plotObserver = new IntersectionObserver(function (entries) {{
+      entries.forEach(function (entry) {{
+        if (entry.isIntersecting) {{
+          renderPlot(entry.target);
+        }}
+      }});
+    }}, {{root: null, rootMargin: "200px 0px", threshold: 0.01}});
+
+    document.querySelectorAll(".plotly-chart").forEach(function (chart) {{
+      plotObserver.observe(chart);
+    }});
 
     function compileSearchRegex(query) {{
       if (!query) {{
@@ -26045,6 +26082,8 @@ def build_html(plot_rows: list[dict], page_title: str) -> str:
           row.style.display = "";
         }}
       }});
+
+      requestAnimationFrame(resizeVisiblePlots);
     }});
   </script>
 </body>
